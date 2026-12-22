@@ -61,7 +61,7 @@ test "stage_ids: render_stage_ids_ll emits retained llvm.used constant for 304-b
         sig: sid_test_hash(11), check: sid_test_hash(12), access: sid_test_hash(13),
         body: sid_test_hash(14), emit: sid_test_hash(15), query: sid_test_hash(17), lint: sid_test_hash(16), comptime: sid_test_hash(18),
     })
-    let ll = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec)
+    let ll = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec, compiler.TargetCpuAttrs {})
     assert ll.contains("target triple = \"x86_64-unknown-linux-gnu\"")
     assert ll.contains("@__b2_stage_ids_v1 = private constant [304 x i8] c\"\\42\\32\\53\\54")
     assert ll.contains("@llvm.used = appending global [1 x ptr] [ptr @__b2_stage_ids_v1]")
@@ -259,9 +259,9 @@ test "stage_ids: O(1) embedded stage-id path builds BinaryIdentity without scann
         body: sid_test_hash(24), emit: sid_test_hash(25), query: sid_test_hash(27), lint: sid_test_hash(26), comptime: sid_test_hash(28),
     }
     let rec = pack_stage_ids_record(h1)
-    let ll = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec.clone())
+    let ll = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec, compiler.TargetCpuAttrs {})
     assert ll.starts_with("source_filename = \"blood\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n")
-    assert ll.contains("define hidden ptr @__b2_stage_ids_ptr() {\n  ret ptr @__b2_stage_ids_v1\n}")
+    assert ll.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n  ret ptr @__b2_stage_ids_v1\n}")
 
     // Direct O(1) embedded path produces identical stages and emitter to scanning, with non-zero image.
     let emb = binary_identity_from_stage_hashes(h1, "")?
@@ -817,4 +817,24 @@ test "stage_ids: lint_batch_digest and hash_stage_closure track reached nominal 
     let (dl_aba, _) = sid_lint_digest(pl_aba)
     let (dl_abb, _) = sid_lint_digest(pl_abb)
     assert !dl_aba.eq(dl_abb)
+}
+
+test "stage_ids: render_stage_ids_ll attaches attribute group #0 and defines target attributes #0" {
+    let rec = pack_stage_ids_record(StageCodeHashes {
+        sig: sid_test_hash(1), check: sid_test_hash(2), access: sid_test_hash(3),
+        body: sid_test_hash(4), emit: sid_test_hash(5), query: sid_test_hash(6), lint: sid_test_hash(7), comptime: sid_test_hash(8),
+    })
+    let ll_lin = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec, compiler.TargetCpuAttrs {})
+    assert ll_lin.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_lin.contains("attributes #0 = { nounwind ") && !ll_lin.contains("uwtable")
+    assert ll_lin.contains("\"probe-stack\"=\"inline-asm\"") && ll_lin.contains("\"stack-probe-size\"=\"4096\"")
+    let ll_cpu = render_stage_ids_ll("x86_64-unknown-linux-gnu", rec, compiler.TargetCpuAttrs { cpu: "x86-64", features: "-x87,-mmx,-sse" })
+    assert ll_cpu.contains("\"target-cpu\"=\"x86-64\"") && ll_cpu.contains("\"target-features\"=\"-x87,-mmx,-sse\"")
+    let ll_win = render_stage_ids_ll("x86_64-pc-windows-msvc", rec, compiler.TargetCpuAttrs {})
+    assert ll_win.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_win.contains("attributes #0 = { nounwind uwtable ")
+    assert !ll_win.contains("probe-stack") && ll_win.contains("\"stack-probe-size\"=\"4096\"")
+    let ll_unk = render_stage_ids_ll("unknown-unknown-unknown", rec, compiler.TargetCpuAttrs {})
+    assert ll_unk.contains("define hidden ptr @__b2_stage_ids_ptr() #0 {\n")
+    assert ll_unk.contains("attributes #0 = { nounwind ") && !ll_unk.contains("uwtable") && !ll_unk.contains("stack-probe-size")
 }

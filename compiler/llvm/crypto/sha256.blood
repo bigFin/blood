@@ -1,5 +1,8 @@
 /// Hardware-accelerated SHA-256 and 64-bit carry-less multiply (`clmul_u64`) IR emitters.
-/// Uses shared x86 CPUID and AArch64 runtime feature-probe helpers in `crypto_probes.blood`.
+/// Uses shared x86 CPUID and AArch64 runtime feature-probe helpers in `probes.blood`. When target
+/// attributes disable the required crypto or SIMD features, falls back to `@__blood_sha256_scalar`
+/// (or directly to `@__blood_sha256_avx2` with no `#2` group or CPUID probe on x86-64
+/// AVX2/AVX-512 targets when only SHA-NI is disabled and SSE/AVX2 remain enabled).
 namespace compiler;
 
 priv fn sha256_k_vec(g: u64) -> str {
@@ -122,15 +125,17 @@ priv fn sha256_arm_ir() -> str {
 priv enum Sha256Decl {
     Scalar,
     Arm,
+    X86Avx2,
     X86Dispatch { avx2: bool },
     ArmLinuxDispatch,
     ArmWinDispatch,
     WasmV128,
 }
 
-/// Selected SHA-256 entry symbol and matching helper-definition set for `(target, isa)`.
+/// Selected SHA-256 entry symbol and matching helper-definition set for `(target, isa, attrs)`.
 /// Shared by [[emit_crypto_sha256_blocks]] and [[push_sha256_decls]] so call sites and decls stay paired.
-priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa) -> (str, Sha256Decl) {
+priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> (str, Sha256Decl) {
+    let crypto = target_crypto_state(target, attrs)
     match target {
         LlvmTarget.Aarch64MacOs
         | LlvmTarget.Aarch64Ios
@@ -142,19 +147,28 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa) -> (str, Sha256Decl) {
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
         | LlvmTarget.Aarch64WatchosSimulator => {
-            if isa is SimdIsa.NeonCrypto { ("@__blood_sha256_arm", Sha256Decl.Arm) } else { ("@__blood_sha256_scalar", Sha256Decl.Scalar) }
+            if isa is .NeonCrypto && crypto.sha256 { ("@__blood_sha256_arm", .Arm) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
-            ("@__blood_sha256_dispatch", Sha256Decl.X86Dispatch { avx2: isa is SimdIsa.X86Avx2 || isa is SimdIsa.X86Avx512Bw })
+            let avx2 = (isa is .X86Avx2 || isa is .X86Avx512Bw) && crypto.avx2
+            if !crypto.sha256 {
+                if avx2 { ("@__blood_sha256_avx2", .X86Avx2) } else { ("@__blood_sha256_scalar", .Scalar) }
+            } else {
+                ("@__blood_sha256_dispatch", .X86Dispatch { avx2 })
+            }
         }
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => {
-            if isa is SimdIsa.NeonCrypto { ("@__blood_sha256_arm", Sha256Decl.Arm) } else { ("@__blood_sha256_dispatch", Sha256Decl.ArmLinuxDispatch) }
+            if !crypto.sha256 { ("@__blood_sha256_scalar", .Scalar) }
+            else if isa is .NeonCrypto { ("@__blood_sha256_arm", .Arm) }
+            else { ("@__blood_sha256_dispatch", .ArmLinuxDispatch) }
         }
         LlvmTarget.Aarch64Windows => {
-            if isa is SimdIsa.NeonCrypto { ("@__blood_sha256_arm", Sha256Decl.Arm) } else { ("@__blood_sha256_dispatch", Sha256Decl.ArmWinDispatch) }
+            if !crypto.sha256 { ("@__blood_sha256_scalar", .Scalar) }
+            else if isa is .NeonCrypto { ("@__blood_sha256_arm", .Arm) }
+            else { ("@__blood_sha256_dispatch", .ArmWinDispatch) }
         }
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
-            if isa is SimdIsa.WasmSimd128 { ("@__blood_sha256_wasm_v128", Sha256Decl.WasmV128) } else { ("@__blood_sha256_scalar", Sha256Decl.Scalar) }
+            if isa is .WasmSimd128 && crypto.wasm_simd128 { ("@__blood_sha256_wasm_v128", .WasmV128) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
     }
 }
@@ -169,7 +183,7 @@ pub fn emit_crypto_sha256_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
         trap_guard(mut out, mut fe, TrapGuard { cond: "%sh_oob_$n", bad: "sh_trap_$n", ok: "sh_ok_$n" }, "bounds_check")
     }
     let br = reg_ssa(fe, blocks)
-    let (callee, _) = sha256_plan(c.target, c.simd_isa)
+    let (callee, _) = sha256_plan(c.target, c.simd_isa, c.target_attrs)
     emit_ir1(mut out, fe, "  %sh_bp_~n = extractvalue { ptr, i64 } ~0, 0\n  %sh_bl_~n = extractvalue { ptr, i64 } ~0, 1\n  %sh_nb_~n = lshr i64 %sh_bl_~n, 6\n  %sh_go_~n = icmp ne i64 %sh_nb_~n, 0\n  br i1 %sh_go_~n, label %sh_run_~n, label %sh_done_~n\nsh_run_~:", n, br)
     if fe.monotonic_contracts && !(fe.steps is StepCount.Off) {
         emit_ir0(mut out, fe, "  %sh_cost_~n = shl i64 %sh_nb_~n, 6\n  call fastcc void @__blood_step_n(i64 %sh_cost_~n)\n", n)
@@ -219,13 +233,18 @@ priv fn push_sha256_arm_decls(attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
     set.push(text_def_row("@__blood_sha256_arm", sha256_arm_ir(), true))
 }
 
-/// Emits internal SHA-256 helper definitions and LLVM intrinsic decls for `target`/`isa`.
+/// Emits internal SHA-256 helper definitions and LLVM intrinsic decls for `target`/`isa`/`attrs`.
 pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
     let ptr: PtrWidth = target_ptr_width(target)
-    let (_, decl) = sha256_plan(target, isa)
+    let (_, decl) = sha256_plan(target, isa, attrs)
     match decl {
         Sha256Decl.Scalar => push_sha256_scalar_decls(ptr, mut set)
         Sha256Decl.Arm => push_sha256_arm_decls(attrs, mut set)
+        .X86Avx2 => {
+            push_sha256_scalar_decls(ptr, mut set)
+            set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
+            set.push(text_def_row("@__blood_sha256_avx2", sha256_avx2_ir(), true))
+        }
         Sha256Decl.X86Dispatch { avx2 } => {
             push_sha256_scalar_decls(ptr, mut set)
             set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
@@ -262,14 +281,17 @@ pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs
 @derive(Copy)
 pub enum ClmulMode { Software, X86Pclmul, ArmPmull, ArmPmullLinuxProbe, ArmPmullWinProbe }
 
-pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa) -> ClmulMode {
+pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> ClmulMode {
+    if clmul_hw_disabled(target, attrs) { return .Software }
     if target_is_apple_arm64(target) {
         if isa is SimdIsa.NeonCrypto { return ClmulMode.ArmPmull }
         return ClmulMode.Software
     }
-    match target {
+    if is_x86_64_target(target) {
         // Every x86-64 tier supports CPUID; runtime dispatch matches crc32.blood and aes_gcm.blood.
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => ClmulMode.X86Pclmul
+        return .X86Pclmul
+    }
+    match target {
         // Keep SimdIsa.Generic on Software (matching sha1_mode) for an explicit non-SIMD opt-out.
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => match isa {
             SimdIsa.NeonCrypto => ClmulMode.ArmPmull
@@ -283,8 +305,8 @@ pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa) -> ClmulMode {
 
 /// Emits external C probe declarations needed by [[push_clmul_u64_helper]] on AArch64 targets
 /// without static `NeonCrypto`, deduplicating with `push_crc32_ieee_decls` and `push_sha256_decls`.
-pub fn push_clmul_u64_decls(target: LlvmTarget, isa: SimdIsa, mut set: Vec<EmitRow>) {
-    match clmul_u64_mode(target, isa) {
+pub fn push_clmul_u64_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    match clmul_u64_mode(target, isa, attrs) {
         ClmulMode.ArmPmullLinuxProbe => push_c_decls(mut set, ["getauxval"])
         ClmulMode.ArmPmullWinProbe => push_c_decls(mut set, ["IsProcessorFeaturePresent"])
         _ => ()
@@ -319,8 +341,9 @@ priv fn clmul_u64_x86_dispatch_ir() -> str {
 /// compiled without `-mpclmul`. ArmPmull wraps `pmull` under #3 (static `NeonCrypto`);
 /// ArmPmullLinuxProbe and ArmPmullWinProbe guard `pmull` (without `inlinehint`) behind the shared
 /// cached `@__blood_hwcap_pmull` / `@__blood_win_pmull` probes; Software runs the portable 64-bit
-/// GF(2) shift-XOR loop with no target features (wasm32, masked Apple ARM64, and `SimdIsa.Generic`
-/// ARM64).
+/// GF(2) shift-XOR loop with no target features (wasm32, masked Apple ARM64, `SimdIsa.Generic`
+/// ARM64, and any target, including x86-64, whose target attributes disable the required carry-less
+/// multiply, crypto, or SIMD features).
 pub fn push_clmul_u64_helper(mode: ClmulMode, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
     match mode {
         ClmulMode.X86Pclmul => {

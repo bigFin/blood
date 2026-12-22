@@ -227,10 +227,11 @@ pub struct ShardConfig { target: str }
 @derive(Eq, Copy)
 pub enum DeclKind { RuntimeFn, UserFn, SymbolAddr, ExternalGlobal }
 /// What a record is to the shard: a definition replaces the declarations of its key, debug-unit
-/// lists (keyed by compile-unit node) merge, `ModuleFlags` is first-wins (only the first
-/// module-flag row is kept; every unit emits the same flags), `Used` / `CompilerUsed` coalesce
-/// into trailing `@llvm.used` / `@llvm.compiler.used` arrays, and every other record must agree
-/// with its key's earlier copy.
+/// lists (keyed by compile-unit node) merge, `ModuleFlags` entries merge by LLVM flag key in
+/// `shard_finish` (deduplicating identical resolved tuples by lowest numeric metadata node ID and
+/// failing closed with [[BodyGap]] on conflicting payloads or missing/malformed nodes), `Used` /
+/// `CompilerUsed` coalesce into trailing `@llvm.used` / `@llvm.compiler.used` arrays, and every
+/// other record must agree with its key's earlier copy.
 @derive(Copy)
 pub enum RowKind { Define, Declare { kind: DeclKind }, Named, DebugUnits, ModuleFlags, Used, CompilerUsed }
 /// A record's typed definition: a Blood function, a shared glue body, or neither (`Text`).
@@ -244,8 +245,21 @@ pub enum RowDef { Text, Fn { def: IrFnDef }, Glue { def: IrGlueDef } }
 /// constructor or cache codec can silently drop ownership.
 pub struct EmitRow { kind: RowKind, key: str, text: str, def: RowDef = RowDef.Text, local: bool = false }
 /// A typed definition in `fns` or `glue` carries its own loop fact. `declares` are the keys whose
-/// row only declares, and `decl_kinds` states the owner each such row's writer wrote.
-pub struct ShardAssembly { rows: Map<str, str> = Map.new(), definitions: Set<str> = Set.new(), debug_units: Vec<str> = [], debug_flag: Option<str> = Option.None, fns: Map<str, IrFnDef> = Map.new(), glue: Map<str, IrGlueDef> = Map.new(), declares: Set<str> = Set.new(), decl_kinds: Map<str, DeclKind> = Map.new(), used_syms: Vec<str> = [], compiler_used_syms: Vec<str> = [] }
+/// row only declares, and `decl_kinds` states the owner each such row's writer wrote. Every field
+/// stays explicitly `pub` (including `module_flags`, read only here) so external packages can still
+/// write `compiler.ShardAssembly {}` struct literals without triggering `priv struct literal`.
+pub struct ShardAssembly {
+    pub rows: Map<str, str> = Map.new()
+    pub definitions: Set<str> = Set.new()
+    pub debug_units: Vec<str> = []
+    pub module_flags: Vec<str> = []
+    pub fns: Map<str, IrFnDef> = Map.new()
+    pub glue: Map<str, IrGlueDef> = Map.new()
+    pub declares: Set<str> = Set.new()
+    pub decl_kinds: Map<str, DeclKind> = Map.new()
+    pub used_syms: Vec<str> = []
+    pub compiler_used_syms: Vec<str> = []
+}
 
 /// A record's text ending in exactly one newline, however its writer closed it.
 priv fn row_line(move text: str) -> str {
@@ -538,6 +552,261 @@ pub fn shard_token_end(text: str, at: u64) -> u64 {
     }
 }
 
+/// Parsed `ModuleFlags` entry kept while merging a shard's `!llvm.module.flags` list.
+priv struct MergedModuleFlag { priv id: u64, priv node: str, priv behavior: u8, priv value: str }
+
+/// Parsed canonical LLVM module-flag tuple `!{i32 <behavior>, !"<key>", <value>}`.
+priv struct ParsedModuleFlag { priv behavior: u8, priv key: str, priv value: str }
+
+/// Parses one canonical `!N` metadata reference matching LLVM's 32-bit unsigned node ID range
+/// (reusing [[parse_md_id_at]] and rejecting trailing characters or non-canonical leading zeros).
+priv fn parse_md_node_ref(tok: str) -> Option<u64> {
+    let .Some((id, after)) = parse_md_id_at(tok, 0, tok.len()) else { return .None }
+    if after != tok.len() || (after > 2 && tok.byte(1) == '0') { return .None }
+    .Some(id)
+}
+
+priv fn has_ir_line_break_or_ff(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == 0x0Cu8 { return true }
+    }
+    false
+}
+
+/// Length of `s` excluding at most one trailing `'\n'`.
+priv fn line_len_no_nl(s: str) -> u64 {
+    if s.len() > 0 && s.byte(s.len() - 1) == '\n' { s.len() - 1 } else { s.len() }
+}
+
+/// Trims leading and trailing `' '` and `'\t'` on a slice already free of `'\r'`, reusing
+/// [[skip_ir_hws]] and [[is_ir_hws]].
+priv fn trim_ir_hws(s: str) -> str {
+    let n = s.len()
+    let start = skip_ir_hws(s, 0, n)
+    let end = n
+    while end > start && is_ir_hws(s.byte(end - 1)) { end = end - 1 }
+    s[start..end].clone()
+}
+
+/// Validates one `!llvm.module.flags = !{!N, ...}` row and appends each canonical `!N` reference
+/// to `out` (repeated IDs are deduplicated in [[shard_merge_module_flags]]), failing closed on
+/// malformed syntax or out-of-range IDs without leaving partial entries in `out`.
+priv fn parse_module_flags_refs(text: str, mut out: Vec<str>) fails { BodyGap } {
+    let line = text[0..line_len_no_nl(text)]
+    if has_ir_line_break_or_ff(line) {
+        fail BodyGap { reason: "malformed module flags row" }
+    }
+    let trimmed = trim_ir_hws(line)
+    let prefix = "!llvm.module.flags = !{"
+    if !trimmed.starts_with(prefix) || !trimmed.ends_with("}") {
+        fail BodyGap { reason: "malformed module flags row" }
+    }
+    let inner = trim_ir_hws(trimmed[prefix.len()..trimmed.len() - 1])
+    if inner.len() == 0 { return }
+    let saved = out.len()
+    for raw in inner.split(",") {
+        let tok = trim_ir_hws(raw)
+        if parse_md_node_ref(tok) is .None {
+            out.truncate(saved)
+            fail BodyGap { reason: "malformed module flag reference: $tok" }
+        }
+        out.push(move tok)
+    }
+}
+
+/// Parses and decodes an LLVM IR metadata string `!"..."` starting at `start` (before `end`),
+/// returning the decoded UTF-8 text and the index after the closing `"`. Matches LLVM's lexer
+/// where `"` always closes the string directly (never escaped as `\"`), and accepts only `\\` and
+/// `\XX` hex escapes; rejects unterminated strings, unsupported escapes, and invalid UTF-8.
+priv fn parse_md_string_at(text: str, start: u64, end: u64) -> Option<(str, u64)> {
+    if start + 1 >= end || text.byte(start) != '!' || text.byte(start + 1) != '"' { return .None }
+    let i = start + 2
+    let raw_start = i
+    let has_esc = false
+    let decoded: Vec<u8> = []
+    while i < end {
+        let b = text.byte(i)
+        if b == '"' {
+            let s = if has_esc {
+                std.bytes.to_str(decoded.view_of()) ?? return .None
+            } else {
+                text[raw_start..i].clone()
+            }
+            return .Some((s, i + 1))
+        }
+        if b == '\\' {
+            if !has_esc {
+                for k in raw_start..i { decoded.push(text.byte(k)) }
+                has_esc = true
+            }
+            if i + 1 >= end { return .None }
+            let next = text.byte(i + 1)
+            if next == '\\' {
+                decoded.push('\\')
+                i = i + 2
+            } else {
+                if i + 2 >= end { return .None }
+                let .Some(hi) = std.enc.hex_nibble(next) else { return .None }
+                let .Some(lo) = std.enc.hex_nibble(text.byte(i + 2)) else { return .None }
+                decoded.push((hi << 4) | lo)
+                i = i + 3
+            }
+        } else {
+            if has_esc { decoded.push(b) }
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// Parses and canonicalizes a typed integer operand (`i1`, `i8`, `i16`, `i32`, or `i64`) for a
+/// module flag, returning its canonical `"<ty> <val>"` text and signed value (`i1 1`/`true` is
+/// `-1` in LLVM's 1-bit two's-complement representation). Rejects zero-padded literals, `-0`,
+/// trailing tokens, and values outside the width's canonical signed range.
+priv fn parse_module_flag_int(val: str) -> Option<(str, i64)> {
+    let n = val.len()
+    let sp = 0
+    while sp < n && !is_ir_hws(val.byte(sp)) { sp = sp + 1 }
+    if sp == 0 || sp >= n { return .None }
+    let ty = val[0..sp]
+    let num_start = skip_ir_hws(val, sp, n)
+    if num_start >= n { return .None }
+    let raw = val[num_start..n]
+    if ty == "i1" {
+        return match raw {
+            "0" | "false" => .Some(("i1 0", 0))
+            "1" | "true" => .Some(("i1 1", -1))
+            _ => .None
+        }
+    }
+    let max_pos = match ty {
+        "i8" => 127u64
+        "i16" => 32767
+        "i32" => 2147483647
+        "i64" => 9223372036854775807
+        _ => return .None
+    }
+    let neg = raw.byte(0) == '-'
+    let d_start = if neg { 1 } else { 0 }
+    if d_start >= raw.len() { return .None }
+    let digits = raw[d_start..raw.len()]
+    if digits.len() > 1 && digits.byte(0) == '0' { return .None }
+    if neg && digits == "0" { return .None }
+    let limit = if neg { max_pos + 1 } else { max_pos }
+    let mag = 0
+    for k in 0..digits.len() {
+        let b = digits.byte(k)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if mag > (limit - d) / 10 { return .None }
+        mag = mag * 10 + d
+    }
+    let signed = if neg { -1 - (mag - 1).to_i64() } else { mag.to_i64() }
+    .Some(("${ty} ${raw}", signed))
+}
+
+/// Parses one supported LLVM module-flag tuple `!{i32 <behavior>, !"<key>", <value>}` with a
+/// non-empty decoded key and canonicalized value. Accepts single-value LLVM behaviors `1` (Error),
+/// `2` (Warning), `4` (Override), `7` (Max, integer only), and `8` (Min, non-negative integer
+/// only); rejects `Require`/`Append`/`AppendUnique` (`3`/`5`/`6`), out-of-range or zero-padded
+/// behaviors, extra tuple elements, unsupported escapes, and metadata-node operands (so undefined
+/// `!N` values fail closed).
+priv fn parse_module_flag(payload: str) -> Option<ParsedModuleFlag> {
+    if !payload.starts_with("!{i32 ") || !payload.ends_with("}") || has_ir_line_break_or_ff(payload) { return .None }
+    let end = payload.len() - 1
+    let i = skip_ir_hws(payload, 6, end)
+    if i >= end { return .None }
+    let behavior = payload.byte(i)
+    let int_only = match behavior {
+        '1' | '2' | '4' => false
+        '7' | '8' => true
+        _ => return .None
+    }
+    i = i + 1
+    if i < end && payload.byte(i) >= '0' && payload.byte(i) <= '9' { return .None }
+    i = skip_ir_hws(payload, i, end)
+    if i >= end || payload.byte(i) != ',' { return .None }
+    i = skip_ir_hws(payload, i + 1, end)
+    let .Some((key, after_key)) = parse_md_string_at(payload, i, end) else { return .None }
+    if key.len() == 0 { return .None }
+    i = skip_ir_hws(payload, after_key, end)
+    if i >= end || payload.byte(i) != ',' { return .None }
+    let val = trim_ir_hws(payload[i + 1..end])
+    if val.len() == 0 { return .None }
+    let canon = if !int_only && val == "null" {
+        "null"
+    } else if !int_only && val.starts_with("!\"") {
+        let .Some((s, after_val)) = parse_md_string_at(val, 0, val.len()) else { return .None }
+        if after_val != val.len() { return .None }
+        "str:${s}"
+    } else {
+        let .Some((iv, num)) = parse_module_flag_int(val) else { return .None }
+        if behavior == '8' && num < 0 { return .None }
+        iv
+    }
+    .Some(ParsedModuleFlag { behavior, key, value: canon })
+}
+
+/// Resolves every collected `!llvm.module.flags` metadata reference against `rows`, deduplicates
+/// matching decoded tuples per LLVM flag key (keeping the lowest numeric node ID for
+/// order-independent output), fails closed on conflicting values/behaviors or missing/malformed
+/// nodes, and formats the single merged `!llvm.module.flags = !{...}\n` line sorted by numeric
+/// node ID (or `""` when empty).
+priv fn shard_merge_module_flags(refs: Vec<str>, rows: Map<str, str>) -> str fails { BodyGap } {
+    if refs.len() == 0 { return "" }
+    let by_key = Map.with_capacity<str, MergedModuleFlag>(refs.len())
+    for node in refs {
+        let .Some(id) = parse_md_node_ref(node) else {
+            fail BodyGap { reason: "malformed module flag reference: $node" }
+        }
+        let .Some(ri) = rows.index_of_str_opt(node) else {
+            fail BodyGap { reason: "missing module flag node: $node" }
+        }
+        let row_val = rows.values_view()[ri]
+        let raw_def = row_val[0..line_len_no_nl(row_val)]
+        if has_ir_line_break_or_ff(raw_def) {
+            fail BodyGap { reason: "malformed module flag node: $node" }
+        }
+        let def = trim_ir_hws(raw_def)
+        let head = "${node} = "
+        if !def.starts_with(head) {
+            fail BodyGap { reason: "malformed module flag node: $node" }
+        }
+        let payload = trim_ir_hws(def[head.len()..def.len()])
+        let .Some(ParsedModuleFlag { behavior, key: flag_key, value: flag_val }) = parse_module_flag(payload) else {
+            fail BodyGap { reason: "malformed module flag node: $node" }
+        }
+        match by_key.index_of_str_opt(flag_key) {
+            .Some(ki) => {
+                if by_key.values_view()[ki].behavior != behavior || by_key.values_view()[ki].value != flag_val {
+                    fail BodyGap { reason: "conflicting module flag: $flag_key" }
+                }
+                if id < by_key.values_view()[ki].id {
+                    by_key.with_value_mut(ki, { mut slot =>
+                        slot.id = id
+                        slot.node = node.clone()
+                    })
+                }
+            }
+            .None => {
+                by_key.insert(move flag_key, MergedModuleFlag { id, node: node.clone(), behavior, value: move flag_val })
+                ()
+            }
+        }
+    }
+    let vals = by_key.values_view()
+    let order: Vec<u64> = [i for i in 0..vals.len()]
+    order.sort_unstable_by({ a, b => vals[a].id.cmp(vals[b].id) })
+    let out = "!llvm.module.flags = !{"
+    for i in 0..order.len() {
+        if i > 0 { out.push(", ") }
+        out.push(vals[order[i]].node)
+    }
+    out.push("}\n")
+    out
+}
+
 /// Returns `true` when `key` was freshly inserted, `false` when an identical row was already kept.
 priv fn shard_keep_fresh(mut assembly: ShardAssembly, key: str, row: str) -> bool fails { BodyGap } {
     match assembly.rows.index_of_str_opt(key) {
@@ -555,7 +824,7 @@ priv fn shard_keep_fresh(mut assembly: ShardAssembly, key: str, row: str) -> boo
 pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap } {
     match row.kind {
         RowKind.DebugUnits => if !assembly.debug_units.contains(row.key) { assembly.debug_units.push(row.key.clone()) }
-        RowKind.ModuleFlags => if assembly.debug_flag is .None { assembly.debug_flag = Option.Some(row.text.clone()) }
+        .ModuleFlags => parse_module_flags_refs(row.text, mut assembly.module_flags)?
         RowKind.Declare { kind: decl_kind } => if !assembly.definitions.contains_str(row.key) {
             if assembly.declares.contains_str(row.key) {
                 let ri = assembly.rows.index_of_str_opt(row.key) ?? fail BodyGap { reason: "missing shard declaration: ${row.key}" }
@@ -651,6 +920,7 @@ priv fn shard_tag_key(tag: u64, rkeys: [str], fkeys: [str], gkeys: [str]) -> vie
 pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { BodyGap } {
     let target = target_from_triple(cfg.target) ?? fail BodyGap { reason: "unknown shard target" }
     let layout = shard_layout(target)
+    let module_flags_line = shard_merge_module_flags(assembly.module_flags, assembly.rows)?
     let rkeys = assembly.rows.keys_view()
     let rvals = assembly.rows.values_view()
     let fkeys = assembly.fns.keys_view()
@@ -662,7 +932,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
     for i in 0..nr { cap = cap + rvals[i].len() }
     for i in 0..nf { cap = cap + ir_fn_size_est(fvals[i]) }
     for i in 0..ng { cap = cap + ir_glue_size_est(gvals[i]) }
-    if assembly.debug_flag is .Some(value) { cap = cap + value.len() }
+    cap = cap + module_flags_line.len()
     let tags: Vec<u64> = Vec.with_capacity(nr + nf + ng)
     for i in 0..nr { tags.push(i << 2u64) }
     for i in 0..nf { tags.push((i << 2u64) | 1u64) }
@@ -691,7 +961,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
         }
         out.push("}\n")
     }
-    if assembly.debug_flag is .Some(value) { out.push(value) }
+    if module_flags_line.len() > 0 { out.push(module_flags_line) }
     out
 }
 

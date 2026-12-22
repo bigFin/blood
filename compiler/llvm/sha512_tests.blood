@@ -118,9 +118,19 @@ test "clang lowers CryptoSha512Blocks on AArch64 Linux through a cached HWCAP_SH
         let asm_direct = simd_compile_asm(cc, "sha512_linux_direct", "aarch64-unknown-linux-gnu", ["-O3"], ir_direct)?
         assert asm_direct.contains("sha512h2") && !asm_direct.contains("getauxval")
 
-        // An explicit -sha3 answers false with zero helpers.
-        let ir_off = sha512_ir_for("aarch64-unknown-linux-gnu", SimdIsa.NeonCrypto, TargetCpuAttrs { cpu: "", features: "+sha3,-sha3" })?
-        assert !sha512_has_helpers(ir_off)
+        // Ordered overrides: +sha3,-sha3 disables while -sha3,+sha3 and grace+nocrypto+crypto re-enable direct lowering.
+        for off_f in ["+sha3,-sha3", "+sha512,-sha512", "-neon,+neon", "-crypto,-aes,-sha2,-sha3,-sm4,+crypto"] {
+            assert !sha512_has_helpers(sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: off_f.clone() })?)
+        }
+        assert !sha512_has_helpers(sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "grace+crypto+nocrypto", features: "" })?)
+        let ir_re_sha3 = sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: "-sha3,+sha3" })?
+        assert ir_re_sha3.contains("@__blood_sha512_arm") && !ir_re_sha3.contains("@__blood_hwcap_sha512")
+        let ir_re_grace = sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "neoverse-v2", features: "-crypto,-aes,-sha2,-sha3,-sm4,+crypto,+aes,+sha2,+sha3,+sm4" })?
+        assert ir_re_grace.contains("@__blood_sha512_arm") && !ir_re_grace.contains("@__blood_hwcap_sha512")
+        assert sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: "-neon,+neon,+sha3" })?.contains("@__blood_sha512_arm")
+        let ir_re_512 = sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: "-sha512,+sha512" })?
+        assert ir_re_512.contains("@__blood_sha512_arm") && ir_re_512.contains("@__blood_hwcap_sha512")
+        let ir_off = sha512_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: "+sha3,-sha3" })?
         let _ = simd_compile_asm(cc, "sha512_linux_off", "aarch64-unknown-linux-gnu", ["-O3"], ir_off)?
 
         // Masked target_attrs keep the CPU and negative overrides on #5.

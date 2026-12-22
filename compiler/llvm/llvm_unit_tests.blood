@@ -1735,7 +1735,7 @@ test "shard_clique_key groups sibling module functions and lifted closures deter
     assert shard_clique_key("entry.report") == "entry"
     assert shard_clique_key("main") == "main"
 
-    let a = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [], debug_flag: Option.None }
+    let a = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [] }
     shard_add_row(mut a, text_def_row("@blood$$demo.sum$$0011223344556677", "define hidden fastcc i64 @blood$$demo.sum$$0011223344556677(ptr noalias readonly align 8 %arg_0_ptr, i64 noundef %arg_0_len) ${loop_align(true)}#0 {\nentry:\n  br label %bb_1\nbb_1:\n  %n = add nuw i64 %arg_0_len, 1\n  %more = icmp ult i64 %n, 10\n  br i1 %more, label %bb_2, label %done\nbb_2:\n  br label %bb_1\ndone:\n  ret i64 %n\n}\n", false))?
     shard_add_row(mut a, text_def_row("@blood$$demo.leaf$$0011223344556678", "define available_externally fastcc i64 @blood$$demo.leaf$$0011223344556678() alwaysinline #0 {\nentry:\n  ret i64 1\n}\n", false))?
     shard_add_row(mut a, text_def_row("@__blood_drop_t_aa", "define linkonce_odr hidden void @__blood_drop_t_aa(ptr nonnull %p) inlinehint #0 comdat {\nentry:\n  ret void\n}\n", false))?
@@ -1811,7 +1811,7 @@ priv struct GlueShardRun { ir: str, unit_bytes: u64, glue_bodies: u64 }
 priv fn glue_scoped_shard(units: Vec<UnitInput>, cfg: ShardConfig, scope: GlueScope) -> GlueShardRun fails { Malformed, BodyGap } {
     let ordered: Map<str, u64> = Map.new()
     for i in 0..units.len() { ordered.insert(unit_sym_text(units[i].self_sym.fn_sym), i) }
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [], debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [] }
     let shard_glue: Set<str> = Set.new()
     let base: u64 = 0; let bytes: u64 = 0; let bodies: u64 = 0
     for sym in sorted_text(ordered.keys_view()) {

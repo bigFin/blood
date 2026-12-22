@@ -8,12 +8,14 @@
 /// 1..15 B tails (via `pshufb` on x86-64 SSSE3+, `tbl1` on AArch64 NEON, or
 /// portable `i128` shifts on generic x86-64). Uses `@llvm.x86.pclmulqdq` on
 /// x86-64 (gated once per call behind the cached `@__blood_has_pclmul` CPUID
-/// probe in `llvm_simd/crypto_probes.blood`) and `@llvm.aarch64.neon.pmull64` on AArch64
+/// probe in `probes.blood`) and `@llvm.aarch64.neon.pmull64` on AArch64
 /// (direct on `SimdIsa.NeonCrypto`, or gated once via Linux `getauxval(AT_HWCAP)`
 /// `HWCAP_PMULL` / Windows `IsProcessorFeaturePresent(30)`). Reuses attribute
 /// group `#3` (`+pclmul` on x86-64, `+aes` on AArch64) so no extra attribute
 /// group is introduced, and falls back to a compact table-less software loop on
-/// `< 16 B`, Wasm32, and CPUs without carry-less multiply.
+/// `< 16 B`, Wasm32, CPUs without carry-less multiply, and every target (including x86-64) whose
+/// target attributes disable carry-less multiply, crypto, or SSE/NEON (`-ssse3`/`-sse3` alone
+/// drops only the `pshufb` tail to `Shift128`).
 namespace compiler;
 
 /// Emits `BirOp.Crc32Ieee`: extracts `{ ptr, i64 }` from `data` and invokes the
@@ -84,15 +86,20 @@ priv fn crc32_shuf_global() -> str {
     out
 }
 
-priv fn crc32_tail_mode(target: LlvmTarget, isa: SimdIsa) -> CrcTailMode {
+/// Tail-folding strategy for `Crc32Ieee`; callers return early on [[clmul_hw_disabled]] first.
+priv fn crc32_tail_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> CrcTailMode {
+    let is_x86 = is_x86_64_target(target)
     if target_is_apple_arm64(target) {
         return if isa is SimdIsa.NeonCrypto { CrcTailMode.ArmTbl } else { CrcTailMode.Shift128 }
     }
-    match target {
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => match isa {
+    if is_x86 {
+        if !target_crypto_state(target, attrs).ssse3 { return .Shift128 }
+        return match isa {
             SimdIsa.X86Ssse3 | SimdIsa.X86Avx2 | SimdIsa.X86Avx512Bw => CrcTailMode.X86Pshufb
             _ => CrcTailMode.Shift128
         }
+    }
+    match target {
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => match isa {
             SimdIsa.Neon | SimdIsa.NeonCrypto => CrcTailMode.ArmTbl
             _ => CrcTailMode.Shift128
@@ -383,8 +390,12 @@ priv fn push_crc32_arm_helpers(attrs: TargetCpuAttrs, tail: CrcTailMode, mut tra
 /// [[push_crc32_ieee_decls]] so they deduplicate with `push_lane_op_decls` and `push_sha256_decls`.
 priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
     let ptr: PtrWidth = target_ptr_width(target)
-    let tail: CrcTailMode = crc32_tail_mode(target, isa)
     traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw_raw", crc32_sw_raw_ir(ptr), true))
+    if clmul_hw_disabled(target, attrs) {
+        traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+        return "@__blood_crc32_ieee_sw"
+    }
+    let tail: CrcTailMode = crc32_tail_mode(target, isa, attrs)
     if target_is_apple_arm64(target) {
         if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, mut traps); return "@__blood_crc32_ieee_arm" }
         traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
@@ -429,8 +440,9 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
 /// Emits shared shuffle intrinsic declarations (`pshuf.b.128` / `tbl1.v16i8`) and external C probe
 /// declarations (`getauxval` / `IsProcessorFeaturePresent`) needed by `Crc32Ieee`, deduplicating
 /// with `push_lane_op_decls` and `push_sha256_decls`.
-pub fn push_crc32_ieee_decls(target: LlvmTarget, isa: SimdIsa, mut set: Vec<EmitRow>) {
-    match crc32_tail_mode(target, isa) {
+pub fn push_crc32_ieee_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    if clmul_hw_disabled(target, attrs) { return }
+    match crc32_tail_mode(target, isa, attrs) {
         CrcTailMode.X86Pshufb => set.push(c_decl("llvm.x86.ssse3.pshuf.b.128", "declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind readnone"))
         CrcTailMode.ArmTbl => set.push(c_decl("llvm.aarch64.neon.tbl1.v16i8", "declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>) nounwind readnone"))
         CrcTailMode.Shift128 => ()

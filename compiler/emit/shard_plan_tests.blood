@@ -3438,3 +3438,64 @@ test "four-class LTO shard partitioning activates for Release ThinLTO only while
     assert !spt_has_hub_shard(p_full) && i_full.export_units == [exp_uid]
     assert p_full.shards == p_off.shards
 }
+
+test "cross-target shared objs_dir plan cache preserves parity across linux, darwin, and wasm32" {
+    provide { std.os.Libc } {
+        let old_v = blood.drive_core.env_text("BLOOD_VERIFY")
+        let old_c = blood.drive_core.env_text("BLOOD_QUERY_V2_COLD")
+        let old_home = blood.drive_core.env_text("HOME")
+        let old_la = blood.drive_core.env_text("LOCALAPPDATA")
+        let old_up = blood.drive_core.env_text("USERPROFILE")
+        defer {
+            blood.drive_core.host_setenv("BLOOD_VERIFY", old_v)
+            blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", old_c)
+            blood.drive_core.host_setenv("HOME", old_home)
+            blood.drive_core.host_setenv("LOCALAPPDATA", old_la)
+            blood.drive_core.host_setenv("USERPROFILE", old_up)
+        }
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        let dir = ed_scratch("spt-xtarget")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        spt_set_cache_home("$dir/home")
+        let objs = "$dir/objs"
+        let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 778, b: 0, c: 0, d: 0 }, "")?
+        let (base_p, _, _, _) = spt_synth_bundle(8, 4, 0, 99, .Program, .Program, false)?
+        let p_lin = blood.query.ClosedBundle { target: "x86_64-unknown-linux-gnu", ..base_p.clone() }
+        let p_mac = blood.query.ClosedBundle { target: "aarch64-apple-darwin", ..base_p.clone() }
+        let p_wasm = blood.query.ClosedBundle { target: "wasm32-unknown-unknown", ..base_p }
+        assert p_lin.roots() == p_mac.roots() && p_lin.roots() == p_wasm.roots()
+        let cc_lin = CcIdentity { version: "0", target: "x86_64-unknown-linux-gnu", flags: ["-march=x86-64-v3"] }
+        let cc_lin_nosha = CcIdentity { version: "0", target: "x86_64-unknown-linux-gnu", flags: ["-march=x86-64-v3", "-mno-sha"] }
+        assert emit_target_cpu_attrs(cc_lin).cpu == emit_target_cpu_attrs(cc_lin_nosha).cpu
+        let cc_mac = CcIdentity { version: "0", target: "aarch64-apple-darwin", flags: [] }
+        let cc_wasm = CcIdentity { version: "0", target: "wasm32-unknown-unknown", flags: [] }
+
+        let (cp_lin, ci_lin, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin, objs, emitter, 1, .None, false)?
+        let (cp_lin_nosha, ci_lin_nosha, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin_nosha, objs, emitter, 1, .None, false)?
+        let (cp_mac, ci_mac, _) = emit_build_direct_input_scanned(move p_mac.clone(), .Release, "clang", cc_mac, objs, emitter, 1, .None, false)?
+        let (cp_wasm, ci_wasm, _) = emit_build_direct_input_scanned(move p_wasm.clone(), .Release, "clang", cc_wasm, objs, emitter, 1, .None, false)?
+
+        let (wp_lin1, wi_lin1, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin, objs, emitter, 1, .None, true)?
+        assert wi_lin1.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_lin, ci_lin, wp_lin1, wi_lin1)?
+        let (wp_lin_hit, wi_lin_hit, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin, objs, emitter, 1, .None, true)?
+        assert !wi_lin_hit.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_lin, ci_lin, wp_lin_hit, wi_lin_hit)?
+        let (wp_feat1, wi_feat1, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin_nosha, objs, emitter, 1, .None, true)?
+        assert wi_feat1.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_lin_nosha, ci_lin_nosha, wp_feat1, wi_feat1)?
+        let (wp_feat_hit, wi_feat_hit, _) = emit_build_direct_input_scanned(move p_lin.clone(), .Release, "clang", cc_lin_nosha, objs, emitter, 1, .None, true)?
+        assert !wi_feat_hit.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_lin_nosha, ci_lin_nosha, wp_feat_hit, wi_feat_hit)?
+        let (wp_mac, wi_mac, _) = emit_build_direct_input_scanned(move p_mac, .Release, "clang", cc_mac, objs, emitter, 1, .None, true)?
+        assert wi_mac.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_mac, ci_mac, wp_mac, wi_mac)?
+        let (wp_wasm, wi_wasm, _) = emit_build_direct_input_scanned(move p_wasm, .Release, "clang", cc_wasm, objs, emitter, 1, .None, true)?
+        assert wi_wasm.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_wasm, ci_wasm, wp_wasm, wi_wasm)?
+        let (wp_lin2, wi_lin2, _) = emit_build_direct_input_scanned(move p_lin, .Release, "clang", cc_lin, objs, emitter, 1, .None, true)?
+        assert wi_lin2.entry_unit.rendered_in_process
+        spt_assert_plan_parity(cp_lin, ci_lin, wp_lin2, wi_lin2)?
+    }
+}

@@ -238,7 +238,7 @@ test "clang lowers CryptoSha1Blocks on x86-64 through a cached SHA-NI CPUID prob
         assert asm_masked.contains("sha1rnds4")
 
         // Unrelated prefix-sharing flags (-sha3, -sha512, -sse4.2) do not disable SHA-1.
-        for keep_f in ["-sha3", "-sha512", "-sse4.2"] {
+        for keep_f in ["-sha3", "-sha512", "-sse4.2", "-sse-unaligned-mem"] {
             let ir_keep = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2, TargetCpuAttrs { cpu: "", features: keep_f.clone() })?
             assert ir_keep.contains("@__blood_sha1_shani")
         }
@@ -264,7 +264,7 @@ test "clang lowers CryptoSha1Blocks to false without helpers on Windows ARM64, w
         assert !sha1_has_helpers(ir_gen)
         let _ = simd_compile_asm(cc, "sha1_x64_gen", "x86_64-unknown-linux-gnu", ["-O3"], ir_gen)?
 
-        let off_x64: Vec<str> = ["-sha", "+nosha", "+sha,-sha", "-sha1", "+nosha1", "-sha2", "+nosha2", "-crypto", "+nocrypto", "-ssse3", "-sse4.1", "-sse2", "-sse"]
+        let off_x64: Vec<str> = ["-sha", "+nosha", "+sha,-sha", "-sha1", "+nosha1", "-sha2", "+nosha2", "-crypto", "+nocrypto", "-sse3", "-ssse3", "-sse4.1", "-sse2", "-sse"]
         for f in off_x64 {
             let ir_off = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2, TargetCpuAttrs { cpu: "", features: f.clone() })?
             assert !sha1_has_helpers(ir_off)
@@ -273,6 +273,17 @@ test "clang lowers CryptoSha1Blocks to false without helpers on Windows ARM64, w
         let _ = simd_compile_asm(cc, "sha1_x64_off", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir_nosha)?
         let ir_cpu_off = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3+nosha", features: "" })?
         assert !sha1_has_helpers(ir_cpu_off)
+        assert !sha1_has_helpers(sha1_ir_for("x86_64-unknown-linux-gnu", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3+sha+nosha", features: "" })?)
+        assert sha1_has_helpers(sha1_ir_for("x86_64-unknown-linux-gnu", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3+nosha+sha", features: "" })?)
+        assert sha1_has_helpers(sha1_ir_for("x86_64-unknown-linux-gnu", .X86Avx2, TargetCpuAttrs { cpu: "", features: "-sha,+sha" })?)
+        assert sha1_has_helpers(sha1_ir_for("x86_64-unknown-linux-gnu", .X86Avx2, TargetCpuAttrs { cpu: "", features: "-sse4.1,+sse4.1" })?)
+        assert sha1_has_helpers(sha1_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "cortex-a72+nocrypto+crypto", features: "" })?)
+        assert !sha1_has_helpers(sha1_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "cortex-a72+crypto+nocrypto", features: "" })?)
+        assert sha1_has_helpers(sha1_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: "-crypto,-aes,-sha2,-sha3,-sm4,+crypto" })?)
+        for f in ["-neon", "-neon,+neon", "+nosimd", "-fp-armv8", "+nofp"] {
+            assert !sha1_has_helpers(sha1_ir_for("aarch64-apple-darwin", .NeonCrypto, TargetCpuAttrs { cpu: "", features: f.clone() })?)
+            assert !sha1_has_helpers(sha1_ir_for("aarch64-unknown-linux-gnu", .NeonCrypto, TargetCpuAttrs { cpu: "", features: f.clone() })?)
+        }
 
         let ir_win = sha1_ir_for("aarch64-pc-windows-msvc", SimdIsa.NeonCrypto, TargetCpuAttrs {})?
         assert !sha1_has_helpers(ir_win) && !ir_win.contains("IsProcessorFeaturePresent")

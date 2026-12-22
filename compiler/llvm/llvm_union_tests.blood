@@ -54,7 +54,7 @@ priv fn u_emit(m0: BirModule, f: BirFunction) -> str fails { Malformed, BodyGap 
 priv fn u_emit_shard(m0: BirModule, f: BirFunction) -> str fails { Malformed, BodyGap } {
     let m = m0.clone()
     m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     let em = emit_fn_unit_in_shard(ir_probe_unit(u_wire(m), [])?, 0u64, mut shard_glue)?
     for r in em.rows { shard_add_row(mut assembly, r)? }

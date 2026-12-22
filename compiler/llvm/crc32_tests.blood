@@ -227,3 +227,47 @@ test "Crc32Ieee emitted folding matches bitwise reference on host across all tie
         }
     }
 }
+
+test "crc32 honours disabled CPU crypto and SIMD features" {
+    for f in ["-pclmul", "+nopclmul", "+pclmul,-pclmul", "-crypto", "+nocrypto", "+crypto,-crypto", "-sse", "-sse2", "-sse,+sse"] {
+        let u = ir_probe_unit(crc32_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = .X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("call fastcc i32 @__blood_crc32_ieee_sw(")
+        assert !ir.contains("attributes #3") && !ir.contains("@__blood_crc32_ieee_x86") && !ir.contains("@__blood_has_pclmul") && !ir.contains("pshuf.b")
+    }
+    for (f, want_pshuf) in [("-ssse3", false), ("-sse3", false), ("+ssse3,-ssse3", false), ("-ssse3,+ssse3", true), ("-pclmul,+pclmul", true), ("-crypto,+crypto", true)] {
+        let u = ir_probe_unit(crc32_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = .X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("@__blood_crc32_ieee_x86") && ir.contains("pshuf.b") == want_pshuf && ir.contains("@__blood_crc32_shuf") == want_pshuf
+    }
+    for keep in ["+v9a,+aes,+sve-aes", "+v9a,+aes,+sve2-aes", "-crypto,-aes,-sha2,-sha3,-sm4,+crypto", "-pmull,+pmull", "-aes,+aes"] {
+        let u = ir_probe_unit(crc32_probe_wire("aarch64-unknown-linux-gnu"), [])?
+        u.simd_isa = .NeonCrypto
+        u.target_attrs = TargetCpuAttrs { cpu: "", features: keep.clone() }
+        let ir = emit_fn_unit(u)?
+        assert ir.contains("@__blood_crc32_ieee_arm") && ir.contains("attributes #3")
+    }
+    for f in ["-aes", "+noaes", "+aes,-aes", "+v9a,+sve2-aes,-aes", "+v9a -aes", "-pmull", "+nopmull", "-crypto", "+nocrypto", "+crypto,-crypto", "-neon", "+nosimd", "-fp-armv8", "+nofp"] {
+        for (triple, isa) in [("aarch64-apple-darwin", SimdIsa.NeonCrypto), ("aarch64-unknown-linux-gnu", .Neon), ("aarch64-pc-windows-msvc", .Neon), ("aarch64-pc-windows-msvc", .NeonCrypto)] {
+            let u = ir_probe_unit(crc32_probe_wire(triple), [])?
+            u.simd_isa = isa
+            u.target_attrs = TargetCpuAttrs { cpu: "", features: f.clone() }
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("call fastcc i32 @__blood_crc32_ieee_sw(")
+            assert !ir.contains("attributes #3") && !ir.contains("@__blood_crc32_ieee_arm") && !ir.contains("getauxval") && !ir.contains("IsProcessorFeaturePresent") && !ir.contains("tbl1.v16i8")
+        }
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let u = ir_probe_unit(crc32_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = .X86Avx2
+        u.target_attrs = TargetCpuAttrs { cpu: "x86-64", features: "-x87,-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-pclmul" }
+        let asm = simd_compile_asm(cc, "crc32_nosse", "x86_64-unknown-linux-gnu", ["-O2"], emit_fn_unit(u)?)?
+        assert !asm.contains("%xmm") && !asm.contains("%ymm") && !asm.contains("pclmul") && !asm.contains("cpuid")
+    }
+}

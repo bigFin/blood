@@ -158,7 +158,7 @@ priv fn emit_mul_high(mut out: str, fe: FnEmitter, ty: str, bw: u64, l: str, r: 
 /// Low 64 bits of the GF(2) carry-less product of two u64s, through the target's
 /// clmul_u64_mode helper (pclmulqdq, pmull64, or the portable software loop).
 pub fn emit_clmul_u64(mut out: str, mut fe: FnEmitter, l: str, r: str, d: str) {
-    let mode = clmul_u64_mode(fe.target, fe.simd_isa)
+    let mode = clmul_u64_mode(fe.target, fe.simd_isa, fe.target_attrs)
     let helper: str = push_clmul_u64_helper(mode, fe.target_attrs, mut fe.traps)
     inst_ir4(mut out, fe, "  ~0 = call fastcc i64 ~1(i64 ~2, i64 ~3)", d, helper, l, r)
 }

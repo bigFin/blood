@@ -5,7 +5,9 @@
 /// - `true` when executed in hardware (AES-NI / PCLMULQDQ on x86-64, ARMv8
 ///   AES / PMULL64 on AArch64), after writing `dst` / updating `tag`.
 /// - `false` without writing `dst` / `tag` when hardware support is absent
-///   (including Wasm32 and non-crypto CPUs), so callers such as `pkg/tls`
+///   (including Wasm32 and non-crypto CPUs) or when target attributes disable
+///   the required AES, PCLMUL/PMULL, crypto, or SIMD features on any target
+///   (including x86-64), emitting zero helpers or probes, so callers such as `pkg/tls`
 ///   fall back to their existing constant-time bitsliced/SIMD software code
 ///   with zero S-box lookup tables or extra `.text` bloat in emitted IR.
 ///
@@ -28,7 +30,7 @@
 /// - x86-64 AES-NI appends `+aes` to inherited `TargetCpuAttrs` in `attributes #4` (via `target_feature_attr_row`)
 ///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25).
 /// - x86-64 GHASH reuses `attributes #3` with `+pclmul` appended to inherited `TargetCpuAttrs`
-///   and `@__blood_has_pclmul` from `llvm_simd/crypto_probes.blood` / `crc32.blood`.
+///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`.
 /// - AArch64 AES-CTR and GHASH both reuse `attributes #3` with `+aes` appended to inherited `TargetCpuAttrs`
 ///   (direct on `SimdIsa.NeonCrypto`; cached `getauxval(16)` `HWCAP_AES=8` /
 ///   `HWCAP_PMULL=16` on Linux; `IsProcessorFeaturePresent(30)` on Windows).
@@ -479,13 +481,21 @@ priv fn push_ghash_arm_helpers(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) 
     push_ghash_common_helpers("@__blood_ghash_arm", "@__blood_ghash_pows_arm", "@__blood_crc32_arm_clmul", true, mut traps)
 }
 
+/// Which AES-GCM hardware intrinsic is requesting shared preamble declarations.
+@derive(Copy, Eq)
+pub enum AesGcmOp { AesCtr, Ghash }
+
 /// Emits shared `c_decls` for `CryptoAesCtrXor` / `CryptoGhashBlocks` (`llvm.bswap.i32`,
 /// `getauxval`, `IsProcessorFeaturePresent`) so they deduplicate with `push_sha256_decls`.
-pub fn push_aes_gcm_decls(target: LlvmTarget, isa: SimdIsa, need_bswap: bool, mut set: Vec<EmitRow>) {
-    let is_x64 = target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
+pub fn push_aes_gcm_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, op: AesGcmOp, mut set: Vec<EmitRow>) {
+    let disabled = match op {
+        .AesCtr => aes_hw_disabled(target, attrs)
+        .Ghash => clmul_hw_disabled(target, attrs)
+    }
+    if disabled { return }
     let is_arm = target_is_apple_arm64(target) || target is LlvmTarget.Aarch64Linux || target is LlvmTarget.Aarch64Android || target is LlvmTarget.Aarch64Windows
     let apple_off = target_is_apple_arm64(target) && !(isa is SimdIsa.NeonCrypto)
-    if need_bswap && (is_x64 || (is_arm && !apple_off)) {
+    if (op is .AesCtr) && (is_x86_64_target(target) || (is_arm && !apple_off)) {
         set.push(c_decl("llvm.bswap.i32", DECL_BSWAP_I32))
     }
     if !(isa is SimdIsa.NeonCrypto) {
@@ -511,11 +521,11 @@ pub fn emit_crypto_aes_ctr_xor(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bir
         trap_guard(mut out, mut fe, TrapGuard { cond: "%ac_rb_$n", bad: "ac_trap_$n", ok: "ac_ok_$n" }, "bounds_check")
     }
     let rr = reg_ssa(fe, dst_ok)
-    let mode_sym: str = if fe.monotonic_contracts {
+    let mode_sym: str = if fe.monotonic_contracts || aes_hw_disabled(c.target, c.target_attrs) {
         "none"
     } else if target_is_apple_arm64(c.target) {
         if c.simd_isa is SimdIsa.NeonCrypto { push_aes_arm_helpers(c.target_attrs, mut fe.traps); "direct:@__blood_aes_ctr_arm" } else { "none" }
-    } else if c.target is LlvmTarget.X86_64Linux || c.target is LlvmTarget.X86_64MacOs || c.target is LlvmTarget.X86_64Windows {
+    } else if is_x86_64_target(c.target) {
         fe.traps.sites.push(c_decl("llvm.x86.aesni.aesenc", "declare <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64>, <2 x i64>) nounwind readnone"))
         fe.traps.sites.push(c_decl("llvm.x86.aesni.aesenclast", "declare <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64>, <2 x i64>) nounwind readnone"))
         fe.traps.sites.push(target_feature_attr_row("#4", "+aes", c.target_attrs))
@@ -567,11 +577,11 @@ pub fn emit_crypto_ghash_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         trap_guard(mut out, mut fe, TrapGuard { cond: "%gh_bad_$n", bad: "gh_trap_$n", ok: "gh_ok_$n" }, "bounds_check")
     }
     let rr = reg_ssa(fe, dst_ok)
-    let (raw_sym, pows_sym, is_direct): (str, str, bool) = if fe.monotonic_contracts {
+    let (raw_sym, pows_sym, is_direct): (str, str, bool) = if fe.monotonic_contracts || clmul_hw_disabled(c.target, c.target_attrs) {
         ("", "", false)
     } else if target_is_apple_arm64(c.target) {
         if c.simd_isa is SimdIsa.NeonCrypto { push_ghash_arm_helpers(c.target_attrs, mut fe.traps); ("@__blood_ghash_arm", "@__blood_ghash_pows_arm", true) } else { ("", "", false) }
-    } else if c.target is LlvmTarget.X86_64Linux || c.target is LlvmTarget.X86_64MacOs || c.target is LlvmTarget.X86_64Windows {
+    } else if is_x86_64_target(c.target) {
         fe.traps.sites.push(c_decl("llvm.x86.pclmulqdq", "declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8 immarg) nounwind readnone"))
         fe.traps.sites.push(target_feature_attr_row("#3", "+pclmul", c.target_attrs))
         fe.traps.sites.push(global_row("@__blood_cpuid_pclmul", "@__blood_cpuid_pclmul = internal global i8 0, align 1\n", true))

@@ -230,20 +230,21 @@ test "simd_isa_for maps target triples and clang CPU flags accurately" {
     assert simd_isa_for(LlvmTarget.Aarch64Linux, arm9.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Windows, arm9.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Linux, arm9c.view_of()) == SimdIsa.NeonCrypto
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, arm9.view_of())) is ClmulMode.ArmPmullLinuxProbe
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, arm9c.view_of())) is ClmulMode.ArmPmull
+    let no_attrs = TargetCpuAttrs {}
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, arm9.view_of()), no_attrs) is .ArmPmullLinuxProbe
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, arm9c.view_of()), no_attrs) is .ArmPmull
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neo.view_of()) == SimdIsa.NeonCrypto
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neono.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neonoa.view_of()) == SimdIsa.Neon
     // Armv9 Neoverse leaves crypto/PMULL optional in Clang; bare n2/v2 stay Neon, +crypto opts in.
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neo_n2.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neo_v2.view_of()) == SimdIsa.Neon
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, neo_n2.view_of())) is ClmulMode.ArmPmullLinuxProbe
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, neo_v2.view_of())) is ClmulMode.ArmPmullLinuxProbe
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, neo_n2.view_of()), no_attrs) is .ArmPmullLinuxProbe
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, neo_v2.view_of()), no_attrs) is .ArmPmullLinuxProbe
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neo_n2c.view_of()) == SimdIsa.NeonCrypto
     assert simd_isa_for(LlvmTarget.Aarch64Linux, neo_v2c.view_of()) == SimdIsa.NeonCrypto
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, neo_n2c.view_of())) is ClmulMode.ArmPmull
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, simd_isa_for(LlvmTarget.Aarch64Linux, neo_v2c.view_of())) is ClmulMode.ArmPmull
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, neo_n2c.view_of()), no_attrs) is .ArmPmull
+    assert clmul_u64_mode(.Aarch64Linux, simd_isa_for(.Aarch64Linux, neo_v2c.view_of()), no_attrs) is .ArmPmull
     assert simd_isa_for(LlvmTarget.Aarch64MacOs, empty.view_of()) == SimdIsa.NeonCrypto
     assert simd_isa_for(LlvmTarget.Aarch64MacOs, m3.view_of()) == SimdIsa.NeonCrypto
     // Unprobed literal -march=native stays at conservative baseline (matching LLVM fallback).
@@ -274,25 +275,25 @@ test "simd_isa_for maps target triples and clang CPU flags accurately" {
     let mac_no_neon: Vec<str> = ["-mcpu=apple-m1", "-Xclang", "-target-feature", "-Xclang", "-neon"]
     assert simd_isa_for(LlvmTarget.Aarch64MacOs, mac_no_aes.view_of()) == SimdIsa.Neon
     assert simd_isa_for(LlvmTarget.Aarch64MacOs, mac_no_neon.view_of()) == SimdIsa.Generic
-    assert clmul_u64_mode(LlvmTarget.X86_64Linux, SimdIsa.X86Avx2) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.X86_64Linux, SimdIsa.X86Avx512Bw) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.X86_64MacOs, SimdIsa.X86Avx2) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.X86_64Windows, SimdIsa.X86Avx512Bw) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.X86_64Linux, SimdIsa.Generic) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.X86_64Linux, SimdIsa.X86Ssse3) is ClmulMode.X86Pclmul
-    assert clmul_u64_mode(LlvmTarget.Aarch64MacOs, SimdIsa.NeonCrypto) is ClmulMode.ArmPmull
-    assert clmul_u64_mode(LlvmTarget.Aarch64MacOs, SimdIsa.Neon) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Aarch64MacOs, SimdIsa.Generic) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.NeonCrypto) is ClmulMode.ArmPmull
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.Neon) is ClmulMode.ArmPmullLinuxProbe
-    assert clmul_u64_mode(LlvmTarget.Aarch64Linux, SimdIsa.Generic) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Aarch64Windows, SimdIsa.NeonCrypto) is ClmulMode.ArmPmull
-    assert clmul_u64_mode(LlvmTarget.Aarch64Windows, SimdIsa.Neon) is ClmulMode.ArmPmullWinProbe
-    assert clmul_u64_mode(LlvmTarget.Aarch64Windows, SimdIsa.Generic) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Wasm32Unknown, SimdIsa.WasmSimd128) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Wasm32Unknown, SimdIsa.X86Avx2) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Wasm32Wasi, SimdIsa.Generic) is ClmulMode.Software
-    assert clmul_u64_mode(LlvmTarget.Wasm32Wasi, SimdIsa.NeonCrypto) is ClmulMode.Software
+    assert clmul_u64_mode(.X86_64Linux, .X86Avx2, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.X86_64Linux, .X86Avx512Bw, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.X86_64MacOs, .X86Avx2, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.X86_64Windows, .X86Avx512Bw, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.X86_64Linux, .Generic, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.X86_64Linux, .X86Ssse3, no_attrs) is .X86Pclmul
+    assert clmul_u64_mode(.Aarch64MacOs, .NeonCrypto, no_attrs) is .ArmPmull
+    assert clmul_u64_mode(.Aarch64MacOs, .Neon, no_attrs) is .Software
+    assert clmul_u64_mode(.Aarch64MacOs, .Generic, no_attrs) is .Software
+    assert clmul_u64_mode(.Aarch64Linux, .NeonCrypto, no_attrs) is .ArmPmull
+    assert clmul_u64_mode(.Aarch64Linux, .Neon, no_attrs) is .ArmPmullLinuxProbe
+    assert clmul_u64_mode(.Aarch64Linux, .Generic, no_attrs) is .Software
+    assert clmul_u64_mode(.Aarch64Windows, .NeonCrypto, no_attrs) is .ArmPmull
+    assert clmul_u64_mode(.Aarch64Windows, .Neon, no_attrs) is .ArmPmullWinProbe
+    assert clmul_u64_mode(.Aarch64Windows, .Generic, no_attrs) is .Software
+    assert clmul_u64_mode(.Wasm32Unknown, .WasmSimd128, no_attrs) is .Software
+    assert clmul_u64_mode(.Wasm32Unknown, .X86Avx2, no_attrs) is .Software
+    assert clmul_u64_mode(.Wasm32Wasi, .Generic, no_attrs) is .Software
+    assert clmul_u64_mode(.Wasm32Wasi, .NeonCrypto, no_attrs) is .Software
 
     // Exact flag tokens and left-to-right last-flag-wins ordering on x86-64, ARM64, and wasm32.
     let x_avx2_off: Vec<str> = ["-mavx2", "-mno-avx2"]
@@ -3136,14 +3137,21 @@ test "clang preserves masked target_attrs on #2 for sha256" {
         assert !asm_z.contains("vpternlog") && !asm_z.contains("vmovdqu64") && !asm_z.contains("xmm16") && !asm_z.contains("xmm17")
         assert asm_z.contains("sha256rnds2")
 
-        // Masked haswell (-avx,-sha): SHA-NI helper stays legacy SSE.
+        // Masked haswell (-avx): SHA-NI helper stays legacy SSE.
         let uh = ir_probe_unit(simd_probe_swizzle_sha_wire("x86_64-unknown-linux-gnu"), [])?
         uh.simd_isa = SimdIsa.X86Ssse3
-        uh.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "-avx,-sha" }
+        uh.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "-avx" }
         let ir_h = emit_fn_unit(uh)?
-        assert ir_h.contains("attributes #2 = { nounwind \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,-sha,+sha,+ssse3,+sse4.1\" }")
+        assert ir_h.contains("attributes #2 = { nounwind \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,+sha,+ssse3,+sse4.1\" }")
         let asm_h = simd_compile_asm(cc, "sha256_haswell_masked", "x86_64-unknown-linux-gnu", ["-O3", "-march=haswell"], ir_h)?
         assert asm_h.contains("sha256rnds2") && !asm_h.contains("vmovdqu") && !asm_h.contains("vpxor")
+
+        // Explicit -sha suppresses SHA-NI and falls back to scalar SHA-256.
+        let uh_off = ir_probe_unit(simd_probe_swizzle_sha_wire("x86_64-unknown-linux-gnu"), [])?
+        uh_off.simd_isa = .X86Ssse3
+        uh_off.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "-avx,-sha" }
+        let ir_h_off = emit_fn_unit(uh_off)?
+        assert ir_h_off.contains("@__blood_sha256_scalar") && !ir_h_off.contains("@__blood_sha256_shani") && !ir_h_off.contains("attributes #2")
 
         // "native" omits target-cpu but keeps features.
         let un = ir_probe_unit(simd_probe_swizzle_sha_wire("x86_64-unknown-linux-gnu"), [])?

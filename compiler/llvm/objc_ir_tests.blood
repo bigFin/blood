@@ -753,7 +753,7 @@ priv fn objc_block_live_wire(target_triple: str) -> BirWire {
 
 test "Objective-C block units merge cleanly into a shared shard without record collisions" {
     let wire = objc_block_live_wire("aarch64-apple-darwin")
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     for def in [0u32, 4u32, 5u32, 6u32, 20u32, 21u32, 22u32] {
         let base_inp = fixture_unit_input(wire, def, StepCount.Off, false)?
@@ -778,7 +778,7 @@ test "Objective-C block units merge cleanly into a shared shard without record c
         shard_test_write("$dir/arm64.ll", ir)?
         let out_arm = shard_test_command(["-c", "$cc -x ir -Wno-override-module -target arm64-apple-macos15 -c \"$$1/arm64.ll\" -o \"$$1/arm64.o\" && echo OK", "sh", dir.clone()])?
         let wire_x64 = objc_block_live_wire("x86_64-apple-darwin")
-        let asm_x64 = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+        let asm_x64 = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
         let glue_x64: Set<str> = Set.new()
         for def in [0u32, 4u32, 5u32, 6u32, 20u32, 21u32, 22u32] {
             let base_inp = fixture_unit_input(wire_x64, def, StepCount.Off, false)?
@@ -798,7 +798,7 @@ test "Objective-C block units merge cleanly into a shared shard without record c
 test "Live Darwin Zero-RC ObjC Blocks: dispatch_sync BlockView, dispatch_async OnceBlock move str + cancel + double-call trap, and NSNotificationCenter ObjcBlock" {
     if std.os.linux() { return }
     let wire = objc_block_live_wire("aarch64-apple-darwin")
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     let fn_syms: Vec<str> = Vec.new()
     for def in [0u32, 4u32, 5u32, 6u32, 20u32, 21u32, 22u32] {
@@ -1152,8 +1152,8 @@ test "Non-Darwin targets stub @objc_msgSend, @objc_msgSendSuper2, ObjC blocks, a
         let decls = row_lines(collect_unit_c_decls(m, tgt, ops, mut memo)?)
         let joined: str = ""
         for d in decls { joined.push(d); joined.push("\n") }
-        assert joined.contains("define internal void @objc_msgSend() {\n  call void @llvm.trap()\n  unreachable\n}")
-        assert joined.contains("define internal void @objc_msgSendSuper2() {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert joined.contains("define internal void @objc_msgSend() #1 {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert joined.contains("define internal void @objc_msgSendSuper2() #1 {\n  call void @llvm.trap()\n  unreachable\n}")
         assert !joined.contains("declare void @objc_msgSend()") && !joined.contains("declare void @objc_msgSendSuper2()")
         assert joined.contains("declare void @llvm.trap()")
         for sym in ["class_addIvar", "class_getInstanceVariable", "class_getInstanceSize", "object_getClass", "ivar_getOffset"] { assert target_lacks_c_symbol(tgt, sym) }
@@ -1162,10 +1162,10 @@ test "Non-Darwin targets stub @objc_msgSend, @objc_msgSendSuper2, ObjC blocks, a
         let bjoined: str = ""
         for d in row_lines(bdecls) { bjoined.push(d); bjoined.push("\n") }
         assert bjoined.contains("@_NSConcreteStackBlock = internal global ptr null, align 8")
-        assert bjoined.contains("define internal ptr @_Block_copy(ptr) nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
-        assert bjoined.contains("define internal void @_Block_release(ptr) nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
-        assert bjoined.contains("define internal ptr @objc_autoreleasePoolPush() nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
-        assert bjoined.contains("define internal void @objc_autoreleasePoolPop(ptr) nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert bjoined.contains("define internal ptr @_Block_copy(ptr) nounwind #1 {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert bjoined.contains("define internal void @_Block_release(ptr) nounwind #1 {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert bjoined.contains("define internal ptr @objc_autoreleasePoolPush() nounwind #1 {\n  call void @llvm.trap()\n  unreachable\n}")
+        assert bjoined.contains("define internal void @objc_autoreleasePoolPop(ptr) nounwind #1 {\n  call void @llvm.trap()\n  unreachable\n}")
         assert !bjoined.contains("external global ptr") && !bjoined.contains("declare ptr @_Block_copy")
 
         let globals: str = ""
@@ -1176,7 +1176,7 @@ test "Non-Darwin targets stub @objc_msgSend, @objc_msgSendSuper2, ObjC blocks, a
     }
 
     let wire = objc_block_live_wire("x86_64-unknown-linux-gnu")
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     for def in [0u32, 4u32, 5u32, 6u32, 20u32, 21u32, 22u32] {
         let base_inp = fixture_unit_input(wire, def, StepCount.Off, false)?
@@ -1232,10 +1232,10 @@ test "Darwin block runtime decls omit nounwind so clang -O2 keeps invoke landing
         for set in [rows, bdecls] {
             let text: str = ""
             for line in row_lines(set) { text.push(line); text.push("\n") }
-            assert text.contains("define internal ptr @_Block_copy(ptr) nounwind {\n")
-            assert text.contains("define internal void @_Block_release(ptr) nounwind {\n")
-            assert text.contains("define internal ptr @objc_autoreleasePoolPush() nounwind {\n")
-            assert text.contains("define internal void @objc_autoreleasePoolPop(ptr) nounwind {\n")
+            assert text.contains("define internal ptr @_Block_copy(ptr) nounwind #1 {\n")
+            assert text.contains("define internal void @_Block_release(ptr) nounwind #1 {\n")
+            assert text.contains("define internal ptr @objc_autoreleasePoolPush() nounwind #1 {\n")
+            assert text.contains("define internal void @objc_autoreleasePoolPop(ptr) nounwind #1 {\n")
         }
     }
     provide { std.os.Libc } {
@@ -1306,7 +1306,7 @@ test "Same unit combining CParam.Block with direct objc_autoreleasePoolPush, _Bl
     } }
     wire.module.functions[f_idx] = BirFunctionEntry { def: 0, function: f0 }
 
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     let inp = fixture_unit_input(wire, 0u32, StepCount.Off, false)?
     let em = emit_fn_unit_in_shard(inp.clone(), 0u64, mut shard_glue)?
@@ -1444,6 +1444,7 @@ test "Non-Darwin missing-symbol calls emit exact void () trap calls without ABI 
     ir.push("define i32 @missing_abi_smoke(ptr %s0, i64 %r4, i8 %r6) {\nentry:\n  %areg_0 = alloca i64, align 8\n  %areg_9 = alloca [48 x i8], align 8\n")
     ir.push(body)
     ir.push("  %z = zext i1 %r5 to i32\n  %t = add i32 %r7, %r8\n  %out = add i32 %t, %z\n  ret i32 %out\n}\n")
+    ir.push(UNIT_ATTRS)
     assert ir.contains("define internal void @class_addIvar()")
     assert ir.contains("define internal void @objc_msgSend()")
     assert ir.contains("define internal void @kqueue()")
@@ -1845,7 +1846,7 @@ test "ObjC block taking [bool] emits slice byte-overflow and bool-tag validation
     }
     m.functions = [BirFunctionEntry { def: 0, function: f_caller }, BirFunctionEntry { def: 1, function: f_cb }]
     let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
-    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new(), debug_flag: Option.None }
+    let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_glue: Set<str> = Set.new()
     let inp = fixture_unit_input(wire, 0u32, StepCount.Off, false)?
     let em = emit_fn_unit_in_shard(move inp, 0u64, mut shard_glue)?

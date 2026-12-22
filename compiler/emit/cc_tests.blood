@@ -7791,3 +7791,165 @@ test "compile_objects and native c_sources routes refuse a Clang lacking wasm32 
         assert std.text.contains(werr, "BLOOD_CC=")
     }
 }
+
+priv fn cc_crypto_inst(op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { origin: .None, op: op.clone(), body_start: 0, body_len: 0 }
+}
+
+priv fn cc_crypto_load(dst: u32, root: u32) -> compiler.BirInst {
+    let at = compiler.BirPlace { root, projections: [] }
+    compiler.BirInst {
+        origin: .None,
+        op: .LoadPlace { dst, place: at.clone() },
+        body_start: 0,
+        body_len: 0,
+        ownership: .Some(.Copy { dst, access: .Root { at } }),
+    }
+}
+
+priv fn cc_emit_all_crypto_ir_for(triple: str, flags: Vec<str>) -> str fails { compiler.BodyGap, std.Malformed } {
+    let cc = CcIdentity { version: "clang", target: triple.clone(), flags: flags.clone() }
+    let attrs = emit_target_cpu_attrs(cc)
+    let target = compiler.target_from_triple(triple) ?? fail compiler.BodyGap { reason: "unknown triple: $triple" }
+    let isa = compiler.simd_isa_for(target, flags.view_of())
+    let no_rc = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let no_io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+    // types: 0=bool, 1=u8, 2=u32, 3=u64, 4=[u8], 5=[u32], 6=[u64]
+    let tys: Vec<compiler.BirTypeNode> = [
+        .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 },
+        .Slice { elem: 1 }, .Slice { elem: 2 }, .Slice { elem: 3 },
+    ]
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "st", slot: 0, ty: 5, convention: .Inout },
+        compiler.BirParam { name: "dst", slot: 1, ty: 4, convention: .Inout },
+        compiler.BirParam { name: "tag", slot: 2, ty: 4, convention: .Inout },
+        compiler.BirParam { name: "buf", slot: 3, ty: 4, convention: .Read },
+        compiler.BirParam { name: "a", slot: 4, ty: 3, convention: .Read },
+        compiler.BirParam { name: "b", slot: 5, ty: 3, convention: .Read },
+        compiler.BirParam { name: "st64", slot: 6, ty: 6, convention: .Inout },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "st", ty: 5, kind: .ParamInout },
+        compiler.BirSlot { id: 1, name: "dst", ty: 4, kind: .ParamInout },
+        compiler.BirSlot { id: 2, name: "tag", ty: 4, kind: .ParamInout },
+        compiler.BirSlot { id: 3, name: "buf", ty: 4, kind: .ParamBorrow },
+        compiler.BirSlot { id: 4, name: "a", ty: 3, kind: .ParamValue },
+        compiler.BirSlot { id: 5, name: "b", ty: 3, kind: .ParamValue },
+        compiler.BirSlot { id: 6, name: "st64", ty: 6, kind: .ParamInout },
+    ]
+    let reg_tys: Vec<u32> = [4, 3, 3, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0]
+    let insts: Vec<compiler.BirInst> = [
+        cc_crypto_load(0, 3),
+        cc_crypto_load(1, 4),
+        cc_crypto_load(2, 5),
+        cc_crypto_inst(.Const { dst: 3, value: .Scalar { scalar: .U32, bits: 0 } }),
+        cc_crypto_inst(.CryptoSha256Blocks { state: compiler.BirPlace { root: 0, projections: [] }, blocks: 0, bounds: .Proved }),
+        cc_crypto_inst(.Crc32Ieee { dst: 4, crc: 3, data: 0 }),
+        cc_crypto_inst(.Binary { dst: 5, operand_ty: 3, op: .Clmul, lhs: 1, rhs: 2 }),
+        cc_crypto_inst(.CryptoAesCtrXor { dst_ok: 6, dst: compiler.BirPlace { root: 1, projections: [] }, rk: 0, iv_ctr: 0, src: 0, bounds: .Proved }),
+        cc_crypto_inst(.CryptoGhashBlocks { dst_ok: 7, tag: compiler.BirPlace { root: 2, projections: [] }, h: 0, blocks: 0, bounds: .Proved }),
+        cc_crypto_inst(.CryptoSha1Blocks { dst_ok: 8, state: compiler.BirPlace { root: 0, projections: [] }, blocks: 0, bounds: .Proved }),
+        cc_crypto_inst(.CryptoSha512Blocks { dst_ok: 9, state: compiler.BirPlace { root: 6, projections: [] }, blocks: 0, bounds: .Proved }),
+        cc_crypto_inst(.Binary { dst: 10, operand_ty: 0, op: .BitAnd, lhs: 6, rhs: 7 }),
+        cc_crypto_inst(.Binary { dst: 11, operand_ty: 0, op: .BitAnd, lhs: 8, rhs: 9 }),
+        cc_crypto_inst(.Binary { dst: 12, operand_ty: 0, op: .BitAnd, lhs: 10, rhs: 11 }),
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: 0, slots, reg_types: reg_tys,
+        blocks: [compiler.BirBlock { id: 0, label: "", insts, term: .Return { value: 12, origin: .None }, loop_origin: .None }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        counted: .Some { value: compiler.FnOwnership { regs: [no_rc for _ in 0..13], slots: [no_rc for _ in 0..7], blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(14, no_io) }] } },
+    }
+    let self_sym = compiler.symbol_fn_syms(compiler.SymbolHash { a: 0xC120, b: 1, c: 0, d: 0 }, .Infallible)?
+    let uin = compiler.UnitInput {
+        target: triple.clone(), self_sym, function: f, steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: tys, structs: [], enums: [], callees: [], runtime: [], services: [], consts: [], rt_decls: compiler.runtime_decls(.Program), leaves: [],
+        simd_isa: isa, target_attrs: attrs,
+    }
+    let glue = Set.new<str>()
+    compiler.rows_text(compiler.emit_fn_unit_in_shard(move uin, 0, mut glue)?.rows)
+}
+
+priv fn cc_emit_all_crypto_ir(flags: Vec<str>) -> str fails { compiler.BodyGap, std.Malformed } {
+    cc_emit_all_crypto_ir_for("x86_64-unknown-linux-gnu", flags)?
+}
+
+test "x86-64 -mno-aes, -mno-sha, and -mno-pclmul propagate through emit_target_cpu_attrs to suppress hardware crypto IR" {
+    let lx = "x86_64-unknown-linux-gnu"
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: ["-mno-aes"] }) == compiler.TargetCpuAttrs { cpu: "x86-64", features: "-aes" }
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: ["-mno-sha"] }) == compiler.TargetCpuAttrs { cpu: "x86-64", features: "-sha" }
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: ["-mno-pclmul"] }) == compiler.TargetCpuAttrs { cpu: "x86-64", features: "-pclmul" }
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: ["-maes", "-msha"] }) == compiler.TargetCpuAttrs { cpu: "x86-64", features: "+aes,+sha" }
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: ["-maes", "-mno-aes"] }) == compiler.TargetCpuAttrs { cpu: "x86-64", features: "-aes" }
+    // Matches BLOOD_CPU=-mno-aes / -mno-sha / -mno-pclmul verbatim flag forwarding.
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: cc_identity_flags(.Release, lx, "-mno-aes", .Off) }).features == "-aes"
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: cc_identity_flags(.Release, lx, "-mno-sha", .Off) }).features == "-sha"
+    assert emit_target_cpu_attrs(CcIdentity { version: "clang", target: lx.clone(), flags: cc_identity_flags(.Release, lx, "-mno-pclmul", .Off) }).features == "-pclmul"
+
+    let v3_nosha: Vec<str> = ["-march=x86-64-v3", "-mno-sha"]
+    let sky_nosha: Vec<str> = ["-march=skylake", "-Xclang", "-target-feature", "-Xclang", "+avx2", "-Xclang", "-target-feature", "-Xclang", "-sha"]
+    let avx2_sha_cases: Vec<Vec<str>> = [v3_nosha, sky_nosha]
+    for flags in avx2_sha_cases {
+        let ir = cc_emit_all_crypto_ir(flags)?
+        assert ir.contains("call fastcc void @__blood_sha256_avx2(") && ir.contains("define internal fastcc void @__blood_sha256_scalar(")
+        assert !ir.contains("attributes #2") && !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("@__blood_cpuid_shani")
+    }
+    let v3_nosha_noavx2: Vec<str> = ["-march=x86-64-v3", "-mno-sha", "-mno-avx2"]
+    let sha_cases: Vec<Vec<str>> = [v3_nosha_noavx2, cc_identity_flags(.Release, lx, "-mno-sha", .Off)]
+    for flags in sha_cases {
+        let ir = cc_emit_all_crypto_ir(flags)?
+        assert ir.contains("call fastcc void @__blood_sha256_scalar(")
+        assert !ir.contains("attributes #2") && !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_dispatch") && !ir.contains("@__blood_sha256_avx2") && !ir.contains("@__blood_cpuid_shani")
+    }
+    let v3_noaes: Vec<str> = ["-march=x86-64-v3", "-mno-aes"]
+    let aes_cases: Vec<Vec<str>> = [v3_noaes, cc_identity_flags(.Release, lx, "-mno-aes", .Off)]
+    for flags in aes_cases {
+        let ir = cc_emit_all_crypto_ir(flags)?
+        assert !ir.contains("attributes #4") && !ir.contains("@__blood_aes_ctr_") && !ir.contains("@__blood_try_aes_ctr") && !ir.contains("@__blood_has_aesni") && !ir.contains("@__blood_cpuid_aesni")
+    }
+    let v3_nopcl: Vec<str> = ["-march=x86-64-v3", "-mno-pclmul"]
+    let pcl_cases: Vec<Vec<str>> = [v3_nopcl, cc_identity_flags(.Release, lx, "-mno-pclmul", .Off)]
+    for flags in pcl_cases {
+        let ir = cc_emit_all_crypto_ir(flags)?
+        assert ir.contains("call fastcc i64 @__blood_clmul_u64_sw(") && ir.contains("call fastcc i32 @__blood_crc32_ieee_sw(")
+        assert !ir.contains("attributes #3") && !ir.contains("@__blood_clmul_u64_pclmul") && !ir.contains("@__blood_crc32_ieee_x86") && !ir.contains("@__blood_ghash_") && !ir.contains("@__blood_has_pclmul") && !ir.contains("@__blood_cpuid_pclmul")
+    }
+    let v3_none: Vec<str> = ["-march=x86-64-v3", "-mno-aes", "-mno-sha", "-mno-pclmul"]
+    let all_off: Vec<Vec<str>> = [v3_none, cc_identity_flags(.Release, lx, "-mgeneral-regs-only", .Off)]
+    for flags in all_off {
+        let ir = cc_emit_all_crypto_ir(flags)?
+        assert !ir.contains("attributes #2") && !ir.contains("attributes #3") && !ir.contains("attributes #4")
+        assert !ir.contains("cpuid") && !ir.contains("@__blood_has_") && !ir.contains("@__blood_try_")
+        assert !ir.contains("@__blood_sha256_shani") && !ir.contains("@__blood_sha256_avx2") && !ir.contains("@__blood_sha1_shani")
+    }
+
+    // Ordered feature overrides: later re-enable wins, later disable wins (end to end through driver flags).
+    let x64_re = cc_emit_all_crypto_ir(["-march=x86-64-v3", "-Xclang", "-target-feature", "-Xclang", "-sha,+sha,-aes,+aes,-pclmul,+pclmul,-avx2,+avx2"])?
+    assert x64_re.contains("@__blood_sha256_shani") && x64_re.contains("@__blood_sha256_avx2") && x64_re.contains("@__blood_sha1_shani")
+    assert x64_re.contains("@__blood_aes_ctr_x86") && x64_re.contains("@__blood_ghash_x86") && x64_re.contains("@__blood_crc32_ieee_x86") && x64_re.contains("@__blood_clmul_u64_pclmul")
+    let x64_off = cc_emit_all_crypto_ir(["-march=x86-64-v3", "-Xclang", "-target-feature", "-Xclang", "+sha,-sha,+aes,-aes,+pclmul,-pclmul,+avx2,-avx2"])?
+    assert !x64_off.contains("@__blood_sha256_shani") && !x64_off.contains("@__blood_sha256_avx2") && !x64_off.contains("@__blood_sha1_shani")
+    assert !x64_off.contains("@__blood_aes_ctr_") && !x64_off.contains("@__blood_ghash_") && !x64_off.contains("@__blood_crc32_ieee_x86") && !x64_off.contains("@__blood_clmul_u64_pclmul")
+    let x64_avx = cc_emit_all_crypto_ir(["-march=x86-64-v3", "-Xclang", "-target-feature", "-Xclang", "-avx,+avx"])?
+    assert x64_avx.contains("@__blood_sha256_shani") && !x64_avx.contains("@__blood_sha256_avx2")
+
+    let arm = "aarch64-unknown-linux-gnu"
+    let grace_on = cc_emit_all_crypto_ir_for(arm, ["-mcpu=grace+nocrypto+crypto"])?
+    assert grace_on.contains("@__blood_sha256_arm") && grace_on.contains("@__blood_sha1_arm") && grace_on.contains("@__blood_sha512_arm") && !grace_on.contains("@__blood_hwcap_sha512")
+    assert grace_on.contains("@__blood_aes_ctr_arm") && grace_on.contains("@__blood_ghash_arm") && grace_on.contains("@__blood_crc32_ieee_arm") && grace_on.contains("@__blood_clmul_u64_pmull")
+    let grace_off = cc_emit_all_crypto_ir_for(arm, ["-mcpu=grace+crypto+nocrypto"])?
+    assert !grace_off.contains("@__blood_sha256_arm") && !grace_off.contains("@__blood_sha256_dispatch") && !grace_off.contains("@__blood_sha1_arm") && !grace_off.contains("@__blood_sha512_arm")
+    assert !grace_off.contains("@__blood_aes_ctr_") && !grace_off.contains("@__blood_ghash_") && !grace_off.contains("@__blood_crc32_ieee_arm") && !grace_off.contains("@__blood_clmul_u64_pmull")
+    let v82_on = cc_emit_all_crypto_ir_for(arm, ["-march=armv8.2-a+nocrypto+crypto"])?
+    assert v82_on.contains("@__blood_sha256_arm") && v82_on.contains("@__blood_sha1_arm") && v82_on.contains("@__blood_aes_ctr_arm") && v82_on.contains("@__blood_ghash_arm") && v82_on.contains("@__blood_crc32_ieee_arm") && v82_on.contains("@__blood_clmul_u64_pmull")
+    assert !v82_on.contains("@__blood_sha512_arm")
+    let v82_off = cc_emit_all_crypto_ir_for(arm, ["-march=armv8.2-a+crypto+nocrypto"])?
+    assert !v82_off.contains("@__blood_sha256_arm") && !v82_off.contains("@__blood_sha1_arm") && !v82_off.contains("@__blood_aes_ctr_") && !v82_off.contains("@__blood_crc32_ieee_arm") && !v82_off.contains("@__blood_clmul_u64_pmull")
+
+    let wasm = "wasm32-unknown-unknown"
+    assert cc_emit_all_crypto_ir_for(wasm, ["-mno-simd128", "-msimd128"])?.contains("@__blood_sha256_wasm_v128")
+    assert cc_emit_all_crypto_ir_for(wasm, ["-Xclang", "-target-feature", "-Xclang", "-simd128,+simd128"])?.contains("@__blood_sha256_wasm_v128")
+    assert !cc_emit_all_crypto_ir_for(wasm, ["-msimd128", "-mno-simd128"])?.contains("@__blood_sha256_wasm_v128")
+    assert !cc_emit_all_crypto_ir_for(wasm, ["-Xclang", "-target-feature", "-Xclang", "+simd128,-simd128"])?.contains("@__blood_sha256_wasm_v128")
+}

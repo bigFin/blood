@@ -8,7 +8,8 @@
 /// `+sha2` is set), and dispatched through a cached CPUID probe (`SSSE3` + `SSE4.1` in leaf 1 ECX
 /// and `SHA` in leaf 7 subleaf 0 EBX, shared `@__blood_cpuid_shani`) on x86-64 Linux, macOS, and
 /// Windows. Returns `false` with zero emitted helpers on Wasm32, Windows ARM64, `SimdIsa.Generic`,
-/// or when target attributes disable SHA/crypto (or SSSE3/SSE4.1/SSE2/SSE on x86-64).
+/// or when target attributes disable SHA/crypto (or SSE/SSE2/SSE3/SSSE3/SSE4.1 on x86-64, or
+/// NEON/FP on ARM64).
 ///
 /// All declarations, internal helpers, and attribute group `#2` (`+sha2` on ARM64,
 /// `+sha,+ssse3,+sse4.1` on x86-64, matching `sha256`) are registered through [[push_sha1_decls]]
@@ -25,31 +26,14 @@ priv const SHA1_HWCAP_MASK: u64 = 32
 @derive(Copy)
 priv enum Sha1Mode { Off, Direct, ProbeArm, ProbeX86 }
 
-priv fn sha1_target_is_x86(target: LlvmTarget) -> bool {
-    target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
-}
-
-/// Whether the target attributes disable SHA-1/SHA-2/crypto (or x86-64 SHA-NI / SSSE3 / SSE4.1 /
-/// SSE2 / SSE when `is_x86` holds).
-priv fn sha1_disabled(is_x86: bool, attrs: TargetCpuAttrs) -> bool {
-    let base_tokens: [str] = ["-sha1", "+nosha1", "-sha2", "+nosha2", "-crypto", "+nocrypto"]
-    if target_feat_has_any(attrs, base_tokens) { return true }
-    if is_x86 {
-        let x86_tokens: [str] = ["-sha", "+nosha", "-ssse3", "-sse4.1", "-sse2", "-sse"]
-        return target_feat_has_any(attrs, x86_tokens)
-    }
-    false
-}
-
 priv fn sha1_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> Sha1Mode {
-    let is_x86 = sha1_target_is_x86(target)
-    if sha1_disabled(is_x86, attrs) { return Sha1Mode.Off }
+    if !target_crypto_state(target, attrs).sha1 { return .Off }
     if target_is_apple_arm64(target) {
         return if isa is SimdIsa.NeonCrypto { Sha1Mode.Direct } else { Sha1Mode.Off }
     }
     if isa is SimdIsa.Generic { return Sha1Mode.Off }
     if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { return Sha1Mode.ProbeArm }
-    if is_x86 { return Sha1Mode.ProbeX86 }
+    if is_x86_64_target(target) { return .ProbeX86 }
     Sha1Mode.Off
 }
 

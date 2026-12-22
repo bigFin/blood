@@ -763,7 +763,7 @@ priv fn push_dev_check(mut out: str, target: LlvmTarget) {
     fe.target = target
     push_cstr_global(mut out, "@.check_string", CHECK_TEXT_ALPHABET)
     push_cstr_global(mut out, CHK_LOC_FMT.sym, CHK_LOC_FMT.text)
-    out.push("define internal void @blood_dev_operand(i64 %kind, i64 %bits, i64 %len) cold {\nentry:\n")
+    out.push("define internal void @blood_dev_operand(i64 %kind, i64 %bits, i64 %len) cold #0 {\nentry:\n")
     out.push("  switch i64 %kind, label %opaque [ i64 $CHECK_TEXT, label %text i64 $CHECK_BOOL, label %bool i64 $CHECK_UINT, label %uint i64 $CHECK_SINT, label %sint i64 $CHECK_F32, label %single i64 $CHECK_F64, label %double ]\n")
     out.push("opaque:\n")
     emit_check_print(mut out, mut fe, "po", "ptr nonnull @.chk_opaque")
@@ -780,7 +780,7 @@ priv fn push_dev_check(mut out: str, target: LlvmTarget) {
     out.push("  ret void\ndouble:\n  %d = bitcast i64 %bits to double\n")
     push_check_float(mut out, mut fe, 2, "%d", .F64)
     out.push("  ret void\n}\n")
-    out.push("define hidden void @__blood_dev_check(i64 %kind, ptr %owner, i64 %site, i64 %lhs, i64 %llen, i64 %rhs, i64 %rlen, ptr %op) cold noreturn {\nentry:\n  %fl = call i32 @fflush(ptr null)\n  %loc_flag = and i64 %kind, $CHECK_LOCATED_BIT\n  %has_loc = icmp ne i64 %loc_flag, 0\n  %base_kind = and i64 %kind, $CHECK_KIND_MASK\n  %prop = icmp eq i64 %base_kind, $CHECK_PROP\n  br i1 %prop, label %dispatch, label %header\ndispatch:\n")
+    out.push("define hidden void @__blood_dev_check(i64 %kind, ptr %owner, i64 %site, i64 %lhs, i64 %llen, i64 %rhs, i64 %rlen, ptr %op) cold noreturn #0 {\nentry:\n  %fl = call i32 @fflush(ptr null)\n  %loc_flag = and i64 %kind, $CHECK_LOCATED_BIT\n  %has_loc = icmp ne i64 %loc_flag, 0\n  %base_kind = and i64 %kind, $CHECK_KIND_MASK\n  %prop = icmp eq i64 %base_kind, $CHECK_PROP\n  br i1 %prop, label %dispatch, label %header\ndispatch:\n")
     emit_check_print(mut out, mut fe, "pp", "ptr nonnull @.chk_prop_fmt, i64 %site")
     out.push("  br label %done\nheader:\n  %loc_nz = icmp ne i64 %site, 0\n  %use_loc = and i1 %has_loc, %loc_nz\n  br i1 %use_loc, label %hdr_loc, label %hdr_site\nhdr_loc:\n  %loc_ptr = inttoptr i64 %site to ptr\n")
     emit_check_print(mut out, mut fe, "phl", "ptr nonnull ${CHK_LOC_FMT.sym}, ptr nonnull %owner, ptr nonnull %loc_ptr")

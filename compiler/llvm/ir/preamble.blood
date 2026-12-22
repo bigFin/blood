@@ -28,7 +28,7 @@ pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotp
                 let t = llvm_scalar(scalar)
                 set.push(rotate_decl(bin, t, t))
             } else if bin is BirBinOp.Clmul {
-                push_clmul_u64_decls(target, isa, mut set)
+                push_clmul_u64_decls(target, isa, attrs, mut set)
             }
         } else if m.types[operand_ty.to_u64()] is BirTypeNode.Simd { .. } && (bin is BirBinOp.RotateLeft || bin is BirBinOp.RotateRight) {
             push_lane_decls(m, operand_ty, bin, mut set)
@@ -41,9 +41,9 @@ pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotp
         BirOp.LaneBinary { ty, op: bin, .. } => push_lane_decls(m, ty, bin, mut set)
         BirOp.LaneOp { ty, kind, .. } => push_lane_op_decls(m, isa, dotprod, ty, kind, mut set)
         BirOp.CryptoSha256Blocks { .. } => push_sha256_decls(target, isa, attrs, mut set)
-        BirOp.Crc32Ieee { .. } => push_crc32_ieee_decls(target, isa, mut set)
-        BirOp.CryptoAesCtrXor { .. } => push_aes_gcm_decls(target, isa, true, mut set)
-        BirOp.CryptoGhashBlocks { .. } => push_aes_gcm_decls(target, isa, false, mut set)
+        .Crc32Ieee { .. } => push_crc32_ieee_decls(target, isa, attrs, mut set)
+        .CryptoAesCtrXor { .. } => push_aes_gcm_decls(target, isa, attrs, .AesCtr, mut set)
+        .CryptoGhashBlocks { .. } => push_aes_gcm_decls(target, isa, attrs, .Ghash, mut set)
         BirOp.CryptoSha512Blocks { .. } => push_sha512_decls(target, mut set)
         BirOp.CryptoSha1Blocks { .. } => push_sha1_decls(target, isa, attrs, mut set)
         BirOp.RtSliceFromParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.RtStrFromParts { .. } => set.push(c_decl("llvm.trap", DECL_TRAP))
@@ -464,7 +464,7 @@ pub fn stub_missing_c_decl(s: RtCSig) -> EmitRow {
         Option.Some(blk) => c_sig_proto(RtCSig { attrs: " nounwind", ..blk })
         Option.None => "void @${s.sym}()"
     }
-    text_def_row("@${s.sym}", "define internal $proto {\n  call void @llvm.trap()\n  unreachable\n}", true)
+    text_def_row("@${s.sym}", "define internal $proto #1 {\n  call void @llvm.trap()\n  unreachable\n}", true)
 }
 
 /// The exact-signature LLVM `call` instruction targeting the canonical [[stub_missing_c_decl]]

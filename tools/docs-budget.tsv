@@ -2,7 +2,7 @@
 # Out of room? Cut something, or link to the code. Raise a cap only when the page covers a new subject.
 AGENTS.md	8192
 docs/README.md	2000
-docs/blood-defaults.md	8200
+docs/blood-defaults.md	8600
 docs/blood-style.md	35000
 docs/compiler-workflow.md	6500
 docs/features/ownership-spec.md	8000

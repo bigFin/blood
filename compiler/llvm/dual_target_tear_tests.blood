@@ -205,12 +205,12 @@ test "Windows MSVC targets emit valid Win64/AAPCS64 IR with _errno and pass clan
         assert !target_lacks_c_symbol(LlvmTarget.X86_64Windows, "write")
         assert !target_lacks_c_symbol(LlvmTarget.X86_64Windows, "dprintf")
 
-        let a_x64 = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [], debug_flag: Option.None }
+        let a_x64 = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [] }
         let hdr_x64 = shard_finish(a_x64, ShardConfig { target: "x86_64-pc-windows-msvc" })?
         assert hdr_x64.contains("target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"")
         assert hdr_x64.contains("target triple = \"x86_64-pc-windows-msvc\"")
 
-        let a_arm = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [], debug_flag: Option.None }
+        let a_arm = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: [] }
         let hdr_arm = shard_finish(a_arm, ShardConfig { target: "aarch64-pc-windows-msvc" })?
         assert hdr_arm.contains("target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32\"")
         assert hdr_arm.contains("target triple = \"aarch64-pc-windows-msvc\"")

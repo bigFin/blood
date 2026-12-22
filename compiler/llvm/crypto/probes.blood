@@ -1,34 +1,16 @@
 /// Shared CPU-feature probe IR builders and target-feature predicates for crypto emitters.
 namespace compiler;
 
-priv fn feat_ident_char(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+/// Whether `attrs` effectively disables carry-less multiply on `target` (`PCLMULQDQ` on x86-64,
+/// `PMULL` on AArch64) or its required SSE/SSE2, NEON, or `crypto` prerequisites.
+priv fn clmul_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    !target_crypto_state(target, attrs).clmul
 }
 
-/// Whether `tok` appears in `s` without trailing feature-identifier characters (so `-sha` does not
-/// match `-sha3` or `-sha512`, and `-sse` does not match `-sse4.2`).
-priv fn target_feat_has_token(s: str, tok: str) -> bool {
-    if tok.len() == 0u64 || s.len() < tok.len() { return false }
-    let i: u64 = 0u64
-    let limit: u64 = s.len() - tok.len()
-    while i <= limit {
-        if s[i..i + tok.len()] == tok {
-            let end: u64 = i + tok.len()
-            if end == s.len() || !feat_ident_char(std.text.byte(s, end)) { return true }
-        }
-        i = i + 1u64
-    }
-    false
-}
-
-/// Whether any token in `tokens` appears in the target's trimmed `features` or `cpu` strings.
-priv fn target_feat_has_any(attrs: TargetCpuAttrs, tokens: [str]) -> bool {
-    let feats = attrs.features.trim()
-    let cpu = attrs.cpu.trim()
-    for tok in tokens {
-        if target_feat_has_token(feats, tok) || target_feat_has_token(cpu, tok) { return true }
-    }
-    false
+/// Whether `attrs` effectively disables hardware AES on `target` (`AES-NI` on x86-64, `FEAT_AES`
+/// on AArch64) or its required SSE/SSE2, NEON, or `crypto` prerequisites.
+priv fn aes_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    !target_crypto_state(target, attrs).aes
 }
 
 /// Cache an ARM64 feature in one byte: 0 unknown, 1 absent, 2 present. The probe

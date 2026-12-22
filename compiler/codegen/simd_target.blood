@@ -35,7 +35,27 @@ priv enum ArmCrypto { Enabled, Disabled }
 priv enum ArmCryptoScope { AesSha2, FullV84 }
 
 @derive(Eq, Copy)
-priv enum ArmFeatureSource { ArchSpec, TargetFeature }
+priv enum ArmFeatureSource { ArchSpec, TargetFeature, LlvmAttr }
+
+@derive(Eq, Copy)
+priv enum FeatureState { Unset, Enabled, Disabled }
+
+/// Ordered effective crypto and SIMD feature availability derived from `TargetCpuAttrs` for
+/// emitter gating. Starts from an all-allowed baseline so unspecified features still permit
+/// runtime CPU probes (matching [[x86_cpu_has_mask_allowed]]); `sha3` stays tri-state so AArch64
+/// Linux SHA-512 distinguishes explicit `+sha3` (direct) from unspecified (probe) and disabled.
+@derive(Copy)
+priv struct TargetCryptoState {
+    priv ssse3: bool = true
+    priv avx2: bool = true
+    priv aes: bool = true
+    priv clmul: bool = true
+    priv sha1: bool = true
+    priv sha256: bool = true
+    priv sha3: FeatureState = .Unset
+    priv sha512: bool = true
+    priv wasm_simd128: bool = true
+}
 
 @derive(Eq, Copy)
 priv enum X86DriverOrder { Dedup, Raw }
@@ -345,16 +365,25 @@ priv fn x86_eval_tier(base_cpu: str, driver: [FeatureEntry], overrides: [Feature
     else { 0u8 }
 }
 
-priv fn x86_apply_attr_features(mut st: X86SimdState, features: str) {
-    let feats = features.trim()
-    if feats.len > 0u64 {
-        for raw in feats.split(",") {
-            match parse_target_feature(raw.trim()) {
-                .Some(e) => x86_apply_feature(mut st, e.feat, e.toggle)
-                .None => ()
-            }
-        }
+priv fn is_attr_feat_sep(b: u8) -> bool { b == ',' || std.text.is_ascii_space(b) }
+
+/// Parses comma- or whitespace-separated `[+-]<feat>` tokens from `TargetCpuAttrs.features` in
+/// order, reusing [[parse_target_feature]].
+priv fn parse_attr_features(features: str) -> Vec<FeatureEntry> {
+    let out: Vec<FeatureEntry> = []
+    let n = features.len()
+    let i = 0
+    while i < n {
+        while i < n && is_attr_feat_sep(features.byte(i)) { i = i + 1 }
+        let start = i
+        while i < n && !is_attr_feat_sep(features.byte(i)) { i = i + 1 }
+        if i > start && parse_target_feature(features[start..i]) is .Some(e) { out.push(e) }
     }
+    out
+}
+
+priv fn x86_apply_attr_features(mut st: X86SimdState, features: str) {
+    for e in parse_attr_features(features) { x86_apply_feature(mut st, e.feat, e.toggle) }
 }
 
 priv fn x86_eval_attrs(attrs: TargetCpuAttrs) -> X86SimdState {
@@ -369,7 +398,7 @@ priv fn x86_is_known_feature(feat: str) -> bool {
             | "avx" | "f16c" | "fma" | "avx2" | "avx512f" | "avx512bw"
             | "avx512dq" | "avx512cd" | "avx512vl" | "avx512vbmi2"
             | "avx512vnni" | "avx512bitalg"
-            | "pclmul" | "evex512" => true
+            | "aes" | "sha" | "pclmul" | "evex512" => true
         _ => false
     }
 }
@@ -470,19 +499,23 @@ pub fn arm_is_armv_march(f: str) -> bool {
         && std.text.ascii_lower(f.byte(10u64)) == 'v'
 }
 
-/// Lowercases an AArch64 `<base>[+<ext>...]` spec and splits off the text after the first `+`.
-/// Returns `Option.Some("")` for a trailing `+` so callers can distinguish `cpu+` from `cpu`.
-priv fn arm_split_spec(raw: str) -> (str, Option<str>) {
-    let spec = std.text.ascii_lower_str(raw)
-    let cut: u64 = try { spec.find("+")? } catch { NotFound {} => spec.len() }
-    let base = spec[0u64..cut].clone()
+/// Splits a `<base>[+<ext>...]` CPU/arch spec at the first `+`, preserving case.
+/// Returns `.Some("")` for a trailing `+` so callers can distinguish `cpu+` from `cpu`.
+priv fn split_cpu_spec(spec: str) -> (str, Option<str>) {
+    let cut = try { spec.find("+")? } catch { NotFound {} => spec.len() }
+    let base = spec[0..cut].clone()
     let mods: Option<str> = if cut < spec.len() {
-        let rest = if cut + 1u64 < spec.len() { spec[(cut + 1u64)..spec.len()].clone() } else { "" }
-        Option.Some(rest)
+        .Some(spec[(cut + 1)..spec.len()].clone())
     } else {
-        Option.None
+        .None
     }
     (base, mods)
+}
+
+/// Lowercases an AArch64 `<base>[+<ext>...]` spec and splits off the text after the first `+`.
+/// Returns `.Some("")` for a trailing `+` so callers can distinguish `cpu+` from `cpu`.
+priv fn arm_split_spec(raw: str) -> (str, Option<str>) {
+    split_cpu_spec(std.text.ascii_lower_str(raw))
 }
 
 /// Maps a lowercase AArch64 `-march=`/`-mcpu=` extension alias to its LLVM target-feature name.
@@ -709,7 +742,10 @@ priv fn arm_init_state(crypto: ArmCrypto) -> ArmSimdState {
 priv fn arm_apply_feature(mut st: ArmSimdState, feat: str, toggle: FeatureToggle, source: ArmFeatureSource) {
     match toggle {
         FeatureToggle.Enable => match source {
-            ArmFeatureSource.ArchSpec => match feat {
+            // `LlvmAttr` matches LLVM's `MCSubtargetInfo` for emitted `target-features` strings
+            // (where `+crypto` implies `aes`/`sha2`/`neon`/`fp-armv8`, matching `armv8.2-a+nocrypto+crypto`),
+            // while `TargetFeature` preserves Clang's `-Xclang -target-feature` semantics for `simd_isa_for`.
+            ArmFeatureSource.ArchSpec | .LlvmAttr => match feat {
                 "fp-armv8" => st.fp = true
                 "neon" => { st.fp = true; st.neon = true }
                 "aes" => { st.aes = true; st.aes_off = false }
@@ -741,11 +777,11 @@ priv fn arm_apply_feature(mut st: ArmSimdState, feat: str, toggle: FeatureToggle
             // clears only the named feature.
             "aes" => match source {
                 ArmFeatureSource.ArchSpec => { st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
-                ArmFeatureSource.TargetFeature => { st.aes = false; st.aes_off = true }
+                ArmFeatureSource.TargetFeature | .LlvmAttr => { st.aes = false; st.aes_off = true }
             }
             "sha2" => match source {
                 ArmFeatureSource.ArchSpec => { st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
-                ArmFeatureSource.TargetFeature => { st.sha2 = false; st.sha2_off = true }
+                ArmFeatureSource.TargetFeature | .LlvmAttr => { st.sha2 = false; st.sha2_off = true }
             }
             _ => ()
         }
@@ -877,23 +913,12 @@ pub fn target_has_dotprod(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
     // Preserve the existing standalone `+v9` shorthand contract (LLVM itself only accepts lowercase
     // `v9a`/`v9.<N>a`, so `+v9` after `-dotprod` or unknown/mixed-case suffixes do not enable dotprod).
     if feats == "+v9" { return st.fp && st.neon }
-    if feats.len > 0u64 {
-        for raw in feats.split(",") {
-            match parse_target_feature(raw.trim()) {
-                .Some(e) => {
-                    arm_apply_feature(mut st, e.feat, e.toggle, ArmFeatureSource.TargetFeature)
-                    match e.toggle {
-                        FeatureToggle.Enable => {
-                            if e.feat == "dotprod" || arm_feature_implies_dotprod(e.feat) { dotprod = true }
-                        }
-                        FeatureToggle.Disable => {
-                            // Disabling fp-armv8 or neon clears FeatureDotProd in LLVM ClearImpliedBits.
-                            if e.feat == "dotprod" || !st.neon || !st.fp { dotprod = false }
-                        }
-                    }
-                }
-                .None => ()
-            }
+    for e in parse_attr_features(feats) {
+        arm_apply_feature(mut st, e.feat, e.toggle, .TargetFeature)
+        match e.toggle {
+            .Enable => if e.feat == "dotprod" || arm_feature_implies_dotprod(e.feat) { dotprod = true }
+            // Disabling fp-armv8 or neon clears FeatureDotProd in LLVM ClearImpliedBits.
+            .Disable => if e.feat == "dotprod" || !st.neon || !st.fp { dotprod = false }
         }
     }
     dotprod && st.fp && st.neon
@@ -907,6 +932,127 @@ priv fn x86_width_ok(st: X86SimdState, width_bytes: u64) -> bool {
 
 priv fn is_x86_64_target(target: LlvmTarget) -> bool {
     target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
+}
+
+@derive(Copy)
+priv struct X86CryptoEval {
+    simd: X86SimdState
+    aes: bool = true
+    sha1: bool = true
+    sha256: bool = true
+}
+
+priv fn x86_apply_crypto_entry(mut st: X86CryptoEval, e: FeatureEntry) {
+    x86_apply_feature(mut st.simd, e.feat, e.toggle)
+    let on = e.toggle is .Enable
+    match e.feat {
+        "aes" => st.aes = on
+        "sha" | "sha2" => { st.sha1 = on; st.sha256 = on }
+        "sha1" => st.sha1 = on
+        "sha256" => st.sha256 = on
+        "crypto" => { st.aes = on; st.simd.pclmul_off = !on; st.sha1 = on; st.sha256 = on }
+        _ => ()
+    }
+}
+
+priv fn eval_x86_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
+    let st = X86CryptoEval { simd: x86_cpu_init_state("znver4") }
+    if split_cpu_spec(attrs.cpu.trim()).1 is .Some(rest) {
+        for part in rest.split("+") {
+            if parse_arch_modifier(part.trim()) is .Some(e) { x86_apply_crypto_entry(mut st, e) }
+        }
+    }
+    for e in parse_attr_features(attrs.features) { x86_apply_crypto_entry(mut st, e) }
+    TargetCryptoState {
+        ssse3: st.simd.ssse3,
+        avx2: st.simd.avx2,
+        aes: st.simd.sse2 && st.aes,
+        clmul: st.simd.sse2 && !st.simd.pclmul_off,
+        sha1: st.simd.sse41 && st.sha1,
+        sha256: st.simd.sse41 && st.sha256,
+    }
+}
+
+@derive(Copy)
+priv struct ArmCryptoEval {
+    simd: ArmSimdState
+    v84_crypto: bool
+    pmull: bool = true
+    sha1: bool = true
+    sha256: bool = true
+    sha3: FeatureState = .Unset
+    sha512: bool = true
+}
+
+priv fn arm_apply_crypto_entry(mut st: ArmCryptoEval, raw_feat: str, toggle: FeatureToggle, source: ArmFeatureSource) {
+    let feat = arm_canonical_arch_ext(raw_feat)
+    arm_apply_feature(mut st.simd, feat, toggle, source)
+    let on = toggle is .Enable
+    match feat {
+        "pmull" => st.pmull = on
+        "sha1" => st.sha1 = on
+        "sha256" => st.sha256 = on
+        "sha3" => st.sha3 = if on { .Enabled } else { .Disabled }
+        "sha512" => st.sha512 = on
+        "fp-armv8" | "neon" => if !on { st.sha3 = .Disabled }
+        "crypto" => {
+            if on {
+                st.pmull = true
+                st.sha1 = true
+                st.sha256 = true
+            }
+            if source is .ArchSpec {
+                if on && st.v84_crypto { st.sha3 = .Enabled; st.sha512 = true }
+                else if !on { st.sha3 = .Disabled }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn eval_arm_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
+    let (base, mods) = arm_split_spec(attrs.cpu.trim())
+    let v84_crypto = base != "" && base != "native" && arm_cpu_crypto_has_v84(base)
+    let st = ArmCryptoEval { simd: arm_init_state(.Enabled), v84_crypto }
+    if mods is .Some(rest) {
+        for part in rest.split("+") {
+            if parse_arch_modifier(part.trim()) is .Some(e) { arm_apply_crypto_entry(mut st, e.feat, e.toggle, .ArchSpec) }
+        }
+    }
+    for e in parse_attr_features(attrs.features) { arm_apply_crypto_entry(mut st, e.feat, e.toggle, .LlvmAttr) }
+    let base_ok = st.simd.fp && st.simd.neon
+    let aes = base_ok && st.simd.aes
+    let sha2 = base_ok && st.simd.sha2
+    TargetCryptoState {
+        aes,
+        clmul: aes && st.pmull,
+        sha1: sha2 && st.sha1,
+        sha256: sha2 && st.sha256,
+        sha3: st.sha3,
+        sha512: base_ok && !(st.sha3 is .Disabled) && st.sha512,
+    }
+}
+
+priv fn eval_wasm_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
+    let simd128 = true
+    if split_cpu_spec(attrs.cpu.trim()).1 is .Some(rest) {
+        for part in rest.split("+") {
+            if parse_arch_modifier(part.trim()) is .Some(e) && e.feat == "simd128" { simd128 = e.toggle is .Enable }
+        }
+    }
+    for e in parse_attr_features(attrs.features) {
+        if e.feat == "simd128" { simd128 = e.toggle is .Enable }
+    }
+    TargetCryptoState { wasm_simd128: simd128 }
+}
+
+/// Evaluates `attrs.cpu` modifiers followed by `attrs.features` in order for `target`,
+/// preserving unspecified features as allowed so runtime probes stay enabled until disabled.
+priv fn target_crypto_state(target: LlvmTarget, attrs: TargetCpuAttrs) -> TargetCryptoState {
+    if is_x86_64_target(target) { return eval_x86_crypto(attrs) }
+    if target_is_arm64(target) { return eval_arm_crypto(attrs) }
+    if target_is_wasm(target) { return eval_wasm_crypto(attrs) }
+    TargetCryptoState {}
 }
 
 pub const TARGET_FEATURE_AVX512_V4: u16 = 1u16

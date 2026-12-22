@@ -41,19 +41,14 @@ priv const SHA512_HWCAP_MASK: u64 = 2228224
 @derive(Copy)
 priv enum Sha512Mode { Off, Direct, Probe }
 
-/// Whether the target attributes disable FEAT_SHA3 or FEAT_SHA512.
-priv fn sha512_disabled(attrs: TargetCpuAttrs) -> bool {
-    let tokens: [str] = ["-sha3", "+nosha3", "-sha512", "+nosha512"]
-    target_feat_has_any(attrs, tokens)
-}
-
 priv fn sha512_mode(c: FnCtx) -> Sha512Mode {
-    if sha512_disabled(c.target_attrs) { return Sha512Mode.Off }
+    let crypto = target_crypto_state(c.target, c.target_attrs)
+    if !crypto.sha512 { return .Off }
     if c.simd_isa is SimdIsa.Generic { return Sha512Mode.Off }
     let neon_crypto = c.simd_isa is SimdIsa.NeonCrypto
     match c.target {
         LlvmTarget.Aarch64MacOs => if neon_crypto { Sha512Mode.Direct } else { Sha512Mode.Off }
-        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => if neon_crypto && target_feat_has_token(c.target_attrs.features, "+sha3") { Sha512Mode.Direct } else { Sha512Mode.Probe }
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => if neon_crypto && crypto.sha3 is .Enabled { .Direct } else { .Probe }
         _ => Sha512Mode.Off
     }
 }

@@ -76,6 +76,10 @@ features such as `no-simd128`.
 Some hashing and encryption code, such as SHA-256, AES-GCM and CRC-32, looks for the CPU's own instructions
 while the program runs and uses them if they're there.
 
+On x86-64, `BLOOD_CPU=-mno-sha`, `-mno-aes` or `-mno-pclmul` (and `BLOOD_CPU=native` without SHA) drops
+the matching hardware helpers and runtime checks. Because `-mno-*` replaces `-march=x86-64-v3`, `-mno-sha`
+picks scalar SHA-256, whereas `native` on an AVX2 CPU without SHA uses direct AVX2.
+
 `blood test` builds without optimization, and `blood test --release` with it. Both use the same CPU
 target, and neither reuses the other's results.
 
