@@ -5,8 +5,19 @@ namespace blood.drive;
 fn qv2_target_triple(cmd: Command) -> str {
     match cmd {
         .Build { target, .. } if target != "" => resolve_cli_target(target)
+        .Run { target, .. } if target != "" => resolve_cli_target(target)
         .Profile { req } if req.target != "" => resolve_cli_target(req.target)
         _ => blood.drive_core.host_target_triple()
+    }
+}
+
+/// Why a build for `triple` is refused before it touches a store or a cache directory, or `None`
+/// for a target this compiler knows. Parses strictly: `Target.parse_or_host` reads a blank spelling
+/// as the host, while cache directories and links key on the spelling as given.
+priv fn qv2_unknown_target_refusal(triple: str) -> Option<str> {
+    match (try blood.drive_core.Target.parse(triple)) {
+        .Ok(_) => .None
+        .Err(.Unrecognized { text }) => .Some(blood.drive_core.unrecognized_target_message(text))
     }
 }
 

@@ -18,7 +18,36 @@ namespace blood.drive_core;
 /// `<rt_prefix>_*` ([[cdylib_host_hooks_for]]); empty keeps the `blood_*` spellings.
 /// `debug_symbols` requests an ELF build ID and asks macOS linked images to run `dsymutil` into a staged `.dSYM` bundle and
 /// publish it atomically beside `out_path` (set only for `--symbols`, never plain `--dev`).
-pub struct LinkPlan { objects: Vec<str>, out_path: str, purpose: EmitPurpose = EmitPurpose.Test, target: Target, keep_syms: bool = false, debug_symbols: bool = false, kind: LinkKind = LinkKind.Executable, export_symbols: Option<Vec<str>> = Option.None, state_abi: Option<compiler.StateAbiHash> = Option.None, thinlto_cache_dir: Option<str> = Option.None, wasm_lto_features: str = "", lto_cpu: str = "", lto_features: str = "", knobs: LinkKnobs = LinkKnobs {}, rt_prefix: str = "" }
+/// `output_mode` controls POSIX permission tightening on the staged primary output before stamping
+/// or publishing (`blood run` selects `StripGroupOtherWrite` so permissive umasks never leave a
+/// group- or world-writable cached binary without mutating process-wide `umask`).
+pub struct LinkPlan {
+    pub objects: Vec<str>
+    pub out_path: str
+    pub purpose: EmitPurpose = .Test
+    pub target: Target
+    pub keep_syms: bool = false
+    pub debug_symbols: bool = false
+    pub kind: LinkKind = .Executable
+    pub export_symbols: Option<Vec<str>> = .None
+    pub state_abi: Option<compiler.StateAbiHash> = .None
+    pub thinlto_cache_dir: Option<str> = .None
+    pub wasm_lto_features: str = ""
+    pub lto_cpu: str = ""
+    pub lto_features: str = ""
+    pub knobs: LinkKnobs = LinkKnobs {}
+    pub rt_prefix: str = ""
+    pub output_mode: LinkOutputMode = .Default
+}
+
+/// POSIX mode policy applied to the staged primary link output before publication.
+@derive(Eq, bind.Pack, Copy)
+pub enum LinkOutputMode {
+    /// Leave the linker's default mode (as masked by the caller's `umask`).
+    Default
+    /// Clear group/other write and special bits (`mode & 0o755`) via `fchmod` without altering `umask`.
+    StripGroupOtherWrite
+}
 
 @derive(Eq, bind.Pack, Copy)
 pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib }

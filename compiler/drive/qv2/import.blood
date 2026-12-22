@@ -19,6 +19,8 @@ pub enum ImportFault {
 /// Source layout reaches none of them.
 priv const K2_STORE_LEAF: str = "k2"
 priv const K2_CACHE_LEAF: str = "k2-cache"
+/// Under `k2-cache`, one directory per cross target ([[qv2_target_cache_root]]).
+priv const K2_TARGETS_LEAF: str = "targets"
 priv const K2_BAN_EPOCH: u64 = 1u64
 
 priv fn k2_store_dir(db: str) -> str { "$db/${K2_STORE_LEAF}" }

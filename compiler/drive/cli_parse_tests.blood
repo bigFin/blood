@@ -1972,6 +1972,25 @@ test "cli_parse: build accepts optional ENTRY and -o, keeps --std-store, and rej
     }
 }
 
+test "cli_parse: build, run, and profile refuse a blank --target instead of reading it as the host" {
+    for verb in ["build", "run", "profile"] {
+        for blank in ["", "  ", "\t"] {
+            let argvs: Vec<Vec<str>> = [[verb.clone(), "--target", blank.clone(), "my.main"], [verb.clone(), "my.main", "--target=$blank"]]
+            for argv in argvs {
+                assert try { let _ = pa(argv)?; false } catch {
+                    CliError.BadOperand { verb: v, arg, want, refusal: false } => v == verb && arg == blank && want.contains("non-empty triple for --target")
+                    _ => ?
+                }
+            }
+        }
+    }
+    // Omitting the flag still means the host, and a `--target` after `--` belongs to the program.
+    assert pa(["build", "my.main"])?.cmd is .Build { target: "", .. }
+    assert pa(["run", "my.main", "--", "--target", ""])?.cmd is .Run { target: "", .. }
+    assert pa(["profile", "my.main"])?.cmd is .Profile { req } && req.target == ""
+    assert pa(["profile", "my.main", "--", "--target", ""])?.cmd is .Profile { req } && req.target == ""
+}
+
 test "cli_parse: blood test supports repeatable -k, --exact, bare --seeds N, and -x/--fail-fast" {
     let help = verb_help("test")
     assert help.contains("--exact") && help.contains("-x") && help.contains("--fail-fast") && help.contains("--seeds N|START:COUNT")

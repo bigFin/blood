@@ -424,7 +424,30 @@ priv fn qv2_plan_thinlto_cache_dir(purpose: blood.drive_core.EmitPurpose, kind: 
     (Option<str>.None, false)
 }
 
-priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.query.ClosedBundle, root: V2Root, emitter: compiler.UnitEmitterId, dir: str, dest: str, cmd: Command, sources: Map<blood.link.UnitId, compiler.UnitSource>, nominal_labels: Map<blood.link.LayoutId, str>, move debug_labels: Vec<(blood.link.LayoutId, str)>, host_cache: Option<str>, host_cache_access: blood.emit.HostCacheAccess, cold_oracle: bool, state_abi: Option<compiler.StateAbiHash>, export_symbols: Option<Vec<str>>, header: Option<(str, str)>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan, mut product: BuildProduct, move backing_objs: Option<str>, move std_archive: Option<blood.emit.StdArchiveRef>) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+priv fn qv2_binary_archived(
+    mut disk: blood.drive_core.Disk,
+    move prog: blood.query.ClosedBundle,
+    root: V2Root,
+    emitter: compiler.UnitEmitterId,
+    dir: str,
+    dest: str,
+    cmd: Command,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    nominal_labels: Map<blood.link.LayoutId, str>,
+    move debug_labels: Vec<(blood.link.LayoutId, str)>,
+    host_cache: Option<str>,
+    host_cache_access: blood.emit.HostCacheAccess,
+    cold_oracle: bool,
+    state_abi: Option<compiler.StateAbiHash>,
+    export_symbols: Option<Vec<str>>,
+    header: Option<(str, str)>,
+    mut prof: blood.drive_core.RunProfile,
+    mut phase: blood.drive_core.ProfileSpan,
+    mut product: BuildProduct,
+    move backing_objs: Option<str>,
+    move std_archive: Option<blood.emit.StdArchiveRef>,
+    output_mode: blood.drive_core.LinkOutputMode = .Default,
+) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .Emit)
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
@@ -511,7 +534,7 @@ priv fn qv2_binary_archived(mut disk: blood.drive_core.Disk, move prog: blood.qu
     // and Wasm stay per-DB (ld64 would prune its shared directory unsynchronized).
     let (shared_thinlto, used_host_thinlto) = qv2_plan_thinlto_cache_dir(purpose, kind, target, cc, dir, host_cache.clone(), host_cache_access)
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs }
+    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode }
     build_product_link(mut product, root, plan, dir, cc_path, cc, mut disk)?
     build_product_pgo_report(mut product, pgo_report)
     if symbols && target.is_apple() && blood.drive_core.link_is_image(kind) {
@@ -685,6 +708,7 @@ priv struct Qv2ArtifactsEnv {
     request: view blood.query.QueryRequest
     digests: view Vec<blood_core.ContentDigest>
     emit_retention: EmitSessionRetention = .Release
+    priv output_mode: blood.drive_core.LinkOutputMode = .Default
 }
 
 priv fn format_def_display(name: blood_core.DefName) -> str {
@@ -1157,7 +1181,7 @@ fn qv2_artifacts(
         } else {
             .None
         }
-        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.frozen), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive)?
+        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.frozen), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode)?
         return .Built { text: "ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }

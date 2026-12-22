@@ -122,8 +122,9 @@ pub enum Command {
     Pkg { req: PkgRequest, offline: bool = false }
     /// `blood cache prune`: trim the shared host cache and the active `--db` project store's
     /// rebuildable `k2-objects`, `k2-objects/object_receipt`, `k2-objects/thinlto`,
-    /// `k2-cache/presentations-v2` and `k2-cache/build/presentations-v2` caches under one shared
-    /// byte budget, honoring `--db DIR`. It opens no `store_v2` session under `k2/`.
+    /// `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2` and
+    /// `k2-cache/targets/<64hex>/build/presentations-v2` caches under one shared byte budget,
+    /// honoring `--db DIR`. It opens no `store_v2` session under `k2/`.
     Cache { req: CacheRequest }
     /// `blood toolchain install|list|default|use`: manage installed compiler toolchains. Reads no store.
     Toolchain { args: Vec<str> }
@@ -520,7 +521,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         }
                         Option.None => ""
                     }
-                    let target = split.values.lookup("--target") ?? ""
+                    let target = parse_target_triple(verb, split)?
                     // `build [ENTRY] [-o OUT]` is a release build; `--release` names that default
                     // explicitly, and a request that says both modes at once is refused.
                     let dev_mode = split.switches.contains("--dev")
@@ -648,7 +649,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             if has_dev && has_release {
                 fail CliError.BadOperand { verb: verb.clone(), arg: "--release", want: "--dev and --release are exclusive: pick one build mode", refusal: true }
             }
-            let target = split.values.lookup("--target") ?? ""
+            let target = parse_target_triple(verb, split)?
             Command.Run { target_entry, dev: !has_release, symbols: split.switches.contains("--symbols"), target, args: child_args }
         }
         CommandVerb.Profile => {
@@ -844,7 +845,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                 filter,
                 limit: limit_opt ?? 15u64,
                 limit_explicit: explicit.limit,
-                target: split.values.lookup("--target") ?? "",
+                target: parse_target_triple(verb, split)?,
                 release_only: split.switches.contains("--release"),
                 runs: runs_opt ?? PROFILE_DUEL_DEFAULT_RUNS,
                 warmup: warmup_opt ?? PROFILE_DEFAULT_WARMUP,
@@ -1821,6 +1822,16 @@ priv fn parse_build_pgo(verb: str, raw: str) -> blood.drive_core.PgoMode fails {
         return blood.drive_core.PgoMode.Use { profdata }
     }
     fail CliError.BadOperand { verb: verb.clone(), arg: raw.clone(), want: "off, generate[=DIR] or use=PATH for --pgo" }
+}
+
+/// The `--target` of a `build`, `run`, or `profile`, or `""` for the host when the flag is absent.
+/// A blank value is refused here, where it still differs from an omitted flag.
+priv fn parse_target_triple(verb: str, split: SplitFlags) -> str fails { CliError } {
+    let .Some(raw) = split.values.lookup("--target") else { return "" }
+    if raw.trim() == "" {
+        fail CliError.BadOperand { verb: verb.clone(), arg: raw, want: "a non-empty triple for --target (or omit it to build for the host)" }
+    }
+    raw
 }
 
 priv fn parse_build_opt(verb: str, raw: str) -> blood.drive_core.OptLevel fails { CliError } {

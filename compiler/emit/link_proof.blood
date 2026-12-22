@@ -589,6 +589,7 @@ priv fn lp_stage_and_publish_output(
         lto_features: plan.lto_features.clone(),
         knobs: plan.knobs.clone(),
         rt_prefix: plan.rt_prefix.clone(),
+        output_mode: plan.output_mode,
     }
     let (staged_link, _) = link_package(staged_plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
 

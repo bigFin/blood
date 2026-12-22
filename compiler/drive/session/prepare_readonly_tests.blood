@@ -1664,6 +1664,45 @@ test "K2 warm lint --fix --dry-run validating an edit folds inspection stats and
     }
 }
 
+test "qv2_b2b_prepare_at reads cross-target profile frozen without writing under k2-cache/targets" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-cross-target-ro")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { let s: u64 = 0; for i: u64 in 0u64..n { s = s + i }; s }\npub fn main() -> u8 { let _ = sum_to(3); 0 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 5, c: 7, d: 25 }, "")?
+        let lib_ck = QueryStd {}
+        let prof_ck = blood.drive_core.RunProfile.with_sink(.Off)
+        let ck = qv2_run(b2b_inv(db, .Check { names: [] }), root, mut lib_ck, id, mut prof_ck)?
+        assert ck.code == 0
+        let wasm = "wasm32-unknown-unknown"
+        let lib_b = QueryStd {}
+        let prof_b = blood.drive_core.RunProfile.with_sink(.Off)
+        let built = qv2_run(b2b_inv(db, .Build { entry: "app.main", out: "$dir/wasm-ir", target: wasm.clone(), emit_ir: true }), root, mut lib_b, id, mut prof_b)?
+        if built.code != 0 { let _ = dbg(built.text) }
+        assert built.code == 0
+        let target_root = qv2_target_cache_root(k2_cache_dir(db), wasm)
+        assert std.sys.Fs.exists("$target_root/selected-build")?
+        assert !(std.sys.Fs.exists("$target_root/HEAD") ?? true)
+        let head_before = b2b_head(db)
+        let seal_before = std.sys.Fs.read("${k2_cache_dir(db)}/HEAD")?
+        let req = ProfileRequest { entry: "app.sum_to", mode: .Static, target: wasm.clone() }
+        let inv = CliInvocation { frozen: true, ..b2b_inv(db, .Profile { req }) }
+        let lib_ro = QueryStd {}
+        let prof_ro = blood.drive_core.RunProfile.with_sink(.Off)
+        let read = match qv2_b2b_prepare_at(inv, root, mut lib_ro, id, inv.cmd, .Entry { name: "app.sum_to", verb: "profile" }, .None, [], mut prof_ro)? {
+            .Ok(value) => value
+            .Err(err) => { let _ = dbg(err.text); assert false; return }
+        }
+        defer read.cs.close()
+        assert read.cs.is_clean() && read.target == wasm && read.roots.len() == 1
+        assert b2b_head(db) == head_before && std.sys.Fs.read("${k2_cache_dir(db)}/HEAD")? == seal_before
+        assert !(std.sys.Fs.exists("$target_root/HEAD") ?? true)
+    }
+}
+
 test "qv2_b2b_roots forwards takes_tests for local test_deps" {
     provide { std.os.Libc, std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {

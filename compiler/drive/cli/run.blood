@@ -6,6 +6,9 @@
 namespace blood.drive;
 
 priv const RUN_WORKSPACE_KEY_DOMAIN: str = "blood.run.v1"
+priv const RUN_CURSOR_KEY_DOMAIN: str = "blood.run.cursor.v1"
+priv const RUN_OWNER_SCOPE_DOMAIN: str = "blood.run.owner.v1"
+priv const RUN_OWNER_SCOPE_HEX_LEN: u64 = 32
 priv const RUN_SCRIPT_KEY_DOMAIN: str = "blood.run.script.v2"
 priv const RUN_STD_IDENTITY_DOMAIN: str = "blood.run.std.v1"
 priv const RUN_KEY_HEX_LEN: u64 = 16u64
@@ -27,6 +30,15 @@ priv const RUN_POSIX_GROUP_OTHER_MASK: u16 = 63u16
 priv const RUN_POSIX_GROUP_OTHER_WRITE: u16 = 18u16
 priv const RUN_POSIX_WORLD_WRITE: u16 = 2u16
 priv const RUN_POSIX_STICKY: u16 = 512u16
+/// Owner-only `0o600` for a new workspace run lock.
+priv const RUN_LOCK_MODE: u32 = 0o600
+/// Private executable names one process tries before it gives up.
+priv const RUN_PRIVATE_NAME_TRIES: u64 = 1024
+/// Upper bounds on one orphan sweep pass in `<db>/run`.
+priv const RUN_SWEEP_MAX_ENTRIES: u64 = 4096
+priv const RUN_SWEEP_MAX_REMOVED: u64 = 64
+/// `EMLINK` (31 on Linux, macOS, and Windows MSVC UCRT), absent from `std.os`.
+priv const RUN_ERRNO_EMLINK: i32 = 31
 
 /// Optimization profile selected by `--dev` (default for `blood run`) or `--release`.
 @derive(Copy, std.Eq)
@@ -108,6 +120,19 @@ pub fn run_workspace_cache_key(target_entry: str, mode: RunBuildMode, target: st
     run_hash_str(mut h, target)
     let hex = blood.Hash.hex(blood.hash_from_bytes(h.finish()))
     hex[0u64..RUN_KEY_HEX_LEN].clone()
+}
+
+/// Lock stem in `<db>/run` for the K2 cursor domain `cmd` opens. Mirrors [[qv2_select_image_lane]]
+/// and [[qv2_run_in_resident_body]]: an incremental `Shared` run using `qv2_native` touches only
+/// `<target_root>/image/cursor`, while every other unfrozen run uses `<target_root>/build/cursor`
+/// or borrows/opens `<db>/k2`. Always acquired before the per-key `<key>.lock`.
+priv fn run_cursor_lock_key(cmd: Command, target: str) -> str needs { std.os.Libc } {
+    let (_, image) = qv2_select_image_lane(false, qv2_cache_mode(), qv2_native(cmd, target), Qv2RunOpts { build_resolved: true })
+    if !image { return "cursor-build" }
+    let h = std.hash.Blake3.derive_key(RUN_CURSOR_KEY_DOMAIN)
+    run_hash_str(mut h, qv2_target_cache_root(K2_CACHE_LEAF, target))
+    let hex = blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+    "cursor-image-${hex[0..RUN_KEY_HEX_LEN]}"
 }
 
 /// Domain-separated identity of the resolved `QueryStd` manifest (matching `build_product_base`,
@@ -315,8 +340,9 @@ priv fn run_child_with(
     std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?
 }
 
-priv fn run_spawn_and_render(
+priv fn run_spawn_and_render_as(
     program: str,
+    display_path: str,
     args: Vec<str>,
     explicit_env: Option<Vec<str>>,
     opts: std.sys.SpawnOptions,
@@ -328,10 +354,20 @@ priv fn run_spawn_and_render(
         }
     } catch {
         std.sys.IoError { kind, path } => {
-            let code: u8 = if kind is std.sys.IoKind.NotFound { 127u8 } else { 126u8 }
-            blood.diag.Rendered { text: "error: failed to run '$path': ${kind.message()}\n", code }
+            let shown: str = if path == program { display_path.clone() } else { path }
+            let code: u8 = if kind is .NotFound { 127 } else { 126 }
+            blood.diag.Rendered { text: "error: failed to run '$shown': ${kind.message()}\n", code }
         }
     }
+}
+
+priv fn run_spawn_and_render(
+    program: str,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_spawn_and_render_as(program, program, args, explicit_env, opts)
 }
 
 priv fn run_remove_tree_quiet(path: str) needs { std.os.Libc } {
@@ -429,20 +465,40 @@ priv fn run_open_private_child(parent: std.os.DirFd, leaf: str, uid: u32, create
             std.os.Errno { code } => if code == std.os.EEXIST { false } else { return .None }
         }
     }
+    let origin: RunDirOrigin = if created { .Created } else { .Existing }
+    let access: RunDirAccess = if create_missing { .OwnerRwx } else { .AnyOwner }
+    run_open_private_child_verified(parent, leaf, uid, origin, access)
+}
+
+/// Whether the caller just created the private directory or opened an existing one.
+@derive(Copy, std.Eq)
+priv enum RunDirOrigin { Existing, Created }
+
+/// Whether an existing private directory must already grant owner `rwx` (`0o700`).
+@derive(Copy, std.Eq)
+priv enum RunDirAccess { AnyOwner, OwnerRwx }
+
+priv fn run_open_private_child_verified(
+    parent: std.os.DirFd,
+    leaf: str,
+    uid: u32,
+    origin: RunDirOrigin,
+    access: RunDirAccess,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
     let d: std.os.DirFd = match move (try parent.open_dir_at_nofollow(leaf)) {
         .Ok(v) => v
         .Err(_) => return .None
     }
     if std.os.target() is .Windows { return .Some(move d) }
     let ok: bool = try {
-        let st = d.fstatat_bytes(".", 0)?
+        let st = d.borrow().fstat()?
         if std.sys.stat_uid(st) != uid {
             false
-        } else if created {
-            std.os.fchmod(d.raw_fd(), RUN_POSIX_MODE_0700)?
-            run_dir_stat_private(d.fstatat_bytes(".", 0)?, uid, true)
+        } else if origin is .Created {
+            std.os.fchmod(d.raw_fd(), 0o700)?
+            run_dir_stat_private(d.borrow().fstat()?, uid, true)
         } else {
-            run_dir_stat_private(st, uid, create_missing)
+            run_dir_stat_private(st, uid, access is .OwnerRwx)
         }
     } catch {
         std.os.Errno { .. } => false
@@ -484,12 +540,7 @@ priv fn run_verify_cached_bin(cache_base: str, key: str, bin_name: str, uid: u32
         .Some(s) => s
         .None => return false
     }
-    let meta = std.sys.stat_meta(st)
-    if !(meta.kind is std.sys.FileKind.File) { return false }
-    if std.os.target() is .Windows { return true }
-    if std.sys.stat_uid(st) != uid { return false }
-    let mode = std.sys.stat_mode(st)
-    (mode & RUN_POSIX_GROUP_OTHER_WRITE) == 0u16 && (mode & RUN_POSIX_EXEC_MASK) != 0u16
+    run_file_stat_private_exec(st, uid)
 }
 
 priv fn run_chmod_file_0700(path: str) -> bool needs { std.os.Libc } {
@@ -684,8 +735,9 @@ priv fn run_build_workspace(
     let disk = blood.drive_core.system_disk()
     try {
         let lib = run_load_std(mut disk, build_inv, identity.image, std_source, build_inv.frozen, false)?
+        let opts = Qv2RunOpts { build_resolved: true, output_mode: .StripGroupOtherWrite }
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
-            qv2_run_in(build_inv, root, mut lib, identity, mut prof, true)?
+            qv2_run_in_with(build_inv, root, mut lib, identity, mut prof, opts)?
         }
     } catch {
         blood.drive_core.BackingRefused { dir, fault } => blood.diag.CallTelemetry.fail_store(mut tel, .StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format)
@@ -693,71 +745,639 @@ priv fn run_build_workspace(
     }
 }
 
-/// Ensure `<db>/run` exists as a real non-symlink directory and `<db>/run/<bin_leaf>` is not a
-/// symlink or non-regular entry before linking a workspace binary into it.
-priv fn run_prepare_workspace_run_dir(db: str, bin_leaf: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
-    let run_dir = blood.drive_core.path_join_sep(db, "run")
-    if ws_kind_at(run_dir) is .Some(kind) {
-        if kind is std.sys.FileKind.Symlink {
-            return .Some(cli_usage_refusal("refusing symlinked run cache directory at $run_dir", fmt))
+/// Whether an existing POSIX store directory `st` is owned by `uid` and safe against rename
+/// swaps of `<db>/run` by another local user (neither group- nor world-writable unless sticky).
+priv fn run_db_dir_stat_ok(st: std.sys.CStat, uid: u32) -> bool {
+    if std.sys.stat_uid(st) != uid { return false }
+    let mode = std.sys.stat_mode(st)
+    (mode & RUN_POSIX_GROUP_OTHER_WRITE) == 0 || (mode & RUN_POSIX_STICKY) != 0
+}
+
+priv fn run_open_db_err(path: str, code: i32, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return cli_usage_refusal("refusing symlinked or non-directory store path at $path", fmt)
+    }
+    blood.diag.Rendered { text: "error: cannot open '$path' (errno $code)\n", code: 2 }
+}
+
+priv fn run_refuse_db_dir(path: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    cli_usage_refusal(
+        "refusing store directory at $path: it must be a directory you own and not writable by group or others without the sticky bit",
+        fmt,
+    )
+}
+
+/// Open `clean_db` (already stripped of trailing separators) without following a final symlink,
+/// creating any missing ancestors and `clean_db` segment-by-segment on POSIX with mode `0o755`
+/// adjusted to `(raw & 0o755) | 0o700` when freshly created (so `umask 0000` never leaves `0o777`
+/// ancestors and `umask 0177` never leaves `0o600` directories that block `mkdirat`).
+priv fn run_open_or_create_db_dir(
+    clean_db: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> std.os.DirFd needs { std.os.Libc } fails { blood.diag.Rendered } {
+    if std.os.target() is .Windows {
+        provide { std.sys.SystemFs } {
+            try { std.sys.Fs.make_dir_all(clean_db)? } catch {
+                std.sys.IoError { kind, path } => fail blood.diag.Rendered {
+                    text: "error: cannot create '$path': ${kind.message()}\n",
+                    code: 2,
+                }
+            }
         }
-        if !(kind is std.sys.FileKind.Dir) {
-            return .Some(cli_usage_refusal("run cache path is not a directory: $run_dir", fmt))
+        return match move (try std.os.DirFd.open_dir_nofollow(clean_db)) {
+            .Ok(d) => move d
+            .Err(std.os.Errno { code }) => fail run_open_db_err(clean_db, code, fmt)
         }
     }
-    let db_err: Option<blood.diag.Rendered> = provide { std.sys.SystemFs } {
-        try {
-            std.sys.Fs.make_dir_all(db)?
-            Option<blood.diag.Rendered>.None
-        } catch {
-            std.sys.IoError { kind, path } => Option.Some(blood.diag.Rendered { text: "error: cannot create '$path': ${kind.message()}\n", code: 2u8 })
-        }
+    let anchor = clean_db.clone()
+    let leaves: Vec<str> = []
+    let probe = std.sys.zero_stat()
+    while leaves.len() < 4096 && std.os.lstat_code(anchor, mut probe) == std.os.ENOENT {
+        let .Some((parent, leaf)) = run_split_dir_parent_leaf(anchor) else { break }
+        leaves.push(leaf)
+        anchor = parent
     }
-    if db_err is Option.Some(err) { return .Some(err) }
-    let db_fd: std.os.DirFd = match move (try std.os.DirFd.open_dir(db)) {
+    if leaves.len() == 0 {
+        let db_fd: std.os.DirFd = match move (try std.os.DirFd.open_dir_nofollow(clean_db)) {
+            .Ok(d) => d
+            .Err(std.os.Errno { code }) => fail run_open_db_err(clean_db, code, fmt)
+        }
+        {
+            errdefer std.os.DirFd.close_quiet(move db_fd)
+            let st = match (try db_fd.borrow().fstat()) {
+                .Ok(v) => v
+                .Err(_) => fail run_refuse_db_dir(clean_db, fmt)
+            }
+            if !run_db_dir_stat_ok(st, uid) { fail run_refuse_db_dir(clean_db, fmt) }
+        }
+        return move db_fd
+    }
+    let cur: std.os.DirFd = match move (try std.os.DirFd.open_dir(anchor)) {
         .Ok(d) => d
-        .Err(std.os.Errno { code }) => return .Some(blood.diag.Rendered { text: "error: cannot open '$db' (errno $code)\n", code: 2u8 })
+        .Err(std.os.Errno { code }) => fail run_open_db_err(anchor, code, fmt)
+    }
+    {
+        errdefer std.os.DirFd.close_quiet(move cur)
+        let cur_path = anchor
+        let i = leaves.len()
+        while i > 0 {
+            i -= 1
+            let leaf = leaves[i]
+            cur_path = blood.drive_core.path_join_sep(cur_path, leaf)
+            let made: bool = try {
+                cur.mkdir_at_bytes(leaf, 0o755)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+                    fail blood.diag.Rendered { text: "error: cannot create '$cur_path' (errno $code)\n", code: 2 }
+                }
+            }
+            let next: std.os.DirFd = match move (try cur.open_dir_at_nofollow(leaf)) {
+                .Ok(d) => d
+                .Err(std.os.Errno { code }) => fail run_open_db_err(cur_path, code, fmt)
+            }
+            {
+                errdefer std.os.DirFd.close_quiet(move next)
+                let st = match (try next.borrow().fstat()) {
+                    .Ok(v) => v
+                    .Err(_) => fail run_refuse_db_dir(cur_path, fmt)
+                }
+                if made {
+                    if std.sys.stat_uid(st) != uid { fail run_refuse_db_dir(cur_path, fmt) }
+                    let raw = std.sys.stat_mode(st).to_u32() & 0o777
+                    let want = (raw & 0o755) | 0o700
+                    if want != raw {
+                        try { std.os.fchmod(next.raw_fd(), want)? } catch {
+                            std.os.Errno { .. } => fail run_refuse_db_dir(cur_path, fmt)
+                        }
+                    }
+                } else if !run_db_dir_stat_ok(st, uid) {
+                    fail run_refuse_db_dir(cur_path, fmt)
+                }
+            }
+            std.os.DirFd.close_quiet(move cur)
+            cur = move next
+        }
+    }
+    move cur
+}
+
+/// Open `<db>/run`, creating it `0o700`, and pin it: on POSIX it must be a real directory owned by
+/// `uid` with mode `0o700`. Every lock, link, sweep, and unlink uses this descriptor; `fchmod`
+/// enforces `0o700` when this call creates `run` (even if `umask` strips owner `w`/`x`).
+priv fn run_open_workspace_run_dir(
+    db: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> Result<std.os.DirFd, blood.diag.Rendered> needs { std.os.Libc } {
+    let clean_db = run_trim_trailing_seps(std.path.host_flavor(), db)
+    if ws_kind_at(clean_db) is .Some(kind) {
+        if !(kind is .Dir) {
+            return .Err(cli_usage_refusal("refusing symlinked or non-directory store path at $clean_db", fmt))
+        }
+    }
+    let run_dir = blood.drive_core.path_join_sep(clean_db, "run")
+    if ws_kind_at(run_dir) is .Some(kind) {
+        if kind is .Symlink {
+            return .Err(cli_usage_refusal("refusing symlinked run cache directory at $run_dir", fmt))
+        }
+        if !(kind is .Dir) {
+            return .Err(cli_usage_refusal("run cache path is not a directory: $run_dir", fmt))
+        }
+    }
+    let db_fd: std.os.DirFd = match move (try run_open_or_create_db_dir(clean_db, uid, fmt)) {
+        .Ok(d) => d
+        .Err(err) => return .Err(err)
     }
     defer std.os.DirFd.close_quiet(move db_fd)
-    let mk_code: i32 = try {
-        db_fd.mkdir_at_bytes("run", RUN_POSIX_MODE_0700)?
-        0
+    let created: bool = try {
+        db_fd.mkdir_at_bytes("run", 0o700)?
+        true
     } catch {
-        std.os.Errno { code } => if code == std.os.EEXIST { 0 } else { code }
+        std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+            return .Err(blood.diag.Rendered { text: "error: cannot create '$run_dir' (errno $code)\n", code: 2 })
+        }
     }
-    if mk_code != 0 {
-        return .Some(blood.diag.Rendered { text: "error: cannot create '$run_dir' (errno $mk_code)\n", code: 2u8 })
+    let origin: RunDirOrigin = if created { .Created } else { .Existing }
+    match move run_open_private_child_verified(db_fd, "run", uid, origin, .OwnerRwx) {
+        .Some(d) => .Ok(move d)
+        .None => .Err(cli_usage_refusal("refusing run cache directory at $run_dir: it must be a directory you own with mode 0700", fmt))
     }
-    let run_fd: std.os.DirFd = match move (try db_fd.open_dir_at_nofollow("run")) {
+}
+
+/// Whether only `uid` can change the file `st` describes. Windows has no owner or mode bits here.
+priv fn run_file_stat_private(st: std.sys.CStat, uid: u32) -> bool {
+    if std.os.target() is .Windows { return true }
+    std.sys.stat_uid(st) == uid && (std.sys.stat_mode(st) & RUN_POSIX_GROUP_OTHER_WRITE) == 0
+}
+
+/// Whether `st` is a regular file only `uid` can change, and executable on POSIX.
+priv fn run_file_stat_private_exec(st: std.sys.CStat, uid: u32) -> bool {
+    if !(std.sys.stat_meta(st).kind is .File) || !run_file_stat_private(st, uid) { return false }
+    std.os.target() is .Windows || (std.sys.stat_mode(st) & RUN_POSIX_EXEC_MASK) != 0
+}
+
+/// Refuse when `run_dir` no longer names the pinned directory `run_id` (or `run_id` is absent).
+priv fn run_check_pinned_dir(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> {
+    if k2_std_same_dir(run_dir, run_id) { return .None }
+    .Some(cli_usage_refusal("refusing run cache directory at $run_dir: directory changed after opening", fmt))
+}
+
+/// Refuse the cached binary `leaf` unless it is absent or an executable regular file only `uid`
+/// can change: a receipt hit runs it without relinking, so its mode is checked, never repaired.
+priv fn run_refuse_unsafe_bin(
+    run_fd: std.os.DirFd,
+    run_dir: str,
+    leaf: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    let shown = blood.drive_core.path_join_sep(run_dir, leaf)
+    let st = match (try run_fd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(value) => value
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT { return .None }
+            return .Some(blood.diag.Rendered { text: "error: cannot stat '$shown' (errno $code)\n", code: 2 })
+        }
+    }
+    let kind = std.sys.stat_meta(st).kind
+    if kind is .Symlink { return .Some(cli_usage_refusal("refusing symlinked run binary at $shown", fmt)) }
+    if !(kind is .File) { return .Some(cli_usage_refusal("run binary path is not a regular file: $shown", fmt)) }
+    if run_file_stat_private_exec(st, uid) { return .None }
+    .Some(cli_usage_refusal("refusing run binary at $shown: it must be yours, executable, and not writable by group or others; delete it and run again", fmt))
+}
+
+/// Take `<key>.lock` in the pinned run directory, waiting for another holder of the same lock. A
+/// symlink, a non-regular file, a hard-linked lock (`nlink > 1`), or a lock someone else could
+/// hold open for writing is refused. Opened `O_RDWR` so Linux NFS byte-range emulation works.
+priv fn run_lock_key(
+    run_fd: std.os.DirFd,
+    run_dir: str,
+    key: str,
+    uid: u32,
+    fmt: blood.diag.RenderFormat,
+) -> std.os.Fd needs { std.os.Libc } fails { blood.diag.Rendered } {
+    let leaf = "$key.lock"
+    let shown = blood.drive_core.path_join_sep(run_dir, leaf)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let lock: std.os.Fd = match move (try run_fd.open_at_bytes(leaf, flags, RUN_LOCK_MODE)) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ELOOP || code == std.os.EISDIR {
+                fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
+            }
+            fail blood.diag.Rendered { text: "error: cannot open '$shown' (errno $code)\n", code: 2 }
+        }
+    }
+    {
+        errdefer std.os.close_quiet(move lock)
+        let st: std.sys.CStat = match (try lock.borrow().fstat()) {
+            .Ok(value) => value
+            .Err(std.os.Errno { code }) => fail blood.diag.Rendered { text: "error: cannot stat '$shown' (errno $code)\n", code: 2 }
+        }
+        if !(std.sys.stat_meta(st).kind is .File && run_file_stat_private(st, uid)) {
+            fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
+        }
+        if std.sys.stat_nlink(st) > 1 {
+            fail cli_usage_refusal("refusing hard-linked run lock at $shown: it must not have multiple links", fmt)
+        }
+        provide { std.sys.SystemFs } {
+            try { std.sys.Fs.lock(lock, .Exclusive)? } catch {
+                std.sys.IoError { kind, .. } => fail blood.diag.Rendered { text: "error: cannot lock '$shown': ${kind.message()}\n", code: 2 }
+            }
+        }
+    }
+    move lock
+}
+
+priv fn run_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    s != ""
+}
+
+priv fn run_read_trimmed_scope_file(path: str) -> Option<str> needs { std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.os.read_file(path, mut raw)).is_err() { return .None }
+    let n = raw.len()
+    while n > 0 && (raw.byte(n - 1) == '\n' || raw.byte(n - 1) == '\r' || raw.byte(n - 1) == ' ') {
+        n -= 1
+    }
+    if n == 0 || n > 128 { return .None }
+    (try std.bytes.to_str_ascii(raw.view_range(0, n))).ok()
+}
+
+priv fn run_linux_pid_ns() -> Option<str> needs { std.os.Libc } {
+    let ns_dir: std.os.DirFd = match move (try std.os.DirFd.open_dir("/proc/self/ns")) {
         .Ok(d) => d
-        .Err(std.os.Errno { code }) => {
-            if code == std.os.ELOOP || code == std.os.ENOTDIR {
-                return .Some(cli_usage_refusal("refusing symlinked or non-directory run cache at $run_dir", fmt))
-            }
-            return .Some(blood.diag.Rendered { text: "error: cannot open '$run_dir' (errno $code)\n", code: 2u8 })
+        .Err(_) => return .None
+    }
+    defer std.os.DirFd.close_quiet(move ns_dir)
+    let buf = std.bytes.Bytes.zeroed(128)
+    let n = {
+        let slice = buf.slice_mut(0, 128)
+        match (try std.os.readlinkat(ns_dir, "pid", mut slice)) {
+            .Ok(v) => v
+            .Err(_) => return .None
         }
     }
-    defer std.os.DirFd.close_quiet(move run_fd)
-    match (try run_fd.fstatat_bytes(bin_leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
-        .Ok(st) => {
-            let meta = std.sys.stat_meta(st)
-            if meta.kind is std.sys.FileKind.Symlink {
-                let cache_bin = blood.drive_core.path_join_sep(run_dir, bin_leaf)
-                return .Some(cli_usage_refusal("refusing symlinked run binary at $cache_bin", fmt))
+    if n == 0 || n >= 128 { return .None }
+    (try std.bytes.to_str_ascii(buf.view_range(0, n))).ok()
+}
+
+/// 32-hex keyed BLAKE3 digest of this host and PID namespace, embedded in private executable names
+/// so a container or host sharing `--db` never treats namespace-local `ESRCH` as proof another
+/// launcher exited. On Linux, binds hostname, `/etc/machine-id` (or `/var/lib/dbus/machine-id` or
+/// `/proc/sys/kernel/random/boot_id`, plus `boot_id` when readable so cloned machine IDs on
+/// distinct hosts stay isolated), and `/proc/self/ns/pid`, failing closed (`None`) if any required
+/// piece is unavailable. On macOS and Windows, binds hostname. Raw identifiers never leave memory.
+priv fn run_owner_scope_tag() -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .None }
+    let host = provide { std.sys.SystemEnv } { (try std.sys.Env.hostname()).ok() } ?? return .None
+    if host == "" { return .None }
+    let h = std.hash.Blake3.derive_key(RUN_OWNER_SCOPE_DOMAIN)
+    run_hash_str(mut h, host)
+    if std.os.linux() {
+        let boot_id = run_read_trimmed_scope_file("/proc/sys/kernel/random/boot_id") ?? ""
+        let machine_id: str = if run_read_trimmed_scope_file("/etc/machine-id") is .Some(id) {
+            id
+        } else if run_read_trimmed_scope_file("/var/lib/dbus/machine-id") is .Some(id) {
+            id
+        } else if boot_id != "" {
+            boot_id.clone()
+        } else {
+            return .None
+        }
+        let pid_ns = run_linux_pid_ns() ?? return .None
+        run_hash_str(mut h, "linux")
+        run_hash_str(mut h, machine_id)
+        run_hash_str(mut h, boot_id)
+        run_hash_str(mut h, pid_ns)
+    } else {
+        run_hash_str(mut h, "host")
+    }
+    let hex = blood.Hash.hex(blood.hash_from_bytes(h.finish()))
+    .Some(hex[0..RUN_OWNER_SCOPE_HEX_LEN].clone())
+}
+
+/// The process id in a private executable name `<key>.<scope>.<pid>.<n>[.exe]` matching `scope`
+/// ([[run_link_private_bin_in]]), or `None` for any other name under `<db>/run`, including
+/// `<key>.lock`, `<key>.exe`, unscoped names, or names owned by another host or PID namespace.
+priv fn run_private_bin_pid_for(name: str, key: str, scope: str) -> Option<u64> {
+    if scope.len() != RUN_OWNER_SCOPE_HEX_LEN { return .None }
+    let prefix = "$key.$scope."
+    if !name.starts_with(prefix) { return .None }
+    let rest: str = name[prefix.len()..name.len()].clone()
+    let fields = rest.split(".")
+    if !(fields.len() == 2 || (fields.len() == 3 && fields[2] == "exe")) { return .None }
+    if !run_all_digits(fields[0]) || fields[0].len() > 10 || !run_all_digits(fields[1]) { return .None }
+    let pid: u64 = 0
+    for i in 0..fields[0].len() { pid = pid * 10 + (fields[0].byte(i) - '0').to_u64() }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+/// Unlink private executables of `key` in the same `scope_opt` whose launcher died before cleanup.
+/// Fails closed when `scope_opt` is `None`, skips `self_pid`, requires a non-symlink regular file
+/// owned by `uid`, and bounds each pass. Lists through a fresh descriptor because tmpfs and btrfs
+/// hide entries created after `run_fd` was opened before the lock.
+priv fn run_sweep_private_bins_in(
+    run_fd: std.os.DirFd,
+    key: str,
+    scope_opt: Option<str>,
+    self_pid: u64,
+    uid: u32,
+) needs { std.os.Libc } {
+    let .Some(scope) = scope_opt else { return }
+    let scan: std.os.DirFd = match move (try run_fd.open_dir_at_nofollow(".")) {
+        .Ok(fd) => fd
+        .Err(_) => return
+    }
+    defer std.os.DirFd.close_quiet(move scan)
+    let entries = (try scan.list_dir()).ok() ?? return
+    let scanned: u64 = 0
+    let removed: u64 = 0
+    for e in entries {
+        if scanned >= RUN_SWEEP_MAX_ENTRIES || removed >= RUN_SWEEP_MAX_REMOVED { break }
+        scanned += 1
+        let .Some(pid) = run_private_bin_pid_for(e.name, key, scope) else { continue }
+        if pid == self_pid { continue }
+        let owned_reg: bool = match (try run_fd.fstatat_bytes(e.name, std.os.AT_SYMLINK_NOFOLLOW)).ok() {
+            .Some(st) => (std.sys.stat_meta(st).kind is .File) && (std.os.target() is .Windows || std.sys.stat_uid(st) == uid)
+            .None => false
+        }
+        if !owned_reg { continue }
+        let gone: bool = provide { std.sys.SystemProcess } {
+            try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+        }
+        if gone && (try run_fd.unlink_at(e.name, 0)).is_ok() { removed += 1 }
+    }
+}
+
+/// Whether `code` from `linkat(2)` means hard links are unsupported or capped, allowing the copy
+/// fallback instead of hiding lookup, permission, or space errors.
+priv fn run_link_fallback_errno(code: i32) -> bool {
+    code == std.os.EXDEV
+        || code == RUN_ERRNO_EMLINK
+        || code == std.os.EPERM
+        || code == std.os.ENOSYS
+        || code == std.os.ENOTSUP
+        || (!(std.os.target() is .Windows) && code == std.rt.TH_EOPNOTSUPP)
+}
+
+/// Give `cache_leaf` a second name only this call spawns, `<key>.<scope>.<pid>.<n>[.exe]` (with
+/// non-sweepable tag `"u"` when `scope_opt` is `None`), returning `(leaf, copied)`. `linkat`
+/// without `AT_SYMLINK_FOLLOW` never follows a symlink; where hard links are unsupported
+/// ([[run_link_fallback_errno]]), falls back to a private copy. `cache_leaf` itself is never returned.
+priv fn run_link_private_bin_in(
+    run_fd: std.os.DirFd,
+    key: str,
+    cache_leaf: str,
+    scope_opt: Option<str>,
+    uid: u32,
+) -> (str, bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let ext: str = if cache_leaf.ends_with(".exe") { ".exe" } else { "" }
+    let tag: str = scope_opt ?? "u"
+    let pid = std.os.current_pid()
+    for n in 0..RUN_PRIVATE_NAME_TRIES {
+        let leaf = "$key.$tag.$pid.$n$ext"
+        let linked: i32 = try { run_fd.link_at_bytes(cache_leaf, run_fd, leaf, 0)?; 0 } catch { std.os.Errno { code } => code }
+        if linked == 0 { return (leaf, false) }
+        if linked == std.os.EEXIST { continue }
+        if !run_link_fallback_errno(linked) { fail std.os.Errno { code: linked } }
+        let copied: i32 = try { run_copy_private_bin(run_fd, cache_leaf, leaf, uid)?; 0 } catch { std.os.Errno { code } => code }
+        if copied == 0 { return (leaf, true) }
+        if copied != std.os.EEXIST { fail std.os.Errno { code: copied } }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+/// Copy `cache_leaf` to the new name `leaf`, both in `run_fd` and neither followed. Verifies on
+/// the opened source descriptor that it is an executable regular file only `uid` can change, and
+/// preserves its owner bits (`mode & 0o700`, requiring owner execute on POSIX) without granting bits
+/// the cached binary did not already have.
+priv fn run_copy_private_bin(
+    run_fd: std.os.DirFd,
+    cache_leaf: str,
+    leaf: str,
+    uid: u32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let is_win = std.os.windows()
+    std.os.validate_single_leaf_bytes_in(is_win, cache_leaf)?
+    std.os.validate_single_leaf_bytes_in(is_win, leaf)?
+    let rflags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let src_fd = run_fd.open_at_bytes(cache_leaf, rflags, 0)?
+    defer std.os.close_quiet(move src_fd)
+    let src_st = src_fd.borrow().fstat()?
+    if !run_file_stat_private_exec(src_st, uid) { fail std.os.Errno { code: std.os.EACCES } }
+    let dst_mode: u32 = std.sys.stat_mode(src_st).to_u32() & 0o700
+    if !(std.os.target() is .Windows) && (dst_mode & 0o100) == 0 {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let wflags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let dst_fd = run_fd.open_at_bytes(leaf, wflags, 0o600)?
+    errdefer { let _ = (try run_fd.unlink_at(leaf, 0)).ok() }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let werr: Option<std.os.Errno> = try {
+        loop {
+            let n: u64 = {
+                let slice: [u8] = buf.slice_mut(0, 65536)
+                std.os.read(src_fd, mut slice)?
             }
-            if !(meta.kind is std.sys.FileKind.File) {
-                let cache_bin = blood.drive_core.path_join_sep(run_dir, bin_leaf)
-                return .Some(cli_usage_refusal("run binary path is not a regular file: $cache_bin", fmt))
+            if n == 0 { break }
+            std.os.write_all(dst_fd, buf.view_range(0, n))?
+        }
+        if !(std.os.target() is .Windows) {
+            std.os.fchmod(dst_fd.borrow().raw_fd(), dst_mode)?
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let cerr: Option<std.os.Errno> = try { std.os.close(move dst_fd)?; .None } catch { e => .Some(e) }
+    if werr is .Some(e) { fail e }
+    if cerr is .Some(e) { fail e }
+}
+
+/// A private executable staged under `<db>/run`, paired with its verified descriptor so Linux runs
+/// `/proc/self/fd/<fd>` without re-resolving `<db>/run` by path.
+priv struct RunStagedBin {
+    priv leaf: str
+    priv fd: std.os.Fd
+    priv file_id: Option<std.sys.FileId>
+}
+
+priv fn run_relocate_fd_above_stdio(
+    move fd: std.os.Fd,
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { return move fd }
+    let (moved, duped) = {
+        errdefer std.os.close_quiet(move fd)
+        daemon_dup_above_errno(fd.borrow().raw_fd(), 3)?
+    }
+    if !duped { return move fd }
+    std.os.close_quiet(move fd)
+    std.os.from_raw(moved)
+}
+
+/// Stage `cache_leaf` to a private leaf inside `run_fd`, open it
+/// `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, and verify via `fstat` both before and after
+/// staging that it is a private executable regular file (matching `cache_leaf` when hard-linked).
+priv fn run_stage_private_bin(
+    run_fd: std.os.DirFd,
+    key: str,
+    cache_leaf: str,
+    scope_opt: Option<str>,
+    uid: u32,
+) -> RunStagedBin needs { std.os.Libc } fails { std.os.Errno } {
+    let cache_st = run_fd.fstatat_bytes(cache_leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !run_file_stat_private_exec(cache_st, uid) { fail std.os.Errno { code: std.os.EACCES } }
+    let cache_id = std.sys.stat_meta(cache_st).file_id()
+    let (leaf, copied) = run_link_private_bin_in(run_fd, key, cache_leaf, scope_opt, uid)?
+    errdefer { let _ = (try run_fd.unlink_at(leaf, 0)).ok() }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let opened = run_fd.open_at_bytes(leaf, flags, 0)?
+    let fd = run_relocate_fd_above_stdio(move opened)?
+    let file_id: Option<std.sys.FileId> = {
+        errdefer std.os.close_quiet(move fd)
+        let st = fd.borrow().fstat()?
+        let id = std.sys.stat_meta(st).file_id()
+        let same_link = copied || (cache_id is .Some(_) && id == cache_id)
+        if !run_file_stat_private_exec(st, uid) || !same_link {
+            fail std.os.Errno { code: std.os.EACCES }
+        }
+        id
+    }
+    RunStagedBin { leaf, fd: move fd, file_id }
+}
+
+priv fn run_path_matches_pinned(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    path: str,
+    file_id: Option<std.sys.FileId>,
+) -> bool {
+    if !k2_std_same_dir(run_dir, run_id) { return false }
+    let .Some(want) = file_id else { return false }
+    match (provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(path)).ok() }) {
+        .Some(st) => (st.kind is .File) && st.file_id() == .Some(want)
+        .None => false
+    }
+}
+
+/// Whether the already-opened, `fstat`-verified regular file `fd` starts with `#!` (such as a
+/// `dev_x64` provider-backed launcher). Loops past short 1-byte `pread` reads until 2 bytes or EOF.
+priv fn run_fd_is_shebang(fd: std.os.BorrowedFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let hdr = std.bytes.Bytes.zeroed(2)
+    let got: u64 = 0
+    while got < 2 {
+        let n = {
+            let slice = hdr.slice_mut(got, 2)
+            fd.pread(mut slice, got)?
+        }
+        if n == 0 { return false }
+        got += n
+    }
+    hdr.byte(0) == '#' && hdr.byte(1) == '!'
+}
+
+/// Spawn a staged private binary: on Linux via `/proc/self/fd/<fd>` for non-shebang binaries (no
+/// path lookup of `run_dir`, and `O_CLOEXEC` closes `fd` on `execve`; note that this requires
+/// `/proc` to be mounted and leaves the child with a dangling `/proc/self/fd/<fd>` `argv[0]`
+/// until `std.sys.RawCommand`/`Command` supports a separate `argv0` override). For `#!` launchers
+/// on Linux (such as `dev_x64`'s provider-backed launcher, whose interpreter reopens `args[1]` with
+/// `O_NOFOLLOW` after `execve`, where an `O_CLOEXEC` procfs magic symlink would fail) and on macOS,
+/// keep the `O_RDONLY | O_CLOEXEC` descriptor open until after spawning to pin the inode against
+/// same-UID unlink/reuse, re-verifying `run_dir` and `leaf` match their pinned `FileId` right
+/// before spawn. On Windows, close the handle before spawning after the same `FileId` check.
+priv fn run_spawn_pinned(
+    run_dir: str,
+    run_id: Option<std.sys.FileId>,
+    move staged: RunStagedBin,
+    args: Vec<str>,
+    explicit_env: Option<Vec<str>>,
+    opts: std.sys.SpawnOptions,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let RunStagedBin { leaf, fd, file_id } = move staged
+    let shown = blood.drive_core.path_join_sep(run_dir, leaf)
+    if std.os.target() is .Windows {
+        std.os.close_quiet(move fd)
+        if !run_path_matches_pinned(run_dir, run_id, shown, file_id) {
+            return cli_usage_refusal("refusing run binary at $shown: path changed after staging", fmt)
+        }
+        return run_spawn_and_render(shown, args, explicit_env, opts)
+    }
+    defer std.os.close_quiet(move fd)
+    if std.os.linux() {
+        let is_shebang: bool = match (try run_fd_is_shebang(fd.borrow())) {
+            .Ok(value) => value
+            .Err(std.os.Errno { code }) => {
+                return blood.diag.Rendered { text: "error: cannot read '$shown' (errno $code)\n", code: 2 }
             }
         }
-        .Err(std.os.Errno { code }) => {
-            if code != std.os.ENOENT {
-                let cache_bin = blood.drive_core.path_join_sep(run_dir, bin_leaf)
-                return .Some(blood.diag.Rendered { text: "error: cannot stat '$cache_bin' (errno $code)\n", code: 2u8 })
-            }
+        if !is_shebang {
+            let exec_path = "/proc/self/fd/${fd.borrow().raw_fd()}"
+            return run_spawn_and_render_as(exec_path, shown, args, explicit_env, opts)
         }
     }
-    Option<blood.diag.Rendered>.None
+    if !run_path_matches_pinned(run_dir, run_id, shown, file_id) {
+        return cli_usage_refusal("refusing run binary at $shown: path changed after staging", fmt)
+    }
+    run_spawn_and_render(shown, args, explicit_env, opts)
+}
+
+/// Lock stems and output leaf inside a pinned `<db>/run` directory for [[run_build_private_bin]].
+priv struct RunCacheTarget {
+    priv run_dir: str
+    priv cursor_key: str
+    priv key: str
+    priv cache_leaf: str
+}
+
+/// Build `<slot.run_dir>/<slot.cache_leaf>` holding the cursor-domain lock and the per-key lock (in
+/// that order), verify `slot.run_dir` still matches `run_id` around the path-based build, and stage
+/// a pinned private binary. Both locks are released before returning so a child calling `blood`
+/// never waits on them. Group/other write bits are stripped inside `link_publish` without touching `umask`.
+priv fn run_build_private_bin(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    root: str,
+    move build_cmd: Command,
+    mut tel: blood.diag.CallTelemetry,
+    std_source: RunStdSource,
+    run_fd: std.os.DirFd,
+    run_id: Option<std.sys.FileId>,
+    slot: RunCacheTarget,
+    uid: u32,
+) -> Result<RunStagedBin, blood.diag.Rendered> needs { std.os.Libc } {
+    let cursor_lock: std.os.Fd = match move (try run_lock_key(run_fd, slot.run_dir, slot.cursor_key, uid, inv.format)) {
+        .Ok(fd) => fd
+        .Err(out) => return .Err(out)
+    }
+    defer std.os.close_quiet(move cursor_lock)
+    let lock: std.os.Fd = match move (try run_lock_key(run_fd, slot.run_dir, slot.key, uid, inv.format)) {
+        .Ok(fd) => fd
+        .Err(out) => return .Err(out)
+    }
+    defer std.os.close_quiet(move lock)
+    if run_check_pinned_dir(slot.run_dir, run_id, inv.format) is .Some(out) { return .Err(out) }
+    if run_refuse_unsafe_bin(run_fd, slot.run_dir, slot.cache_leaf, uid, inv.format) is .Some(out) { return .Err(out) }
+    let built = run_build_workspace(inv, identity, root, move build_cmd, mut tel, std_source)
+    if built.code != 0 { return .Err(built) }
+    if run_check_pinned_dir(slot.run_dir, run_id, inv.format) is .Some(out) { return .Err(out) }
+    if run_refuse_unsafe_bin(run_fd, slot.run_dir, slot.cache_leaf, uid, inv.format) is .Some(out) { return .Err(out) }
+    let scope = run_owner_scope_tag()
+    run_sweep_private_bins_in(run_fd, slot.key, scope, std.os.current_pid().to_u64(), uid)
+    try { .Ok(run_stage_private_bin(run_fd, slot.key, slot.cache_leaf, scope, uid)?) } catch {
+        std.os.Errno { code } => .Err(blood.diag.Rendered { text: "error: cannot stage '${blood.drive_core.path_join_sep(slot.run_dir, slot.cache_leaf)}' to run it (errno $code)\n", code: 2 })
+    }
 }
 
 priv fn run_workspace_with(
@@ -805,6 +1425,9 @@ priv fn run_workspace_with(
         Result.Err { error } => return cli_usage_refusal(error, inv.format)
     }
     let effective_target = qv2_target_triple(resolved_cmd)
+    if qv2_unknown_target_refusal(effective_target) is .Some(why) {
+        return qv2_host_refused(HostRefusal { text: why }, inv.format, 1)
+    }
     let Command.Build { entry: resolved_entry, target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt, .. } = move resolved_cmd else {
         return cli_usage_refusal("expected a build target for `blood run`", inv.format)
     }
@@ -823,15 +1446,25 @@ priv fn run_workspace_with(
         if built.code != 0u8 { return built }
         return run_spawn_and_render(cache_bin, args, explicit_env, opts)
     }
-    if run_prepare_workspace_run_dir(db, bin_leaf, inv.format) is Option.Some(err) {
-        return err
+    let clean_db = run_trim_trailing_seps(std.path.host_flavor(), db)
+    let uid = blood.drive_core.host_geteuid()
+    let run_fd: std.os.DirFd = match move run_open_workspace_run_dir(clean_db, uid, inv.format) {
+        .Ok(fd) => fd
+        .Err(out) => return out
     }
-    let run_dir = blood.drive_core.path_join_sep(db, "run")
-    let cache_bin = blood.drive_core.path_join_sep(run_dir, bin_leaf)
-    let final_cmd = Command.Build { entry: resolved_entry, out: cache_bin.clone(), target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt }
-    let built = run_build_workspace(inv, identity, root, move final_cmd, mut tel, std_source)
-    if built.code != 0u8 { return built }
-    run_spawn_and_render(cache_bin, args, explicit_env, opts)
+    defer std.os.DirFd.close_quiet(move run_fd)
+    let run_id = k2_std_fd_id(run_fd)
+    let run_dir = blood.drive_core.path_join_sep(clean_db, "run")
+    let final_cmd = Command.Build { entry: resolved_entry, out: blood.drive_core.path_join_sep(run_dir, bin_leaf), target: res_target, dev: res_dev, symbols: res_symbols, kind: res_kind, state_type: res_state, emit_header: res_header, emit_ir: res_emit_ir, rt_prefix: res_rt_prefix, sanitizer: res_san, lto: res_lto, pgo: res_pgo, opt: res_opt }
+    let cursor_key = run_cursor_lock_key(final_cmd, effective_target)
+    let slot = RunCacheTarget { run_dir: run_dir.clone(), cursor_key, key, cache_leaf: bin_leaf }
+    let staged = match move run_build_private_bin(inv, identity, root, move final_cmd, mut tel, std_source, run_fd, run_id, slot, uid) {
+        .Ok(value) => value
+        .Err(error) => return error
+    }
+    let private_leaf = staged.leaf.clone()
+    defer { let _ = (try run_fd.unlink_at(private_leaf, 0)).ok() }
+    run_spawn_pinned(run_dir, run_id, move staged, args, explicit_env, opts, inv.format)
 }
 
 /// Build a staged single-file script workspace inside its own stack frame so the ephemeral store
@@ -911,6 +1544,10 @@ priv fn run_script_with(
         Result.Ok { value } => value
         Result.Err { error } => return error
     }
+    let effective_target = qv2_target_triple(Command.Run { target_entry: "", dev: run_mode_is_dev(mode), symbols: mode.symbols, target: target.clone(), args: [] })
+    if qv2_unknown_target_refusal(effective_target) is .Some(why) {
+        return qv2_host_refused(HostRefusal { text: why }, inv.format, 1)
+    }
     // Resolve and validate the `std-store` manifest before cache lookup so switching stores,
     // replacing a store in place, or passing a missing/corrupt/disabled `BLOOD_STD_STORE` cannot
     // execute a stale cached binary or fail open. Reuse `lib` on cache miss to avoid a double read
@@ -931,8 +1568,8 @@ priv fn run_script_with(
         Result.Err { error } => return error
     }
     let std_id = run_std_identity(lib)
-    let key = run_script_cache_key(identity.image, target, mode, std_id, file_bytes.view_of())
-    let bin_name = "bin${run_exe_ext(target)}"
+    let key = run_script_cache_key(identity.image, effective_target, mode, std_id, file_bytes.view_of())
+    let bin_name = "bin${run_exe_ext(effective_target)}"
     let uid = blood.drive_core.host_geteuid()
     let persistent_base: Option<str> = if inv.frozen { Option.None } else { cache_base.clone() }
     if persistent_base is Option.Some(cb) {
@@ -968,7 +1605,7 @@ priv fn run_script_with(
         }
     }
     if stage_err is Option.Some(err) { return err }
-    let built = run_build_script(inv, identity, stage, mode, target, mut tel, move lib)
+    let built = run_build_script(inv, identity, stage, mode, effective_target, mut tel, move lib)
     if built.code != 0u8 { return built }
     let bin_ready = run_chmod_file_0700(stage.out_bin)
     if bin_ready && stage_in_cache && persistent_base is Option.Some(cb) {

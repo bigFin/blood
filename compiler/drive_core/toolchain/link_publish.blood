@@ -346,7 +346,25 @@ priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) ne
             sidecars.implib = .Some(StagedSidecar { tmp: tmp.clone(), out: out.clone() })
         }
     }
+    if plan.output_mode is .StripGroupOtherWrite {
+        link_strip_group_other_write(scratch.tmp)?
+    }
     link_publish_staged_wait(plan.out_path, scratch.tmp, sidecars, wait_ms)?
+}
+
+/// Clear group/other write and special bits (`raw & 0o755`) on a freshly staged regular file owned
+/// by the caller without following symlinks or widening restrictive umask bits; no-op off POSIX.
+priv fn link_strip_group_other_write(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { return }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.borrow().fstat()?
+    if !(std.sys.stat_meta(st).kind is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.sys.stat_uid(st) != host_geteuid() { fail std.os.Errno { code: std.os.EPERM } }
+    let raw = std.sys.stat_mode(st).to_u32() & 0o7777
+    let tight = raw & 0o755
+    if tight != raw { std.os.fchmod(fd.borrow().raw_fd(), tight)? }
 }
 
 /// Open the `0700` directory the effective uid's publish locks live in under `base`, or `None`

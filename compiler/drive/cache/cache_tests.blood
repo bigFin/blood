@@ -2494,15 +2494,22 @@ test "cache prune project store: prunes k2-cache/build/presentations-v2 stale pa
         std.sys.Fs.make_dir_all(pres)?
         std.sys.Fs.make_dir_all("$build/cursor")?
         std.sys.Fs.make_dir_all(build_pres)?
+        let target_build = "$cache/targets/${HC_HEX_5}/build"
+        let target_page = "$target_build/presentations-v2/${HC_HEX_7}"
+        std.sys.Fs.make_dir_all("$target_build/presentations-v2")?
+        std.sys.Fs.make_dir_all("$cache/targets/not-hex/build/presentations-v2")?
         let pres_page = "$pres/${HC_HEX_5}"
         let build_page = "$build_pres/${HC_HEX_6}"
         hc_test_write_sized(pres_page, 210u64, 4u8)?
         hc_test_write_sized(build_page, 220u64, 5u8)?
+        hc_test_write_sized(target_page, 230, 5)?
         let protected: Vec<str> = [
             "$cache/HEAD",
             "$build/HEAD",
             "$build/selection.index",
             "$build/cursor/HEAD",
+            "$target_build/selection.index",
+            "$cache/targets/not-hex/build/presentations-v2/${HC_HEX_6}",
             "$build_pres/not-hex",
             "$build_pres/${HC_HEX_7[0u64..63u64]}A",
         ]
@@ -2516,10 +2523,11 @@ test "cache prune project store: prunes k2-cache/build/presentations-v2 stale pa
         )
         assert run.code == 0u8
         assert run.text.contains("\"ok\":true") && run.text.contains("\"dry_run\":false")
-        assert run.text.contains("\"total_before\":430") && run.text.contains("\"scanned_entries\":2")
-        assert run.text.contains("\"removed_entries\":2") && run.text.contains("\"freed_bytes\":430")
+        assert run.text.contains("\"total_before\":660") && run.text.contains("\"scanned_entries\":3")
+        assert run.text.contains("\"removed_entries\":3") && run.text.contains("\"freed_bytes\":660")
         assert !(std.sys.Fs.exists(pres_page) ?? true)
         assert !(std.sys.Fs.exists(build_page) ?? true)
+        assert !(std.sys.Fs.exists(target_page) ?? true)
         for p in protected.view_of() { assert std.sys.Fs.exists(p)? }
         assert std.sys.Fs.exists("$build/cursor")?
 
@@ -2558,6 +2566,27 @@ test "cache prune project store: prunes k2-cache/build/presentations-v2 stale pa
             )
             assert sym_bp.code == 2u8 && sym_bp.text.contains("symbolic link")
             assert std.sys.Fs.exists(sp_head)? && std.sys.Fs.exists(v_bp_page)?
+
+            // Under `targets`, a symlink at either level and a file named like a target fail closed too.
+            for (label, link_leaf, why) in [("all", "", "symbolic link"), ("one", HC_HEX_5, "symbolic link"), ("file", HC_HEX_5, "not a directory")] {
+                let st = "$root/targets-$label"
+                std.sys.Fs.make_dir_all("$st/k2")?
+                std.sys.Fs.make_dir_all("$st/k2-cache")?
+                let victim = "$root/victim-$label"
+                let inner = if link_leaf == "" { "$victim/${HC_HEX_5}" } else { victim.clone() }
+                std.sys.Fs.make_dir_all("$inner/build/presentations-v2")?
+                let v_page = "$inner/build/presentations-v2/${HC_HEX_7}"
+                hc_test_write_sized(v_page, 119, 11)?
+                let at = if link_leaf == "" { "$st/k2-cache/targets" } else { "$st/k2-cache/targets/$link_leaf" }
+                if link_leaf != "" { std.sys.Fs.make_dir_all("$st/k2-cache/targets")? }
+                if label == "file" { hc_test_write_sized(at, 121, 12)? } else { hc_test_cmd("ln", ["-s", victim.clone(), at.clone()])? }
+                let refused = exec_cache(
+                    .Prune { max_gb: .Some(0), dry_run: false },
+                    false, .Compact, st,
+                )
+                assert refused.code == 2 && refused.text.contains(why)
+                assert std.sys.Fs.exists(v_page)? && std.sys.Fs.exists(at)?
+            }
         }
     }
 }

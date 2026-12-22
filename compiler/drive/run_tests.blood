@@ -426,8 +426,9 @@ test "blood run: single-file cache verification rejects symlinks, lax modes, and
 
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 21u64, b: 22u64, c: 23u64, d: 24u64 }, "")?
         let mode = RunBuildMode {}
+        let host = blood.drive_core.host_target_triple()
         let empty_std_id = run_std_identity(QueryStd {})
-        let key = run_script_cache_key(id.image, "", mode, empty_std_id, src.view_of())
+        let key = run_script_cache_key(id.image, host, mode, empty_std_id, src.view_of())
         let cdir = blood.drive_core.path_join_sep(cache, key)
         let cbin = blood.drive_core.path_join_sep(cdir, "bin")
         std.sys.Fs.make_dir_all(cdir)?
@@ -538,6 +539,308 @@ test "blood run: single-file cache verification rejects symlinks, lax modes, and
     }
 }
 
+test "blood run: private names carry host/PID-namespace scope, survive replacement, and sweep only dead same-scope owners" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-run-private")?
+        defer { std.os.remove_all(dir) ?? () }
+        let key = "0123456789abcdef"
+        let uid = blood.drive_core.host_geteuid()
+        let pid = std.os.current_pid()
+        let .Some(scope) = run_owner_scope_tag() else { assert false; return }
+        assert scope.len() == RUN_OWNER_SCOPE_HEX_LEN
+        let foreign_scope: str = if scope.starts_with("a") { "b${scope[1..32]}" } else { "a${scope[1..32]}" }
+        assert run_private_bin_pid_for("$key.$scope.42.0", key, scope) == .Some(42)
+        assert run_private_bin_pid_for("$key.$scope.42.7.exe", key, scope) == .Some(42)
+        let ignored = [
+            "$key", "$key.lock", "$key.exe", "$key.42.0", "$key.u.42.0", "$key.$foreign_scope.42.0",
+            "$key.$scope.0.0", "$key.$scope.4x.0", "$key.$scope.99999999999.0", "fedcba9876543210.$scope.42.0",
+            "$key.$scope.42", "$key.$scope.42.", "$key.$scope.42.x", "$key.$scope.42.exe", "$key.$scope.42.0.dll",
+        ]
+        for other in ignored { assert run_private_bin_pid_for(other, key, scope) is .None }
+        let bin = "$dir/$key"
+        std.sys.Fs.write(bin, rt_bytes("one"))?
+        rt_run_cmd("chmod", "0700", bin)?
+        let run_fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move run_fd)
+        let (first, c1) = run_link_private_bin_in(run_fd, key, key, .Some(scope.clone()), uid)?
+        let (second, c2) = run_link_private_bin_in(run_fd, key, key, .Some(scope.clone()), uid)?
+        let (unscoped, _) = run_link_private_bin_in(run_fd, key, key, .None, uid)?
+        assert !c1 && !c2 && first == "$key.$scope.$pid.0" && second == "$key.$scope.$pid.1" && unscoped == "$key.u.$pid.0"
+        std.sys.Fs.write("$dir/next", rt_bytes("two"))?
+        std.os.rename("$dir/next", bin)?
+        assert std.sys.Fs.read_text("$dir/$first")? == "one" && std.sys.Fs.read_text(bin)? == "two"
+        // Above every POSIX pid limit this repo targets, so `kill(pid, 0)` answers `ESRCH`.
+        let dead_same = "$key.$scope.2000000000.0"
+        let dead_foreign = "$key.$foreign_scope.2000000000.0"
+        let dead_legacy = "$key.2000000000.0"
+        let dead_unscoped = "$key.u.2000000000.0"
+        for name in [dead_same.clone(), dead_foreign.clone(), dead_legacy.clone(), dead_unscoped.clone(), "$key.lock"] {
+            std.sys.Fs.write("$dir/$name", rt_bytes("old"))?
+        }
+        // Unknown local scope (`None`) fails closed and sweeps nothing.
+        run_sweep_private_bins_in(run_fd, key, .None, pid.to_u64(), uid)
+        assert std.sys.Fs.exists("$dir/$dead_same")?
+        // Matching scope sweeps only the dead same-scope entry; foreign namespace/host and legacy names stay.
+        run_sweep_private_bins_in(run_fd, key, .Some(scope), pid.to_u64(), uid)
+        assert !std.sys.Fs.exists("$dir/$dead_same")?
+        for kept in [first, second, unscoped, key, dead_foreign, dead_legacy, dead_unscoped, "$key.lock"] {
+            assert std.sys.Fs.exists("$dir/$kept")?
+        }
+    }
+}
+
+test "blood run: pinned run dir rejects substitution and Linux executes the staged descriptor" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-run-pin")?
+        defer { std.os.remove_all(root) ?? () }
+        let true_path = (try std.sys.Fs.resolve("/bin/true")).ok() ?? return
+        let false_path = (try std.sys.Fs.resolve("/bin/false")).ok() ?? return
+        let dir = "$root/run"
+        let moved = "$root/run-moved"
+        std.os.mkdir(dir, 0o700)?
+        let uid = blood.drive_core.host_geteuid()
+        let key = "0123456789abcdef"
+        std.sys.Fs.write("$dir/$key", std.sys.Fs.read(true_path)?)?
+        rt_run_cmd("chmod", "0700", "$dir/$key")?
+        let run_fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move run_fd)
+        let run_id = k2_std_fd_id(run_fd)
+        assert run_check_pinned_dir(dir, run_id, .Compact) is .None
+        let staged = run_stage_private_bin(run_fd, key, key, run_owner_scope_tag(), uid)?
+        let leaf = staged.leaf.clone()
+        // Swap `dir` with a decoy directory holding `false` at the exact same leaf name.
+        let swapped: bool = try {
+            std.os.rename(dir, moved)?
+            std.os.mkdir(dir, 0o700)?
+            let false_bytes = (try std.sys.Fs.read(false_path)).ok() ?? []
+            if false_bytes.len() == 0 || (try std.sys.Fs.write("$dir/$leaf", false_bytes)).is_err() { false } else {
+                let fd_f = std.os.open("$dir/$leaf", std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+                defer std.os.close_quiet(move fd_f)
+                std.os.fchmod(fd_f.borrow().raw_fd(), 0o700)?
+                true
+            }
+        } catch { std.os.Errno { .. } => false }
+        let pin_changed = run_check_pinned_dir(dir, run_id, .Compact) is .Some(_)
+        let out = run_spawn_pinned(dir, run_id, move staged, [], .None, run_default_spawn_opts(), .Compact)
+        assert swapped && pin_changed && out.code == 0 && out.text == ""
+        run_fd.unlink_at(leaf, 0)?
+        assert !std.sys.Fs.exists("$moved/$leaf")? && std.sys.Fs.exists("$dir/$leaf")?
+
+        // A `#!` launcher runs through the `FileId`-re-verified path and fails closed if swapped.
+        let sdir = "$root/srun"
+        let smoved = "$root/srun-moved"
+        std.os.mkdir(sdir, 0o700)?
+        let skey = "fedcba9876543210"
+        std.sys.Fs.write("$sdir/$skey", rt_bytes("#!/bin/sh\nexit 0\n"))?
+        rt_run_cmd("chmod", "0700", "$sdir/$skey")?
+        let sfd = std.os.DirFd.open_dir_nofollow(sdir)?
+        defer std.os.DirFd.close_quiet(move sfd)
+        let sid = k2_std_fd_id(sfd)
+        let ok_staged = run_stage_private_bin(sfd, skey, skey, run_owner_scope_tag(), uid)?
+        let ok_leaf = ok_staged.leaf.clone()
+        let ok_out = run_spawn_pinned(sdir, sid, move ok_staged, [], .None, run_default_spawn_opts(), .Compact)
+        assert ok_out.code == 0 && ok_out.text == ""
+        sfd.unlink_at(ok_leaf, 0)?
+
+        let sw_staged = run_stage_private_bin(sfd, skey, skey, run_owner_scope_tag(), uid)?
+        let sw_leaf = sw_staged.leaf.clone()
+        let s_swapped: bool = try {
+            std.os.rename(sdir, smoved)?
+            std.os.mkdir(sdir, 0o700)?
+            if (try std.sys.Fs.write("$sdir/$sw_leaf", rt_bytes("#!/bin/sh\nexit 1\n"))).is_err() { false } else {
+                let f = std.os.open("$sdir/$sw_leaf", std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+                defer std.os.close_quiet(move f)
+                std.os.fchmod(f.borrow().raw_fd(), 0o700)?
+                true
+            }
+        } catch { std.os.Errno { .. } => false }
+        let sw_out = run_spawn_pinned(sdir, sid, move sw_staged, [], .None, run_default_spawn_opts(), .Compact)
+        assert s_swapped && sw_out.code == 2 && sw_out.text.contains("path changed after staging")
+        sfd.unlink_at(sw_leaf, 0)?
+    }
+}
+
+test "blood run: cursor lock key groups entries and modes sharing a cursor domain" {
+    provide { std.os.Libc } {
+        let host = blood.drive_core.physical_host_target().triple()
+        let rel_a = Command.Build { entry: "a.main", out: "a", target: host.clone(), dev: false, symbols: false, kind: .Executable }
+        let rel_b = Command.Build { entry: "b.main", out: "b", target: host.clone(), dev: false, symbols: true, kind: .Executable }
+        let dev_sym = Command.Build { entry: "c.main", out: "c", target: host.clone(), dev: true, symbols: true, kind: .Executable }
+        let dev_a = Command.Build { entry: "a.main", out: "a", target: host.clone(), dev: true, symbols: false, kind: .Executable }
+        let dev_b = Command.Build { entry: "b.main", out: "b", target: host.clone(), dev: true, symbols: false, kind: .Executable }
+        assert run_cursor_lock_key(rel_a, host) == "cursor-build"
+        assert run_cursor_lock_key(rel_b, host) == "cursor-build"
+        assert run_cursor_lock_key(dev_sym, host) == "cursor-build"
+        assert run_cursor_lock_key(dev_a, host) == run_cursor_lock_key(dev_b, host)
+    }
+}
+
+test "blood run: copy fallback preserves owner mode, refuses non-executable files, and only runs on link-unsupported errnos" {
+    assert run_link_fallback_errno(std.os.EXDEV)
+    assert run_link_fallback_errno(RUN_ERRNO_EMLINK)
+    assert run_link_fallback_errno(std.os.EPERM)
+    assert run_link_fallback_errno(std.os.ENOSYS)
+    assert run_link_fallback_errno(std.os.ENOTSUP)
+    if !(std.os.target() is .Windows) { assert run_link_fallback_errno(std.rt.TH_EOPNOTSUPP) }
+    for code in [std.os.ENOENT, std.os.EACCES, std.os.EEXIST, std.os.EINVAL, std.os.ENOSPC, std.os.EROFS, std.os.ELOOP] {
+        assert !run_link_fallback_errno(code)
+    }
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-run-copy")?
+        defer { std.os.remove_all(dir) ?? () }
+        let uid = blood.drive_core.host_geteuid()
+        let run_fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move run_fd)
+        // Non-executable and lax cached binaries are refused without creating or promoting a copy.
+        std.sys.Fs.write("$dir/noexec", rt_bytes("no"))?
+        rt_run_cmd("chmod", "0600", "$dir/noexec")?
+        assert (try run_copy_private_bin(run_fd, "noexec", "noexec-copy", uid)) is .Err(std.os.Errno { code }) && code == std.os.EACCES
+        assert !std.sys.Fs.exists("$dir/noexec-copy")?
+        match move (try run_stage_private_bin(run_fd, "k", "noexec", .None, uid)) {
+            .Ok(RunStagedBin { fd, .. }) => { std.os.close_quiet(move fd); assert false }
+            .Err(std.os.Errno { code }) => assert code == std.os.EACCES
+        }
+        assert std.sys.Fs.list(dir)?.len() == 1
+        rt_run_cmd("chmod", "0777", "$dir/noexec")?
+        assert (try run_copy_private_bin(run_fd, "noexec", "lax-copy", uid)) is .Err(std.os.Errno { code }) && code == std.os.EACCES
+        assert !std.sys.Fs.exists("$dir/lax-copy")?
+        rt_run_cmd("chmod", "0655", "$dir/noexec")?
+        assert (try run_copy_private_bin(run_fd, "noexec", "noownx-copy", uid)) is .Err(std.os.Errno { code }) && code == std.os.EACCES
+        assert !std.sys.Fs.exists("$dir/noownx-copy")?
+
+        // Valid executables preserve owner bits (`mode & 0o700`) without widening `0o500` to `0o700`.
+        std.sys.Fs.write("$dir/bin", rt_bytes("one"))?
+        rt_run_cmd("chmod", "0755", "$dir/bin")?
+        run_copy_private_bin(run_fd, "bin", "copy", uid)?
+        assert std.sys.Fs.read_text("$dir/copy")? == "one" && mtb_mode("$dir/copy") == 0o700
+        assert bp_ino("$dir/copy") != bp_ino("$dir/bin")
+        std.sys.Fs.write("$dir/robin", rt_bytes("ro"))?
+        rt_run_cmd("chmod", "0500", "$dir/robin")?
+        run_copy_private_bin(run_fd, "robin", "rocopy", uid)?
+        assert std.sys.Fs.read_text("$dir/rocopy")? == "ro" && mtb_mode("$dir/rocopy") == 0o500
+        // A taken name keeps its bytes, a symlinked source is refused, and absent preserves ENOENT.
+        std.sys.Fs.write("$dir/bin", rt_bytes("two"))?
+        rt_run_cmd("chmod", "0700", "$dir/bin")?
+        assert (try run_copy_private_bin(run_fd, "bin", "copy", uid)) is .Err(std.os.Errno { code }) && code == std.os.EEXIST
+        assert std.sys.Fs.read_text("$dir/copy")? == "one"
+        std.os.symlink("$dir/bin", "$dir/sym")?
+        assert (try run_copy_private_bin(run_fd, "sym", "copy2", uid)) is .Err(_)
+        assert !std.sys.Fs.exists("$dir/copy2")?
+        assert (try run_link_private_bin_in(run_fd, "k", "absent", .None, uid)) is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+    }
+}
+
+test "blood run: run_open_workspace_run_dir rejects trailing-slash symlinks and writable db, and run_lock_key rejects hard links" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-run-db-guard")?
+        defer { std.os.remove_all(root) ?? () }
+        let uid = blood.drive_core.host_geteuid()
+        let real = "$root/real"
+        std.os.mkdir(real, 0o700)?
+        let sym = "$root/sym"
+        std.os.symlink(real, sym)?
+        let dangling = "$root/dangling"
+        std.os.symlink("$root/missing-target", dangling)?
+        for bad in ["$sym", "$sym/", "$sym///", "$dangling/"] {
+            match move run_open_workspace_run_dir(bad, uid, .Compact) {
+                .Ok(fd) => { std.os.DirFd.close_quiet(move fd); assert false }
+                .Err(blood.diag.Rendered { code, text }) => assert code == 2 && text.contains("symlinked")
+            }
+        }
+        assert !std.sys.Fs.exists("$real/run")? && !std.sys.Fs.exists("$root/missing-target")?
+
+        let lax_db = "$root/lax"
+        std.os.mkdir(lax_db, 0o700)?
+        for mode in ["0777", "0775", "0770"] {
+            rt_run_cmd("chmod", mode, lax_db)?
+            match move run_open_workspace_run_dir(lax_db, uid, .Compact) {
+                .Ok(fd) => { std.os.DirFd.close_quiet(move fd); assert false }
+                .Err(blood.diag.Rendered { code, text }) => assert code == 2 && text.contains("store directory")
+            }
+        }
+        rt_run_cmd("chmod", "1777", lax_db)?
+        let sticky_ok = run_open_workspace_run_dir(lax_db, uid, .Compact)
+        match move sticky_ok {
+            .Ok(fd) => std.os.DirFd.close_quiet(move fd)
+            .Err(err) => { let _ = dbg(err.text); assert false }
+        }
+        rt_run_cmd("chmod", "0700", lax_db)?
+
+        // A hard-linked lock file (nlink > 1) is refused before blocking on flock.
+        let run_fd = match move run_open_workspace_run_dir(real, uid, .Compact) {
+            .Ok(fd) => fd
+            .Err(err) => { let _ = dbg(err.text); assert false; return }
+        }
+        defer std.os.DirFd.close_quiet(move run_fd)
+        let first = "$real/run/a.lock"
+        let second = "$real/run/b.lock"
+        std.sys.Fs.write(first, rt_bytes(""))?
+        rt_run_cmd("chmod", "0600", first)?
+        run_fd.link_at_bytes("a.lock", run_fd, "b.lock", 0)?
+        for stem in ["b", "a"] {
+            match move (try run_lock_key(run_fd, "$real/run", stem, uid, .Compact)) {
+                .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+                .Err(blood.diag.Rendered { code, text }) => assert code == 2 && text.contains("hard-linked")
+            }
+        }
+        std.sys.Fs.remove(second)?
+        match move (try run_lock_key(run_fd, "$real/run", "a", uid, .Compact)) {
+            .Ok(fd) => std.os.close_quiet(move fd)
+            .Err(err) => { let _ = dbg(err.text); assert false }
+        }
+    }
+}
+
+test "blood run: standalone script cache separates BLOOD_NATIVE_TARGET overrides sharing an executable suffix" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-run-script-target")?
+        defer { std.os.remove_all(root) ?? () }
+        let prev = blood.drive_core.env_text("BLOOD_NATIVE_TARGET")
+        defer {
+            if prev == "" { bp_unsetenv("BLOOD_NATIVE_TARGET") } else { blood.drive_core.host_setenv("BLOOD_NATIVE_TARGET", prev) }
+        }
+        let x64 = "x86_64-unknown-linux-gnu"
+        let arm64 = "aarch64-unknown-linux-gnu"
+        assert run_exe_ext(x64) == "" && run_exe_ext(arm64) == ""
+        let script = "$root/s.blood"
+        let src = rt_bytes("pub fn main() -> u8 { 1 }\n")
+        std.sys.Fs.write(script, src)?
+        let cache = "$root/cache"
+        std.os.mkdir(cache, 0o700)?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 41, b: 42, c: 43, d: 44 }, "")?
+        let mode = RunBuildMode {}
+        let std_id = run_std_identity(QueryStd {})
+        let k_x64 = run_script_cache_key(id.image, x64, mode, std_id, src.view_of())
+        let k_arm64 = run_script_cache_key(id.image, arm64, mode, std_id, src.view_of())
+        let k_empty = run_script_cache_key(id.image, "", mode, std_id, src.view_of())
+        assert k_x64 != k_arm64 && k_x64 != k_empty && k_arm64 != k_empty
+        for (key, exit_code) in [(k_x64, "61"), (k_arm64, "62"), (k_empty, "99")] {
+            std.os.mkdir("$cache/$key", 0o700)?
+            rt_write_exec_script("$cache/$key/bin", "#!/bin/sh\nexit $exit_code\n", "0700")?
+        }
+        let disk = blood.drive_core.system_disk()
+        let inv = rt_parse(["run", script.clone()])?
+        let quiet = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        blood.drive_core.host_setenv("BLOOD_NATIVE_TARGET", x64)
+        let tel_x = rt_tel(inv)
+        assert run_script_with(disk, inv, id, script, mode, "", [], mut tel_x, .Some(cache.clone()), .Empty, .None, quiet).code == 61
+        blood.drive_core.host_setenv("BLOOD_NATIVE_TARGET", arm64)
+        let tel_a = rt_tel(inv)
+        assert run_script_with(disk, inv, id, script, mode, "", [], mut tel_a, .Some(cache), .Empty, .None, quiet).code == 62
+    }
+}
+
 test "blood run: end-to-end compile and run for scripts, cache hardening, --frozen, dev backend, std-store, and workspace members" {
     if std.os.target() is .Windows { return }
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -589,7 +892,7 @@ test "blood run: end-to-end compile and run for scripts, cache hardening, --froz
         assert r1.code == 42u8 && r1.text == ""
         let std_lib = query_std(mut disk, std_db.clone(), id.image)?
         let std_id = run_std_identity(std_lib)
-        let k1 = run_script_cache_key(id.image, "", mode, std_id, s1_bytes.view_of())
+        let k1 = run_script_cache_key(id.image, host, mode, std_id, s1_bytes.view_of())
         let k1_bin = std.path.join_in(flavor, std.path.join_in(flavor, cache, k1), "bin")
         assert std.sys.Fs.exists(k1_bin)?
         assert !std.sys.Fs.exists(std.path.join_in(flavor, sdir, ".blood"))?
@@ -733,7 +1036,7 @@ test "blood run: end-to-end compile and run for scripts, cache hardening, --froz
         let tel3 = rt_tel(inv3)
         let r3 = run_script_with(disk, inv3, id, s3, mode, "", [], mut tel3, Option.Some(cache.clone()), RunStdSource.Dir { path: std_db.clone() }, Option<Vec<str>>.None, quiet_opts)
         assert r3.code == 5u8 && r3.text == ""
-        let k3 = run_script_cache_key(id.image, "", mode, std_id, s3_bytes.view_of())
+        let k3 = run_script_cache_key(id.image, host, mode, std_id, s3_bytes.view_of())
         assert !std.sys.Fs.exists(std.path.join_in(flavor, cache, k3))?
         assert std.sys.Fs.list(frozen_objs)?.len() == 0u64
         bp_unsetenv("BLOOD_OBJ_CACHE")
@@ -748,7 +1051,7 @@ test "blood run: end-to-end compile and run for scripts, cache hardening, --froz
         let tel_dev = rt_tel(inv_dev)
         let r_dev = run_script_with(disk, inv_dev, id, s_dev, mode, "", [], mut tel_dev, Option.Some(cache.clone()), RunStdSource.Dir { path: std_db.clone() }, Option<Vec<str>>.None, quiet_opts)
         assert r_dev.code == 23u8 && r_dev.text == ""
-        let k_dev = run_script_cache_key(id.image, "", mode, std_id, s_dev_bytes.view_of())
+        let k_dev = run_script_cache_key(id.image, host, mode, std_id, s_dev_bytes.view_of())
         let k_dev_bin = std.path.join_in(flavor, std.path.join_in(flavor, cache, k_dev), "bin")
         assert std.sys.Fs.exists(k_dev_bin)?
         rt_write_exec_script(k_dev_bin, "#!/bin/sh\nexit 91\n", "0700")?
@@ -808,6 +1111,58 @@ test "blood run: end-to-end compile and run for scripts, cache hardening, --froz
         let wk = run_workspace_cache_key("app.main", mode, host.clone())
         let ws_run_dir = std.path.join_in(flavor, ws_db, "run")
         assert std.sys.Fs.exists(std.path.join_in(flavor, ws_run_dir, wk))?
+
+        // 5a. A symlinked run lock is refused before anything is built, and its target is untouched.
+        let lock_path = std.path.join_in(flavor, ws_run_dir, "$wk.lock")
+        let lock_victim = std.path.join_in(flavor, root, "lock-victim")
+        std.sys.Fs.write(lock_victim, rt_bytes("keep"))?
+        std.sys.Fs.remove(lock_path)?
+        std.os.symlink(lock_victim, lock_path)?
+        let tel5l = rt_tel(inv5)
+        let r5l = run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel5l, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts)
+        assert r5l.code == 2 && r5l.text.contains("run lock")
+        assert std.sys.Fs.read_text(lock_victim)? == "keep"
+        std.sys.Fs.remove(lock_path)?
+
+        // 5a'. On POSIX a lock, cached binary (including non-executable 0600), run directory, or
+        // store directory with unsafe permissions is refused without running or replacing the binary.
+        let ws_bin = std.path.join_in(flavor, ws_run_dir, wk)
+        let tel5r = rt_tel(inv5)
+        let r5r = run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel5r, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts)
+        assert r5r.code == 11 && r5r.text == ""
+        let cursor_key = run_cursor_lock_key(Command.Build { entry: "app.main", out: "blood-run", target: host.clone(), dev: run_mode_is_dev(mode), symbols: mode.symbols, kind: .Executable }, host)
+        let cursor_lock_path = std.path.join_in(flavor, ws_run_dir, "$cursor_key.lock")
+        std.sys.Fs.remove(cursor_lock_path)?
+        std.os.symlink(lock_victim, cursor_lock_path)?
+        let tel5cl = rt_tel(inv5)
+        let r5cl = run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel5cl, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts)
+        assert r5cl.code == 2 && r5cl.text.contains("run lock") && std.sys.Fs.read_text(lock_victim)? == "keep"
+        std.sys.Fs.remove(cursor_lock_path)?
+        let tel5cr = rt_tel(inv5)
+        assert run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel5cr, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts).code == 11
+        for (path, lax, tight, why) in [
+            (cursor_lock_path, "0666", "0600", "run lock"),
+            (lock_path.clone(), "0666", "0600", "run lock"),
+            (ws_bin.clone(), "0600", "0755", "run binary"),
+            (ws_bin.clone(), "0666", "0755", "run binary"),
+            (ws_bin.clone(), "0777", "0755", "run binary"),
+            (ws_bin.clone(), "0775", "0755", "run binary"),
+            (ws_run_dir.clone(), "0777", "0700", "run cache directory"),
+            (ws_run_dir.clone(), "0755", "0700", "run cache directory"),
+            (ws_db.clone(), "0777", "0755", "store directory"),
+            (ws_db.clone(), "0775", "0755", "store directory"),
+        ] {
+            let ino = bp_ino(ws_bin)
+            rt_run_cmd("chmod", lax, path)?
+            let tel_lax = rt_tel(inv5)
+            let r_lax = run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel_lax, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts)
+            assert r_lax.code == 2 && r_lax.text.contains(why)
+            assert bp_ino(ws_bin) == ino
+            rt_run_cmd("chmod", tight, path)?
+            let tel_ok = rt_tel(inv5)
+            let r_ok = run_workspace_with(mut disk, inv5, id, "", mode, "", [], mut tel_ok, .Some(ws.clone()), .Dir { path: std_db.clone() }, .None, quiet_opts)
+            assert r_ok.code == 11 && r_ok.text == ""
+        }
 
         // 5b. Two workspace members sharing one `--db` with omitted `ENTRY` hash to distinct resolved cache keys.
         let multi = std.path.join_in(flavor, root, "multi")
@@ -1076,7 +1431,7 @@ test "blood run: standalone script diagnostics keep original filename, locations
         std.sys.Fs.write("copy_a.blood", ok_bytes)?
         std.sys.Fs.write("copy_b.blood", ok_bytes)?
         let std_id = run_std_identity(QueryStd {})
-        let ka = run_script_cache_key(id.image, "", RunBuildMode {}, std_id, ok_bytes.view_of())
+        let ka = run_script_cache_key(id.image, blood.drive_core.host_target_triple(), RunBuildMode {}, std_id, ok_bytes.view_of())
         let cdir = "$cache/$ka"
         std.sys.Fs.make_dir_all(cdir)?
         rt_run_cmd("chmod", "0700", cache)?

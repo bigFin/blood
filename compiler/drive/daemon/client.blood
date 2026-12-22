@@ -53,16 +53,31 @@ priv fn daemon_try_connect(endpoint: str) -> Option<i32> needs { std.os.Libc } {
     }
 }
 
-priv fn daemon_dup_above(fd: i32, min_fd: i32) -> Result<(i32, bool), str> needs { std.os.Libc } {
-    if std.os.target_os() > 1u8 { return .Err("blood daemon requires Linux or macOS") }
-    if fd >= min_fd { return .Ok((fd, false)) }
+/// Duplicate `fd` to the lowest descriptor `>= min_fd` with `FD_CLOEXEC` when `fd < min_fd`,
+/// returning `(result_fd, duplicated)` and retrying across `EINTR`.
+priv fn daemon_dup_above_errno(
+    fd: i32,
+    min_fd: i32,
+) -> (i32, bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() > 1 { fail std.os.Errno { code: std.os.ENOSYS } }
+    if fd >= min_fd { return (fd, false) }
     loop {
         match (try std.os.Libc.fcntl(fd, DAEMON_F_DUPFD_CLOEXEC, min_fd)) {
-            .Ok(dup) => return .Ok((dup, true))
+            .Ok(dup) => return (dup, true)
             .Err(std.os.Errno { code }) => {
-                if code != std.os.EINTR { return .Err("fcntl(F_DUPFD_CLOEXEC) failed: errno $code") }
+                if code != std.os.EINTR { fail std.os.Errno { code } }
             }
         }
+    }
+}
+
+priv fn daemon_dup_above(
+    fd: i32,
+    min_fd: i32,
+) -> Result<(i32, bool), str> needs { std.os.Libc } {
+    if std.os.target_os() > 1 { return .Err("blood daemon requires Linux or macOS") }
+    try { .Ok(daemon_dup_above_errno(fd, min_fd)?) } catch {
+        std.os.Errno { code } => .Err("fcntl(F_DUPFD_CLOEXEC) failed: errno $code")
     }
 }
 

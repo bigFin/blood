@@ -25,7 +25,8 @@
 /// rebuildable caches (`$db/k2-objects`, `$db/k2-objects/object_receipt`,
 /// `$db/k2-objects/thinlto` (`<16hex>` / `<16hex>-tlsdesc` partitions guarded by sibling
 /// `.lock` files, matching `link_acquire_per_db_thinlto_lock`),
-/// `$db/k2-cache/presentations-v2`, and `$db/k2-cache/build/presentations-v2`) through the same
+/// `$db/k2-cache/presentations-v2`, `$db/k2-cache/build/presentations-v2`, and
+/// `$db/k2-cache/targets/<64hex>/build/presentations-v2`) through the same
 /// allowlist scanner and LRU policy, while `host_cache_auto_prune_if_under` stays strictly
 /// host-cache-only and never touches a project store.
 ///
@@ -404,8 +405,10 @@ pub fn host_cache_obj_receipt_entry_ok(name: str) -> bool {
     hc_is_lower_hex(name, 0u64, 64u64)
 }
 
-/// Content-addressed text presentation pages under `k2-cache/presentations-v2` and
-/// `k2-cache/build/presentations-v2`: `<64 lowercase hex>`, matching `checkout_text_page_name`.
+/// Content-addressed text presentation pages under `k2-cache/presentations-v2`,
+/// `k2-cache/build/presentations-v2` and `k2-cache/targets/<64hex>/build/presentations-v2`:
+/// `<64 lowercase hex>`, matching `checkout_text_page_name`. The `<64hex>` of a target has this
+/// shape too.
 pub fn host_cache_presentations_entry_ok(name: str) -> bool {
     checkout_text_page_name(name)
 }

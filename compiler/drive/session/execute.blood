@@ -357,6 +357,7 @@ priv struct Qv2RunOpts {
     disable_dev_image: bool = false
     emit_retention: EmitSessionRetention = .Release
     priv script_source: Option<ScriptSourceOverride> = .None
+    priv output_mode: blood.drive_core.LinkOutputMode = .Default
 }
 
 @derive(Copy)
@@ -464,6 +465,103 @@ priv fn qv2_refusal_for(
     match ov {
         .Some(s) => s.refusal(fault, pin, mut capture, request, fmt, errors)
         .None => qv2_refusal(fault, pin, capture, request, fmt, errors)
+    }
+}
+
+/// Artifact cache policy and whether a build uses the private `<target_root>/image/cursor` lane.
+/// Shared by [[qv2_run_in_resident_body]] and [[run_cursor_lock_key]] so `blood run` locks the
+/// exact cursor lane its build will open.
+priv fn qv2_select_image_lane(
+    frozen: bool,
+    mode: blood.query.CacheMode,
+    want_native: bool,
+    opts: Qv2RunOpts,
+) -> (ArtifactsCache, bool) needs { std.os.Libc } {
+    let cache: ArtifactsCache = if opts.force_scratch_artifacts || (opts.disable_dev_image && want_native) {
+        .Scratch
+    } else {
+        qv2_artifacts_cache(frozen, mode)
+    }
+    let image = !opts.disable_dev_image && cache is .Shared && want_native
+    (cache, image)
+}
+
+/// Whether [[qv2_open_target_cache_dir]] only checks existing segments or creates missing ones.
+@derive(Copy, Eq)
+priv enum TargetDirMode { VerifyExisting, EnsureCreated }
+
+priv fn qv2_target_dir_err(path: str, code: i32) -> HostRefusal {
+    if code == std.os.ELOOP {
+        return HostRefusal { text: "refusing symbolic link in target cache path '$path'" }
+    }
+    if code == std.os.ENOTDIR {
+        return HostRefusal { text: "refusing non-directory in target cache path '$path'" }
+    }
+    HostRefusal { text: blood.drive_core.io_code_text(path, code) }
+}
+
+/// Traverse (and under `EnsureCreated`, create) `k2-cache/targets/<digest_hex>/<leaf>` inside
+/// `db` using `O_NOFOLLOW | O_DIRECTORY` at every step so a pre-existing symlink at `k2-cache`,
+/// `targets`, `<digest_hex>`, or `<leaf>` (or an existing `cursor` child under `build`/`image`)
+/// cannot redirect cache or cursor reads/writes outside the store.
+priv fn qv2_open_target_cache_dir(
+    db: str,
+    digest_hex: str,
+    leaf: str,
+    mode: TargetDirMode,
+) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    let clean_db = run_trim_trailing_seps(std.path.host_flavor(), db)
+    if mode is .EnsureCreated {
+        try {
+            blood.drive_core.fs_make_dir_all_checked(clean_db)?
+        } catch {
+            err => fail HostRefusal { text: blood.drive_core.io_error_text(err, clean_db) }
+        }
+    }
+    let cur = match move (try std.os.DirFd.open_dir(clean_db)) {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => {
+            if mode is .VerifyExisting && code == std.os.ENOENT { return }
+            fail qv2_target_dir_err(clean_db, code)
+        }
+    }
+    defer std.os.DirFd.close_quiet(move cur)
+    let segs: Vec<str> = [K2_CACHE_LEAF, K2_TARGETS_LEAF, digest_hex.clone()]
+    if leaf != "" { segs.push(leaf.clone()) }
+    let flavor = std.path.host_flavor()
+    let cur_path = clean_db
+    for seg in segs {
+        cur_path = std.path.join_in(flavor, cur_path, seg)
+        let next = match move (try hc_open_child_dir_nofollow(cur, seg)) {
+            .Ok(d) => d
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOENT { fail qv2_target_dir_err(cur_path, code) }
+                if mode is .VerifyExisting { return }
+                let mk_code: i32 = try { cur.mkdir_at_bytes(seg, 0o755)?; 0 } catch {
+                    std.os.Errno { code: mc } => mc
+                }
+                if mk_code != 0 && mk_code != std.os.EEXIST { fail qv2_target_dir_err(cur_path, mk_code) }
+                match move (try hc_open_child_dir_nofollow(cur, seg)) {
+                    .Ok(d) => d
+                    .Err(std.os.Errno { code: oc }) => fail qv2_target_dir_err(cur_path, oc)
+                }
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+    }
+    if leaf == "build" || leaf == "image" {
+        let cursor_path = std.path.join_in(flavor, cur_path, "cursor")
+        let cursor_code: i32 = try {
+            let cfd = hc_open_child_dir_nofollow(cur, "cursor")?
+            std.os.DirFd.close_quiet(move cfd)
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+        if cursor_code != 0 && cursor_code != std.os.ENOENT {
+            fail qv2_target_dir_err(cursor_path, cursor_code)
+        }
     }
 }
 
@@ -589,7 +687,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         if refusal is .Some(why) {
             return qv2_host_refused(HostRefusal { text: why }, fmt, 1u8)
         }
-        let pt = match (try blood.drive_core.Target.parse_or_host(triple)) {
+        let pt = match (try blood.drive_core.Target.parse(triple)) {
             .Ok(parsed) => parsed
             .Err(blood.drive_core.TargetInvalid.Unrecognized { text }) => {
                 return qv2_host_refused(HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }, fmt, 1u8)
@@ -617,12 +715,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let source_request = qv2_source_request(cmd, root)
     let triple = qv2_target_triple(cmd)
     let want_native = qv2_native(cmd, triple)
-    let cache = if opts.force_scratch_artifacts || (opts.disable_dev_image && want_native) {
-        ArtifactsCache.Scratch
-    } else {
-        qv2_artifacts_cache(inv.frozen, request.mode)
-    }
-    let image = !opts.disable_dev_image && cache is ArtifactsCache.Shared && want_native
+    let (cache, image) = qv2_select_image_lane(inv.frozen, request.mode, want_native, opts)
     // `qv2_artifacts` skips `qv2_image` under `ArtifactsCache.Scratch` (`--frozen`,
     // `BLOOD_QUERY_V2_COLD=1`, `BLOOD_VERIFY=1|full`) because a direct image embeds paths
     // into its provider directory. Clear `CloseTarget.dev_image` before indexing/querying so
@@ -630,7 +723,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // and proofs) instead of using `$cache_root/image` or running unused direct-image lowering,
     // while `--frozen` stays on the accepted `.BranchGreen` head via `QuerySession.inspect`.
     if want_native && !image {
-        request.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { dev_image: false, triple }))
+        request.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { dev_image: false, triple: triple.clone() }))
     }
     // A fresh executable needs a writable private history before anyone
     // runs check. Once a matching private `k2-cache/build` cursor exists,
@@ -647,15 +740,38 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         build_product_kind_ok(kind) && request.mode is .Incremental && !image
     let cache_root = k2_cache_dir(db)
     let script_default_ns = opts.script_source is .Some(s) && s.default_ns != ""
+    // Accepted workspace seals, catalogs and presentation pages stay under `cache_root` (domain-
+    // checked against `request.domains`); per-target `build`, `image` and `selected-build` caches
+    // and cursors live under `target_root`, so builds for different targets never share them.
+    let target_digest = qv2_target_cache_leaf(triple)
+    let target_root = qv2_target_cache_root(cache_root, triple)
+    if disk.is_system() && (build || image || cmd is .Build) {
+        if target_digest is .Some(hex) {
+            let probe_leaves: Vec<str> = if image {
+                ["image"]
+            } else if build {
+                ["build", "selected-build"]
+            } else {
+                ["selected-build"]
+            }
+            for leaf in probe_leaves {
+                try {
+                    qv2_open_target_cache_dir(db, hex, leaf, .VerifyExisting)?
+                } catch {
+                    refusal => return qv2_host_refused(refusal, fmt, 2)
+                }
+            }
+        }
+    }
     let has_private_build = !script_default_ns && build && !inv.frozen &&
-        (std.sys.Fs.exists("$cache_root/build/cursor/HEAD") ?? false) &&
-        qv2_usable_seal("$cache_root/build", .Selection, request)
+        (std.sys.Fs.exists("$target_root/build/cursor/HEAD") ?? false) &&
+        qv2_usable_seal("$target_root/build", .Selection, request)
     let has_store_head = !script_default_ns && build && (std.sys.Fs.exists("${k2_store_dir(db)}/HEAD") ?? false)
     let ws_seal: Option<blood.query.QueryIndex> = if has_store_head {
         qv2_read_usable_seal(cache_root, .BranchGreen, request)
     } else { .None }
     let has_workspace_seal = has_store_head &&
-        (ws_seal is .Some(_) || qv2_usable_seal("$cache_root/selected-build", .BranchGreen, request))
+        (ws_seal is .Some(_) || qv2_usable_seal("$target_root/selected-build", .BranchGreen, request))
     let seal_matches_build: bool = true
     let pre_discovered: Option<DiscoveredCheckout> = .None
     let pre_stats: Option<StatCacheV3> = .None
@@ -689,7 +805,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let private_build = build && !can_borrow && !inv.frozen
     if (image || private_build) && !inv.frozen && request.mode is .Incremental {
         request.index = .Selection
-        request.cache_dir.push(if image { "/image" } else { "/build" })
+        request.cache_dir = if image { "$target_root/image" } else { "$target_root/build" }
     }
     let borrowed = build && can_borrow
     let use_stats = !script_default_ns && (request.index is .Selection || qv2_accepts_checkout(cmd) || (borrowed && !inv.frozen)) && request.mode is .Incremental
@@ -798,8 +914,23 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let owner = match move frozen_owner {
         .Some(value) => value
         .None => {
-            let parent = if request.index is .Selection { request.cache_dir.clone() } else { db.clone() }
-            let opened = daemon_open_store(mut resident, mut disk, policy, .Some(parent), store_dir, writer, label, .CreateIfMissing, inv.verb)
+            let create_dir: Option<str> = if request.index is .Selection {
+                .Some(request.cache_dir.clone())
+            } else {
+                .Some(db.clone())
+            }
+            if request.index is .Selection && disk.is_system() {
+                if target_digest is .Some(hex) {
+                    let leaf: str = if image { "image" } else { "build" }
+                    try {
+                        qv2_open_target_cache_dir(db, hex, leaf, .EnsureCreated)?
+                    } catch {
+                        refusal => return qv2_host_refused(refusal, fmt, 2)
+                    }
+                    create_dir = .None
+                }
+            }
+            let opened = daemon_open_store(mut resident, mut disk, policy, create_dir, store_dir, writer, label, .CreateIfMissing, inv.verb)
             match opened {
                 .Ok(value) => value
                 .Err(err) => return qv2_run_open_err(err, store_dir, fmt)
@@ -1127,13 +1258,35 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             catch { HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8) }
     }
     if request.index is .BranchGreen && cmd is .Build {
-        request.cache_dir = "$cache_root/selected-build"
+        request.cache_dir = "$target_root/selected-build"
         if request.mode is .Incremental { request.borrow_dir = .Some(cache_root.clone()) }
     } else if request.index is .BranchGreen && request.mode is .Incremental &&
         cmd is .Check { names, .. } && names.len() != 0 && request.cache_dir != cache_root {
         request.borrow_dir = .Some(cache_root.clone())
     }
-    if !inv.frozen { qv2_mkdir(mut disk, request.cache_dir) }
+    if !inv.frozen {
+        let target_leaf: Option<str> = if disk.is_system() && target_digest is .Some(_) {
+            if request.index is .Selection {
+                .Some(if image { "image" } else { "build" })
+            } else if request.index is .BranchGreen && cmd is .Build {
+                .Some("selected-build")
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        match (target_digest, target_leaf) {
+            (.Some(hex), .Some(leaf)) => {
+                try {
+                    qv2_open_target_cache_dir(db, hex, leaf, .EnsureCreated)?
+                } catch {
+                    refusal => return qv2_host_refused(refusal, fmt, 2)
+                }
+            }
+            _ => qv2_mkdir(mut disk, request.cache_dir)
+        }
+    }
     if sites.reuse is .None && blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" && cmd is .Check { names, .. } {
         let wanted = [qv2_target(root, arg) for arg in names]
         let labels: Vec<str> = []
@@ -1368,9 +1521,8 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         }
         let record = cache is ArtifactsCache.Shared
         if build && record && product.slot is .Some(_) && product.key is .Some(_) {
-            let bp_store = if request.index is .Selection { "${k2_cache_dir(db)}/build/cursor" } else { k2_store_dir(db) }
             if qv2_build_product_layer1_ok("${db}/k2-objects", product, inv, lib, disk) {
-                match build_product_second_chance(mut product, mut cs, mut disk, inv, root, lib, identity, request, bp_store, selected, shape, source_request, sites, program, capture.digests, records) {
+                match build_product_second_chance(mut product, mut cs, mut disk, inv, root, lib, identity, request, store_dir, selected, shape, source_request, sites, program, capture.digests, records) {
                     .Hit(answer) => {
                         warnings = move product.warnings
                         blood.drive_core.RunProfile.add_emit(mut prof, blood.drive_core.EmitProfile { artifact_hit: true })
@@ -1411,6 +1563,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             request
             digests: capture.digests
             emit_retention: opts.emit_retention
+            output_mode: opts.output_mode
         }
         let built = try qv2_artifacts(mut cs, artifacts_env, mut sites, mut lazy, mut disk, mut prof, mut phase, mut product, move prefetched_links)
         // The published verdict predates host assembly. Charge only its

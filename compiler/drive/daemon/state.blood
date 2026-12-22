@@ -2,7 +2,8 @@
 ///
 /// Groups `blood.query.ResidentState` instances per `(db, branch)` `WorktreeSlot` and per physical
 /// `store_dir` (for example `$db/k2` for `.BranchGreen` queries alongside
-/// `$db/k2-cache/build/cursor` and `$db/k2-cache/image/cursor` for `.Selection` builds) so
+/// `$db/k2-cache/build/cursor` and `$db/k2-cache/image/cursor` for `.Selection` builds, and the same
+/// cursors under `$db/k2-cache/targets/<64hex>` for each cross target) so
 /// switching between `check` and `build` in one worktree never thrashes retained sessions or
 /// caches, while distinct worktrees stay strictly isolated and bounded by LRU caps.
 ///
@@ -29,7 +30,8 @@ namespace blood.drive;
 priv const MAX_DAEMON_SLOTS: u64 = 16u64
 
 /// Maximum distinct `store_dir` `ResidentState` entries kept inside one `WorktreeSlot` (LRU).
-priv const MAX_SLOT_STORES: u64 = 8u64
+/// Each cross target adds its own `build` cursor beside the host's store and cursors.
+priv const MAX_SLOT_STORES: u64 = 16
 
 /// Resident sessions and caches owned by one `(db, branch)` worktree, keyed by `store_dir`.
 priv struct WorktreeSlot {

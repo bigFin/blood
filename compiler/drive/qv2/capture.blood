@@ -740,8 +740,39 @@ priv fn qv2_domains(identity: blood.emit.BinaryIdentity, target: str) -> blood.q
     qv2_domains_for(identity, target, !(blood.comptime.comptime_mode() is blood.comptime.Mode.Vm))
 }
 
+/// The one digest that names a canonical `target` triple: the options half of every K2 stage domain
+/// ([[qv2_domains_for]]) and the directory of a cross target's cache ([[qv2_target_cache_root]]).
+priv fn qv2_target_digest(target: str) -> blood_core.ContentDigest {
+    blood_core.digest("b2.drive.target.v1", std.bytes.of_str(target))
+}
+
+/// Where builds for `triple` keep their query caches and private K2 cursors. The physical host
+/// keeps `cache_root` itself; every other target (including a non-host `BLOOD_NATIVE_TARGET`
+/// override) gets `<cache_root>/targets/<64 hex>`. A cache directory holds one seal and a cursor
+/// holds one head, and [[qv2_domains_for]] folds the target into both, so targets sharing a
+/// directory would evict each other in turn and supersede each other in parallel. The name is a
+/// digest, so no spelling of `--target` can leave `cache_root`.
+/// Hex digest leaf under `k2-cache/targets/` for a non-physical-host `triple`, or `None` for
+/// the physical host (which uses `cache_root` directly).
+priv fn qv2_target_cache_leaf(triple: str) -> Option<str> {
+    if triple == "" || triple == blood.drive_core.physical_host_target().triple() { return .None }
+    .Some(qv2_hex(qv2_target_digest(triple)))
+}
+
+priv fn qv2_target_cache_root(cache_root: str, triple: str) -> str {
+    match qv2_target_cache_leaf(triple) {
+        .Some(hex) => "$cache_root/$K2_TARGETS_LEAF/$hex"
+        .None => cache_root.clone()
+    }
+}
+
+/// Active K2 query cache mode for this process (`Cold` when `BLOOD_QUERY_V2_COLD=1`).
+priv fn qv2_cache_mode() -> blood.query.CacheMode needs { std.os.Libc } {
+    if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { .Cold } else { .Incremental }
+}
+
 priv fn qv2_domains_for(identity: blood.emit.BinaryIdentity, target: str, native_comptime: bool) -> blood.query.StageDomains {
-    let options = blood_core.digest("b2.drive.target.v1", std.bytes.of_str(target))
+    let options = qv2_target_digest(target)
     let runtime = blood.query.as_digest(identity.query)
     let sig = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.sig))
     let check = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.check))
@@ -777,7 +808,7 @@ priv fn qv2_domains_for(identity: blood.emit.BinaryIdentity, target: str, native
 priv fn qv2_request(db: str, cmd: Command, identity: blood.emit.BinaryIdentity) -> blood.query.QueryRequest needs { std.os.Libc } {
     let triple = qv2_target_triple(cmd)
     let domains = qv2_domains(identity, triple)
-    let mode = if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { blood.query.CacheMode.Cold } else { blood.query.CacheMode.Incremental }
+    let mode = qv2_cache_mode()
     let sync = if blood.drive_core.env_text("BLOOD_QUERY_V2_STRICT") == "1" { blood.query.SyncPolicy.StableCi } else { blood.query.SyncPolicy.LocalDev }
     let space = domains.check.space
     let params = Map.new<blood_core.InputKey, Vec<u8>>()

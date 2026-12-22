@@ -559,8 +559,8 @@ priv fn hc_project_db_alias_path(db: str, mut ctx: HcSafeRootCtx) -> Option<str>
 /// - `k2-objects/object_receipt` (`.k2r` and `.k2g` evidence)
 /// - `k2-objects/thinlto` (`<16hex>` / `<16hex>-tlsdesc` ThinLTO partitions guarded by sibling
 ///   `<16hex>[-tlsdesc].lock` files, matching `link_acquire_per_db_thinlto_lock`)
-/// - `k2-cache/presentations-v2` and `k2-cache/build/presentations-v2` (content-addressed
-///   text pages)
+/// - `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2` and
+///   `k2-cache/targets/<64hex>/build/presentations-v2` (content-addressed text pages)
 /// Missing stores return false silently. Symlinked or unreadable paths fail closed. On POSIX,
 /// a verified top-level OS alias is rewritten once and retried (matching host roots).
 priv fn hc_project_store_open_into(db: str, mut ps: HcProjectStore, mut ctx: HcSafeRootCtx) -> bool needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
@@ -648,20 +648,51 @@ priv fn hc_project_store_open_into(db: str, mut ps: HcProjectStore, mut ctx: HcS
             ps.specs.push(HostCacheRoot { path: pres_path, allow_presentations: true })
             ps.fds.push(pres_raw)
         }
-        let build_path = std.path.join_in(flavor, cache_path, "build")
-        let build_raw = hc_open_project_child(cache_raw, "build", build_path)?
-        if build_raw >= 0i32 {
-            let build_fd = std.os.DirFd.from_raw(build_raw)
-            defer std.os.DirFd.close_quiet(move build_fd)
-            let build_pres_path = std.path.join_in(flavor, build_path, "presentations-v2")
-            let build_pres_raw = hc_open_project_child(build_raw, "presentations-v2", build_pres_path)?
-            if build_pres_raw >= 0i32 {
-                ps.specs.push(HostCacheRoot { path: build_pres_path, allow_presentations: true })
-                ps.fds.push(build_pres_raw)
+        hc_project_build_presentations_into(cache_raw, cache_path, mut ps)?
+        let targets_path = std.path.join_in(flavor, cache_path, K2_TARGETS_LEAF)
+        let targets_raw = hc_open_project_child(cache_raw, K2_TARGETS_LEAF, targets_path)?
+        if targets_raw >= 0 {
+            let targets_fd = std.os.DirFd.from_raw(targets_raw)
+            defer std.os.DirFd.close_quiet(move targets_fd)
+            let entries = try { targets_fd.list_dir()? } catch {
+                std.os.Errno { code } => fail hc_root_errno(targets_path, code)
+            }
+            for e in entries {
+                if !host_cache_presentations_entry_ok(e.name) { continue }
+                let target_path = std.path.join_in(flavor, targets_path, e.name)
+                let target_raw = hc_open_project_child(targets_raw, e.name, target_path)?
+                if target_raw < 0 { continue }
+                let target_fd = std.os.DirFd.from_raw(target_raw)
+                defer std.os.DirFd.close_quiet(move target_fd)
+                hc_project_build_presentations_into(target_raw, target_path, mut ps)?
             }
         }
     }
     true
+}
+
+/// Adds `<cache_path>/build/presentations-v2` to `ps` when it exists. `cache_raw` is the open
+/// `k2-cache`, or one `k2-cache/targets/<64 hex>` laid out the same way; the caller keeps it.
+/// Like `k2-cache/presentations-v2`, no per-target reader lock guards active sibling-target lazy
+/// loads during explicit `grace_ns = 0` prune; a concurrent reader that misses an unlinked page
+/// falls back to re-capturing workspace sources (and fails closed if sources changed mid-build).
+priv fn hc_project_build_presentations_into(
+    cache_raw: i32,
+    cache_path: str,
+    mut ps: HcProjectStore,
+) needs { std.os.Libc } fails { HostCacheError } {
+    let flavor = std.path.host_flavor()
+    let build_path = std.path.join_in(flavor, cache_path, "build")
+    let build_raw = hc_open_project_child(cache_raw, "build", build_path)?
+    if build_raw < 0 { return }
+    let build_fd = std.os.DirFd.from_raw(build_raw)
+    defer std.os.DirFd.close_quiet(move build_fd)
+    let pres_path = std.path.join_in(flavor, build_path, "presentations-v2")
+    let pres_raw = hc_open_project_child(build_raw, "presentations-v2", pres_path)?
+    if pres_raw >= 0 {
+        ps.specs.push(HostCacheRoot { path: pres_path, allow_presentations: true })
+        ps.fds.push(pres_raw)
+    }
 }
 
 /// Opens `".."` relative to directory descriptor `raw`, without closing `raw`.
@@ -979,8 +1010,11 @@ priv fn hc_render_err(msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rend
 /// Execute `blood cache prune [--max-gb N] [--dry-run]` (`StorePolicy.NoStore`), accounting
 /// for host cache roots and (when `db` is non-empty and an existing real Blood store) the active
 /// project store's rebuildable caches (`k2-objects`, `k2-objects/object_receipt`,
-/// `k2-objects/thinlto`, `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2`). Never
-/// creates `db` or any directory.
+/// `k2-objects/thinlto`, `k2-cache/presentations-v2`, and `build/presentations-v2` under `k2-cache`
+/// and each `k2-cache/targets/<64hex>`). Never creates `db` or any directory. Per-target
+/// `build/presentations-v2` pages follow the same unguarded `grace_ns = 0` race contract below:
+/// prune may immediately unlink pages read lazily by a concurrent sibling-target build, which then
+/// re-captures workspace sources (or fails closed if those sources changed).
 /// Explicit `blood cache prune` uses `grace_ns = 0`, matching the existing host `objs/`
 /// contract, and coordinates with other pruners through `.prune.lock`; concurrent builds fail
 /// closed with `object changed under the build`, and shared reader locks for build/test/profile
