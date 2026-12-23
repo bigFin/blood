@@ -129,32 +129,79 @@ priv fn sig_wf_ext_has_param(types: blood.Types, root: blood.TyId, param: u64) -
     }
 }
 
+/// Recursion depth cap for `sig_wf_ext_inline_step`, kept separate from `SIG_WF_NOMINAL_HOPS`
+/// (external `Refined` chains). `256` leaves headroom above the 80+ frame external generic
+/// diamonds in `sig_type_tests` while bounding recursion depth. Reaching it aborts the walk with
+/// `None` so `sig_wf_ext_inline_param` fails closed (`true`) without overflowing the stack or
+/// re-walking uncached truncated DAG branches.
+priv const SIG_WF_INLINE_DEPTH: u64 = 256
+
+/// Maximum `sig_wf_ext_inline_step` entries (including `clean_memo` hits and cyclic fallbacks,
+/// excluding caller-side `local_memo` hits) per `sig_wf_ext_inline_param` call. Exhausting it
+/// aborts with `None` (fail closed `true`) so ancestor-dependent diamonds inside a cycle, which
+/// cannot enter `clean_memo`, cannot branch exponentially within `SIG_WF_INLINE_DEPTH`. This caps
+/// call entries (and thus `local_memo` map allocations, one per non-hit frame), not total per-frame
+/// work or `seen` allocations (allocated per variant group). `16384` comfortably covers the
+/// depth-40 diamonds in `sig_type_tests`, though sufficiently wide valid DAGs (counting
+/// `clean_memo` hits) or dense cyclic graphs can still hit it and conservatively return `true`.
+priv const SIG_WF_INLINE_STEPS: u64 = 16384
+
+/// Result of one non-truncated `sig_wf_ext_inline_step` call: `dep` is the shallowest `active`
+/// index hit by a cycle cutoff (or `active.len()`), `height` is the maximum number of recursive
+/// edges stepped below this frame (`0` at base cases), and `cyclic` records whether any visited
+/// branch hit an active cycle.
+@derive(Copy)
+priv struct ExtInlineStep { priv res: ExtInline, priv dep: u64, priv height: u64, priv cyclic: bool }
+
+/// Cached non-root `sig_wf_ext_inline_step` result (independent of the ancestors active when it
+/// was recorded) with its explored subtree `height` and whether it touched an internal cycle.
+/// A hit at depth `d` is reused when `d + height < SIG_WF_INLINE_DEPTH`; otherwise an acyclic
+/// entry aborts with `None`, while a cyclic entry falls through to re-walk because a newly active
+/// descendant from that cycle can stop earlier within the remaining budget.
+@derive(Copy)
+priv struct ExtInlineMemo { priv res: ExtInline, priv height: u64, priv cyclic: bool }
+
 /// Whether `env.sigs[row]` propagates an unguarded value-size or base-variant cycle through its
 /// `param`-th generic parameter when instantiated with an argument whose concrete nominality is
-/// `arg_is_nominal`.
+/// `arg_is_nominal`. Returns `true` (fail closed) when the walk reaches `SIG_WF_INLINE_DEPTH` or
+/// exhausts `SIG_WF_INLINE_STEPS`.
 pub fn sig_wf_ext_inline_param(env: blood.Sigs, row: u64, param: u64, arg_is_nominal: bool) -> bool {
     let active: Vec<ExtKey> = []
-    let clean_memo: Map<ExtKey, ExtInline> = Map.new<ExtKey, ExtInline>()
-    let (res, _) = sig_wf_ext_inline_step(env, row, param, arg_is_nominal, mut active, 0, mut clean_memo)
-    res is ExtInline.Inline || res is ExtInline.Boxed
+    let clean_memo = Map.new<ExtKey, ExtInlineMemo>()
+    let steps: u64 = 0
+    match sig_wf_ext_inline_step(env, row, param, arg_is_nominal, mut active, 0, mut clean_memo, mut steps) {
+        .Some(step) => step.res is .Inline || step.res is .Boxed
+        .None => true
+    }
 }
 
-/// Returns `(res, dep)` where `dep <= active.len()` is the shallowest index in `active` hit by
-/// a cycle cutoff (or `active.len()` when none of `active[0..d]` was hit). Only non-root results
-/// (`d > root_d`) with `dep == d` (including self-cycles hitting `next_active[d]`) enter
-/// `clean_memo`, while `local_memo` caches subcalls with `sub_dep <= d` that depend on
-/// `next_active` and therefore did not enter `clean_memo`.
-priv fn sig_wf_ext_inline_step(env: blood.Sigs, row: u64, param: u64, arg_is_nominal: bool, mut active: Vec<ExtKey>, root_d: u64, mut clean_memo: Map<ExtKey, ExtInline>) -> (ExtInline, u64) {
+/// Returns `Some(ExtInlineStep { res, dep, height, cyclic })` when the walk finishes within
+/// `SIG_WF_INLINE_DEPTH` and `SIG_WF_INLINE_STEPS`, or `None` when either budget is exhausted
+/// (unwinding immediately so callers never re-traverse truncated shared DAGs or insert truncated
+/// results into `clean_memo`, while restoring `active` to `d`). Checks `d >= SIG_WF_INLINE_DEPTH`
+/// and `steps >= SIG_WF_INLINE_STEPS` before bounds, cycle, and memo lookups so cached `height`
+/// matches re-walking the cached acyclic subtree (while `steps` counts each
+/// `sig_wf_ext_inline_step` entry, including `clean_memo` hits and excluding caller-side
+/// `local_memo` hits, to cap call entries rather than per-group work). Only non-root results
+/// (`d > root_d`) with `dep == d`
+/// (including self-cycles hitting `active[d]`) enter `clean_memo`, while `local_memo` caches
+/// subcalls with `step.dep <= d` at this frame's depth.
+priv fn sig_wf_ext_inline_step(env: blood.Sigs, row: u64, param: u64, arg_is_nominal: bool, mut active: Vec<ExtKey>, root_d: u64, mut clean_memo: Map<ExtKey, ExtInlineMemo>, mut steps: u64) -> Option<ExtInlineStep> {
     let d = active.len()
-    if row >= env.sig_count() { return (ExtInline.Clean, d) }
+    if d >= SIG_WF_INLINE_DEPTH || steps >= SIG_WF_INLINE_STEPS { return .None }
+    steps += 1
+    if row >= env.sig_count() { return .Some(ExtInlineStep { res: .Clean, dep: d, height: 0, cyclic: false }) }
     let sig = env.sig_view(row)
-    if param >= sig.generics.len() { return (ExtInline.Clean, d) }
+    if param >= sig.generics.len() { return .Some(ExtInlineStep { res: .Clean, dep: d, height: 0, cyclic: false }) }
     let key = ExtKey { row, param, nominal: arg_is_nominal }
     for ai in 0..d {
-        if active[ai] == key { return (ExtInline.Recursive, ai) }
+        if active[ai] == key { return .Some(ExtInlineStep { res: .Recursive, dep: ai, height: 0, cyclic: true }) }
     }
-    if clean_memo.get_cloned(key) is Option.Some(cached) {
-        return (cached, d)
+    if clean_memo.get_cloned(key) is .Some(hit) {
+        if d + hit.height < SIG_WF_INLINE_DEPTH {
+            return .Some(ExtInlineStep { res: hit.res, dep: d, height: hit.height, cyclic: hit.cyclic })
+        }
+        if !hit.cyclic { return .None }
     }
     active.push(key)
     let types = sig.types
@@ -170,7 +217,9 @@ priv fn sig_wf_ext_inline_step(env: blood.Sigs, row: u64, param: u64, arg_is_nom
     let any_rec = false
     let has_base = false
     let dep = d
-    let local_memo: Map<ExtKey, (ExtInline, u64)> = Map.new<ExtKey, (ExtInline, u64)>()
+    let height: u64 = 0
+    let cyclic = false
+    let local_memo = Map.new<ExtKey, ExtInlineStep>()
     for gi in 0..groups.len() {
         let g_roots = groups[gi]
         let work: Vec<blood.TyId> = []
@@ -214,15 +263,20 @@ priv fn sig_wf_ext_inline_step(env: blood.Sigs, row: u64, param: u64, arg_is_nom
                                 if !sig_wf_ext_has_param(types, arg, param) { continue }
                                 let inner_nom = sig_wf_ext_is_nominal_ty(env, row, types, arg, param, arg_is_nominal, 0)
                                 let sub_key = ExtKey { row: next_row, param: j, nominal: inner_nom }
-                                let (sub_res, sub_dep) = if local_memo.get_cloned(sub_key) is Option.Some((hr, hd)) {
-                                    (hr, hd)
+                                let sub = if local_memo.get_cloned(sub_key) is .Some(hit) {
+                                    hit
                                 } else {
-                                    let (r, rd) = sig_wf_ext_inline_step(env, next_row, j, inner_nom, mut active, root_d, mut clean_memo)
-                                    if rd <= d { local_memo.insert(sub_key, (r, rd)) }
-                                    (r, rd)
+                                    let .Some(step) = sig_wf_ext_inline_step(env, next_row, j, inner_nom, mut active, root_d, mut clean_memo, mut steps) else {
+                                        active.truncate(d)
+                                        return .None
+                                    }
+                                    if step.dep <= d { local_memo.insert(sub_key, step) }
+                                    step
                                 }
-                                if sub_dep < dep { dep = sub_dep }
-                                match sub_res {
+                                if sub.dep < dep { dep = sub.dep }
+                                if sub.height + 1 > height { height = sub.height + 1 }
+                                if sub.cyclic { cyclic = true }
+                                match sub.res {
                                     ExtInline.Inline => { work.push(arg); work_reach.push(item_reach) }
                                     ExtInline.Boxed => {
                                         work.push(arg)
@@ -246,8 +300,8 @@ priv fn sig_wf_ext_inline_step(env: blood.Sigs, row: u64, param: u64, arg_is_nom
     }
     let res = if unboxed { ExtInline.Inline } else if any_boxed && !has_base { ExtInline.Boxed } else if any_rec && !has_base { ExtInline.Recursive } else { ExtInline.Clean }
     active.truncate(d)
-    if d > root_d && dep == d { clean_memo.insert(key, res) }
-    (res, dep)
+    if d > root_d && dep == d { clean_memo.insert(key, ExtInlineMemo { res, height, cyclic }) }
+    .Some(ExtInlineStep { res, dep, height, cyclic })
 }
 
 priv fn sig_wf_slot_target_ix(slots: Vec<blood.Slot>, self_index: u64, slot: blood.SlotPath, ids: Vec<blood.Hash>, id_ix: Map<blood.Hash, u64>, env: blood.Sigs, env_ix: Map<blood.Hash, u64>) -> SigWfTarget {

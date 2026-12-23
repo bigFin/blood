@@ -678,3 +678,381 @@ test "sig_wf_copy_walk merges a refined head's extents with its arguments'" {
     assert from_args.dh == 4
     assert from_args.hh == 2
 }
+
+@derive(Copy)
+priv enum StwfDagOrder { ShallowFirst, DeepFirst }
+
+@derive(Copy)
+priv enum StwfCycleOrder { AFirst, BChainFirst, ABThenBChain }
+
+priv fn stwf_inline_struct(id: u64, nodes: Vec<blood.TyNode>, field_tys: Vec<blood.TyId>) -> blood.Sig {
+    let fields = [
+        blood.SigField { name: "f${i}", ty: field_tys[i], has_default: false, private: false }
+        for i in 0..field_tys.len()
+    ]
+    blood.Sig {
+        hash: fx_hash(id),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: fx_types(nodes),
+        node: .Struct { origin: blood.NominalOrigin { a: 71, b: id }, fields, ownership: .Affine },
+    }
+}
+
+priv fn stwf_inline_wrap_enum(id: u64) -> blood.Sig {
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    blood.Sig {
+        hash: fx_hash(id),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: fx_types([.Param { index: 0 }, .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] }]),
+        node: .Enum {
+            origin: blood.NominalOrigin { a: 71, b: id },
+            variants: [
+                blood.SigVariant { name: "End", fields: [], private: false },
+                blood.SigVariant { name: "Next", fields: [blood.SigField { name: "v", ty: id1, has_default: false, private: false }], private: false },
+            ],
+            ownership: .Affine,
+        },
+    }
+}
+
+priv fn stwf_inline_wrap(id: u64) -> blood.Sig {
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    stwf_inline_struct(id, [.Param { index: 0 }, .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] }], [id1])
+}
+
+priv fn stwf_inline_view_leaf(id: u64) -> blood.Sig {
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    stwf_inline_struct(id, [.Param { index: 0 }, .View { elem: id0 }], [id1])
+}
+
+priv fn stwf_inline_chain(hops: u64) -> blood.Sigs {
+    let defs = [fx_hash(8000 + i) for i in 0..hops + 1]
+    let sigs = [
+        if i < hops { stwf_inline_wrap(8000 + i) } else { stwf_inline_view_leaf(8000 + i) }
+        for i in 0..hops + 1
+    ]
+    let edges: Vec<Vec<Option<u32>>> = [
+        if i < hops { [.Some((i + 1).to_u32())] } else { [] }
+        for i in 0..hops + 1
+    ]
+    blood.Sigs { slot: [0], defs, sigs, edges }
+}
+
+/// Row 0 is a root struct with two fields pointing to `sub` (row 1) and `chain`
+/// (row `2 + sub_hops`), where the chain's last wrapper points back to `sub`.
+priv fn stwf_inline_dag(chain_hops: u64, sub_hops: u64, order: StwfDagOrder) -> blood.Sigs {
+    let sub_row = 1u32
+    let chain_start = (2 + sub_hops).to_u32()
+    let total = 2 + sub_hops + chain_hops
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    let id2: blood.TyId = blood.Ordinal.of(2)
+    let root_nodes: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [id0] },
+    ]
+    let root_fields: Vec<blood.TyId> = match order {
+        .ShallowFirst => [id1, id2]
+        .DeepFirst => [id2, id1]
+    }
+    let defs = [fx_hash(9000 + i) for i in 0..total]
+    let sigs = Vec.new<blood.Sig>()
+    sigs.push(stwf_inline_struct(9000, root_nodes, root_fields))
+    let edges = Vec.new<Vec<Option<u32>>>()
+    edges.push([.Some(sub_row), .Some(chain_start)])
+    for i in 0..sub_hops + 1 {
+        let row = 1 + i
+        sigs.push(if i < sub_hops { stwf_inline_wrap(9000 + row) } else { stwf_inline_view_leaf(9000 + row) })
+        edges.push(if i < sub_hops { [.Some((row + 1).to_u32())] } else { [] })
+    }
+    for i in 0..chain_hops {
+        let row = 2 + sub_hops + i
+        sigs.push(stwf_inline_wrap(9000 + row))
+        edges.push([.Some(if i + 1 < chain_hops { (row + 1).to_u32() } else { sub_row })])
+    }
+    blood.Sigs { slot: [0], defs, sigs, edges }
+}
+
+/// Row 0 is a root struct referencing mutually recursive base-bearing enums `A` (row 1) and `B`
+/// (row 2), plus a `chain_hops`-wrapper chain (rows `3..3 + chain_hops`) ending in `B`.
+priv fn stwf_inline_mutual_cycle(chain_hops: u64, order: StwfCycleOrder) -> blood.Sigs {
+    let total = 3 + chain_hops
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    let id2: blood.TyId = blood.Ordinal.of(2)
+    let id3: blood.TyId = blood.Ordinal.of(3)
+    let root_nodes: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [2] }, args: [id0] },
+    ]
+    let root_fields: Vec<blood.TyId> = match order {
+        .AFirst => [id1, id3]
+        .BChainFirst => [id3, id1]
+        .ABThenBChain => [id1, id2, id3]
+    }
+    let defs = [fx_hash(11000 + i) for i in 0..total]
+    let sigs = Vec.new<blood.Sig>()
+    sigs.push(stwf_inline_struct(11000, root_nodes, root_fields))
+    sigs.push(stwf_inline_wrap_enum(11001))
+    sigs.push(stwf_inline_wrap_enum(11002))
+    let edges = Vec.new<Vec<Option<u32>>>()
+    edges.push([.Some(1), .Some(2), .Some(3)])
+    edges.push([.Some(2)])
+    edges.push([.Some(1)])
+    for i in 0..chain_hops {
+        let row = 3 + i
+        sigs.push(stwf_inline_wrap(11000 + row))
+        edges.push([.Some(if i + 1 < chain_hops { (row + 1).to_u32() } else { 2 })])
+    }
+    blood.Sigs { slot: [0], defs, sigs, edges }
+}
+
+priv fn stwf_inline_diamond(levels: u64) -> blood.Sigs {
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    let id2: blood.TyId = blood.Ordinal.of(2)
+    let split_nodes: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [id0] },
+    ]
+    let defs = Vec.new<blood.Hash>()
+    let sigs = Vec.new<blood.Sig>()
+    let edges = Vec.new<Vec<Option<u32>>>()
+    for i in 0..levels {
+        let base = 10000 + i * 3
+        let a_row = (i * 3 + 1).to_u32()
+        let b_row = (i * 3 + 2).to_u32()
+        let next_row = ((i + 1) * 3).to_u32()
+        defs.push(fx_hash(base))
+        defs.push(fx_hash(base + 1))
+        defs.push(fx_hash(base + 2))
+        sigs.push(stwf_inline_struct(base, split_nodes, [id1, id2]))
+        sigs.push(stwf_inline_wrap(base + 1))
+        sigs.push(stwf_inline_wrap(base + 2))
+        edges.push([.Some(a_row), .Some(b_row)])
+        edges.push([.Some(next_row)])
+        edges.push([.Some(next_row)])
+    }
+    let leaf_id = 10000 + levels * 3
+    defs.push(fx_hash(leaf_id))
+    sigs.push(stwf_inline_view_leaf(leaf_id))
+    edges.push([])
+    blood.Sigs { slot: [0], defs, sigs, edges }
+}
+
+/// Row 0 is a root struct with fields `[B<T>, Chain<A<T>>]` (or reversed):
+/// `A<T> = End | Next(B<T>) | Side(C<T>)` where `C` reaches a clean `view` leaf `side_hops` edges
+/// below `A`, and `B<T> = End | Next(A<D<T>>)` where `D` is a `levels`-level diamond ending in `B`.
+priv fn stwf_inline_cyclic_diamond(levels: u64, side_hops: u64, chain_hops: u64, order: StwfDagOrder) -> blood.Sigs {
+    let a_row = 1u32
+    let b_row = 2u32
+    let chain_start = 3u32
+    let side_start = (3 + chain_hops).to_u32()
+    let dia_start = (3 + chain_hops + side_hops).to_u32()
+    let id0: blood.TyId = blood.Ordinal.of(0)
+    let id1: blood.TyId = blood.Ordinal.of(1)
+    let id2: blood.TyId = blood.Ordinal.of(2)
+    let two_arg_nodes: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [id0] },
+    ]
+    let root_fields: Vec<blood.TyId> = match order {
+        .ShallowFirst => [id1, id2]
+        .DeepFirst => [id2, id1]
+    }
+    let a_sig = blood.Sig {
+        hash: fx_hash(12001),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: fx_types(two_arg_nodes),
+        node: .Enum {
+            origin: blood.NominalOrigin { a: 71, b: 12001 },
+            variants: [
+                blood.SigVariant { name: "End", fields: [], private: false },
+                blood.SigVariant { name: "Next", fields: [blood.SigField { name: "b", ty: id1, has_default: false, private: false }], private: false },
+                blood.SigVariant { name: "Side", fields: [blood.SigField { name: "c", ty: id2, has_default: false, private: false }], private: false },
+            ],
+            ownership: .Affine,
+        },
+    }
+    let b_nodes: Vec<blood.TyNode> = [
+        .Param { index: 0 },
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [id0] },
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [id1] },
+    ]
+    let b_sig = blood.Sig {
+        hash: fx_hash(12002),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: fx_types(b_nodes),
+        node: .Enum {
+            origin: blood.NominalOrigin { a: 71, b: 12002 },
+            variants: [
+                blood.SigVariant { name: "End", fields: [], private: false },
+                blood.SigVariant { name: "Next", fields: [blood.SigField { name: "a", ty: id2, has_default: false, private: false }], private: false },
+            ],
+            ownership: .Affine,
+        },
+    }
+    let defs = Vec.new<blood.Hash>()
+    let sigs = Vec.new<blood.Sig>()
+    let edges = Vec.new<Vec<Option<u32>>>()
+    defs.push(fx_hash(12000))
+    sigs.push(stwf_inline_struct(12000, two_arg_nodes, root_fields))
+    edges.push([.Some(b_row), .Some(chain_start)])
+    defs.push(fx_hash(12001))
+    sigs.push(a_sig)
+    edges.push([.Some(b_row), .Some(side_start)])
+    defs.push(fx_hash(12002))
+    sigs.push(b_sig)
+    edges.push([.Some(a_row), .Some(dia_start)])
+    for i in 0..chain_hops {
+        let row = 3 + i
+        defs.push(fx_hash(12000 + row))
+        sigs.push(stwf_inline_wrap(12000 + row))
+        edges.push([.Some(if i + 1 < chain_hops { (row + 1).to_u32() } else { a_row })])
+    }
+    for i in 0..side_hops {
+        let row = 3 + chain_hops + i
+        defs.push(fx_hash(12000 + row))
+        sigs.push(if i + 1 < side_hops { stwf_inline_wrap(12000 + row) } else { stwf_inline_view_leaf(12000 + row) })
+        edges.push(if i + 1 < side_hops { [.Some((row + 1).to_u32())] } else { [] })
+    }
+    for i in 0..levels {
+        let base_row = 3 + chain_hops + side_hops + i * 3
+        let next_row = if i + 1 < levels { (base_row + 3).to_u32() } else { b_row }
+        defs.push(fx_hash(12000 + base_row))
+        defs.push(fx_hash(12000 + base_row + 1))
+        defs.push(fx_hash(12000 + base_row + 2))
+        sigs.push(stwf_inline_struct(12000 + base_row, two_arg_nodes, [id1, id2]))
+        sigs.push(stwf_inline_wrap(12000 + base_row + 1))
+        sigs.push(stwf_inline_wrap(12000 + base_row + 2))
+        edges.push([.Some((base_row + 1).to_u32()), .Some((base_row + 2).to_u32())])
+        edges.push([.Some(next_row)])
+        edges.push([.Some(next_row)])
+    }
+    blood.Sigs { slot: [0], defs, sigs, edges }
+}
+
+test "sig_wf_ext_inline_param bounds recursion depth at SIG_WF_INLINE_DEPTH and fails closed" {
+    let at_cap = stwf_inline_chain(SIG_WF_INLINE_DEPTH - 1)
+    let over_cap = stwf_inline_chain(SIG_WF_INLINE_DEPTH)
+    let deep = stwf_inline_chain(SIG_WF_INLINE_DEPTH + 100)
+    assert !sig_wf_ext_inline_param(at_cap, 0, 0, true)
+    assert !sig_wf_ext_inline_param(at_cap, 0, 0, false)
+    assert sig_wf_ext_inline_param(over_cap, 0, 0, true)
+    assert sig_wf_ext_inline_param(over_cap, 0, 0, false)
+    assert sig_wf_ext_inline_param(deep, 0, 0, true)
+}
+
+test "sig_wf_ext_inline_step memo keeps acyclic depth budget exact and aborts truncated DAGs" {
+    let sub = stwf_inline_chain(2)
+    let clean_memo = Map.new<ExtKey, ExtInlineMemo>()
+    let active = [ExtKey { row: 99999 + i, param: 0, nominal: true } for i in 0..SIG_WF_INLINE_DEPTH - 2]
+    let steps: u64 = 0
+
+    assert sig_wf_ext_inline_step(sub, 0, 0, true, mut active, 0, mut clean_memo, mut steps) is .None
+    assert active.len() == SIG_WF_INLINE_DEPTH - 2 && clean_memo.len() == 0
+
+    active.truncate(1)
+    assert match sig_wf_ext_inline_step(sub, 0, 0, true, mut active, 0, mut clean_memo, mut steps) {
+        .Some(step) => step.res is .Clean && step.dep == 1 && step.height == 2 && !step.cyclic && clean_memo.len() == 3
+        .None => false
+    }
+
+    for i in 1..SIG_WF_INLINE_DEPTH - 3 { active.push(ExtKey { row: 99999 + i, param: 0, nominal: true }) }
+    assert match sig_wf_ext_inline_step(sub, 0, 0, true, mut active, 0, mut clean_memo, mut steps) {
+        .Some(step) => step.res is .Clean && step.dep == SIG_WF_INLINE_DEPTH - 3 && step.height == 2
+        .None => false
+    }
+
+    active.push(ExtKey { row: 99999 + SIG_WF_INLINE_DEPTH - 3, param: 0, nominal: true })
+    assert sig_wf_ext_inline_step(sub, 0, 0, true, mut active, 0, mut clean_memo, mut steps) is .None
+
+    // Field order does not change the verdict when a shared acyclic subtree crosses `SIG_WF_INLINE_DEPTH`.
+    assert !sig_wf_ext_inline_param(stwf_inline_dag(SIG_WF_INLINE_DEPTH - 4, 2, .ShallowFirst), 0, 0, true)
+    assert !sig_wf_ext_inline_param(stwf_inline_dag(SIG_WF_INLINE_DEPTH - 4, 2, .DeepFirst), 0, 0, true)
+    assert sig_wf_ext_inline_param(stwf_inline_dag(SIG_WF_INLINE_DEPTH - 3, 2, .ShallowFirst), 0, 0, true)
+    assert sig_wf_ext_inline_param(stwf_inline_dag(SIG_WF_INLINE_DEPTH - 3, 2, .DeepFirst), 0, 0, true)
+
+    // A diamond deeper than `SIG_WF_INLINE_DEPTH` aborts on the first cutoff instead of branching exponentially.
+    assert sig_wf_ext_inline_param(stwf_inline_diamond(SIG_WF_INLINE_DEPTH / 2 + 10), 0, 0, true)
+
+    // Base-case `param >= generics.len()` child at depth `SIG_WF_INLINE_DEPTH` matches an unmemoized walk.
+    let no_gen = blood.Sig {
+        hash: fx_hash(9601),
+        generics: [],
+        types: fx_types([]),
+        node: .Struct { origin: blood.NominalOrigin { a: 71, b: 9601 }, fields: [], ownership: .Affine },
+    }
+    let oob_env = blood.Sigs { slot: [0], defs: [fx_hash(9600), fx_hash(9601)], sigs: [stwf_inline_wrap(9600), no_gen], edges: [[.Some(1)], []] }
+    let oob_memo = Map.new<ExtKey, ExtInlineMemo>()
+    let oob_active: Vec<ExtKey> = [ExtKey { row: 77777, param: 0, nominal: true }]
+    let oob_steps: u64 = 0
+    assert match sig_wf_ext_inline_step(oob_env, 0, 0, true, mut oob_active, 0, mut oob_memo, mut oob_steps) {
+        .Some(step) => step.res is .Clean && step.dep == 1 && step.height == 1
+        .None => false
+    }
+    for i in 1..SIG_WF_INLINE_DEPTH - 1 { oob_active.push(ExtKey { row: 77777 + i, param: 0, nominal: true }) }
+    assert sig_wf_ext_inline_step(oob_env, 0, 0, true, mut oob_active, 0, mut oob_memo, mut oob_steps) is .None
+    let oob_fresh_memo = Map.new<ExtKey, ExtInlineMemo>()
+    assert sig_wf_ext_inline_step(oob_env, 0, 0, true, mut oob_active, 0, mut oob_fresh_memo, mut oob_steps) is .None
+}
+
+test "sig_wf_ext_inline_step re-walks cyclic memo entries past depth cap within step budget" {
+    // `AFirst` re-walks cached `A` (height 2) when `B` is active at `cap - 3`; `ABThenBChain` also
+    // caches `B` via `A` (height 3) first; `BChainFirst` is the uncached control.
+    for order in [StwfCycleOrder.AFirst, StwfCycleOrder.BChainFirst, StwfCycleOrder.ABThenBChain] {
+        assert !sig_wf_ext_inline_param(stwf_inline_mutual_cycle(SIG_WF_INLINE_DEPTH - 4, order), 0, 0, true)
+        assert sig_wf_ext_inline_param(stwf_inline_mutual_cycle(SIG_WF_INLINE_DEPTH - 3, order), 0, 0, true)
+    }
+
+    // Self-cycle memo entry (height 1) stays `Recursive` at cap - 2 and aborts at cap - 1.
+    let cyc_env = blood.Sigs { slot: [0], defs: [fx_hash(9500)], sigs: [stwf_inline_wrap(9500)], edges: [[.Some(0)]] }
+    let cyc_memo = Map.new<ExtKey, ExtInlineMemo>()
+    let cyc_active: Vec<ExtKey> = [ExtKey { row: 88888, param: 0, nominal: true }]
+    let cyc_steps: u64 = 0
+    assert match sig_wf_ext_inline_step(cyc_env, 0, 0, true, mut cyc_active, 0, mut cyc_memo, mut cyc_steps) {
+        .Some(step) => step.res is .Recursive && step.dep == 1 && step.height == 1 && step.cyclic && cyc_memo.len() == 1
+        .None => false
+    }
+    for i in 1..SIG_WF_INLINE_DEPTH - 2 { cyc_active.push(ExtKey { row: 88888 + i, param: 0, nominal: true }) }
+    assert match sig_wf_ext_inline_step(cyc_env, 0, 0, true, mut cyc_active, 0, mut cyc_memo, mut cyc_steps) {
+        .Some(step) => step.res is .Recursive && step.dep == SIG_WF_INLINE_DEPTH - 2 && step.height == 1
+        .None => false
+    }
+    cyc_active.push(ExtKey { row: 88888 + SIG_WF_INLINE_DEPTH - 2, param: 0, nominal: true })
+    assert sig_wf_ext_inline_step(cyc_env, 0, 0, true, mut cyc_active, 0, mut cyc_memo, mut cyc_steps) is .None
+
+    // Derive offsets from `diamond_levels` (2 frames per level): `chain_hops` puts `A` at
+    // `cap - (2 * diamond_levels + 4)` and the re-walked `B` at `cap - (2 * diamond_levels + 3)`,
+    // so `diamond_levels` reach active `B` at `cap - 2` without tripping `SIG_WF_INLINE_DEPTH`.
+    // `side_hops` gives cached `B` height `2 * diamond_levels + 4`, so `d + height >= cap` forces
+    // the cyclic fallback in `ShallowFirst` (after caching `B` and the `side_hops` acyclic side
+    // nodes); `DeepFirst` is the uncached control hitting the same diamond directly and inserting
+    // nothing before abort. Both fail closed via `SIG_WF_INLINE_STEPS`.
+    let diamond_levels: u64 = 40
+    let side_hops = 2 * diamond_levels + 3
+    let chain_hops = SIG_WF_INLINE_DEPTH - (2 * diamond_levels + 5)
+    assert !sig_wf_ext_inline_param(stwf_inline_cyclic_diamond(2, side_hops, chain_hops, .ShallowFirst), 0, 0, true)
+    assert !sig_wf_ext_inline_param(stwf_inline_cyclic_diamond(2, side_hops, chain_hops, .DeepFirst), 0, 0, true)
+    for order in [StwfDagOrder.ShallowFirst, StwfDagOrder.DeepFirst] {
+        let dia_env = stwf_inline_cyclic_diamond(diamond_levels, side_hops, chain_hops, order)
+        let dia_active: Vec<ExtKey> = []
+        let dia_memo = Map.new<ExtKey, ExtInlineMemo>()
+        let dia_steps: u64 = 0
+        assert sig_wf_ext_inline_step(dia_env, 0, 0, true, mut dia_active, 0, mut dia_memo, mut dia_steps) is .None
+        let expected_memo = match order {
+            .ShallowFirst => 1 + side_hops
+            .DeepFirst => 0
+        }
+        assert dia_steps == SIG_WF_INLINE_STEPS && dia_active.len() == 0 && dia_memo.len() == expected_memo
+        assert sig_wf_ext_inline_param(dia_env, 0, 0, true)
+    }
+}
