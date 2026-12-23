@@ -172,6 +172,11 @@ pub const ROOT_PERF_SELF_FDS: u64 = 64u64;
 /// [[ROOT_PERF_SELF_FDS]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
 pub const ROOT_PROF_RETAIN_HI: u64 = 68u64;
 pub const ROOT_GUARD_STATE: u64 = 72u64;
+/// Static runtime capability flag (`u32`, high half of [[ROOT_GUARD_STATE]] so `RtRoot` stays
+/// 1024 B): initialized to `1` by Linux/Android runtime units when emitted per-thread arena
+/// teardown calls `munmap` through the 64-byte size prefix; left `0` elsewhere (non-Linux targets,
+/// older hosts/bootstrap seeds, and the VM) so `std.rt` stays paired with `posix_memalign`/`free`.
+priv const ROOT_ARENA_MMAP: u64 = 76u64
 pub const ROOT_GUARD_BASE: u64 = 80u64;
 pub const ROOT_GUARD_PAGES: u64 = 88u64;
 pub const ROOT_GUARD_META: u64 = 96u64;

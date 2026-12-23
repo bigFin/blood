@@ -48,13 +48,21 @@ pub fn rt_cell_row(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> EmitRow 
     }
 }
 
+/// Byte offset of `ROOT_ARENA_MMAP` (`u32`) inside `@__blood_rt_root` (matches `std/rt/mem.blood`).
+priv const ROOT_ARENA_MMAP_OFF: u64 = 76u64
+
 /// Initializer body for `rt.ll`'s strong singleton definition. `@__blood_rt_tls` lives in
 /// `.tdata` with word 0 set to `std.rt.TLS_FLAG_EXT_512` (and words 1..63 zeroed) so every thread
 /// starts with the 512-byte guard bit set while pre-patch 256-byte hosts leave it clear.
-priv fn rt_singleton_def_body(s: RtSingleton, row: RtSingletonRow) -> str {
+/// On Linux/Android `@__blood_rt_root` also initializes `ROOT_ARENA_MMAP` (offset 76) to `1` so
+/// `std.rt` allocates per-thread arena blocks with `mmap` matching the emitted `munmap` teardowns.
+priv fn rt_singleton_def_body(s: RtSingleton, row: RtSingletonRow, target: LlvmTarget) -> str {
     if s is RtSingleton.Tls {
         let tail_words = row.bytes / 8u64 - 1u64
         "global { i64, [${tail_words} x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [${tail_words} x i64] zeroinitializer }, align ${row.align}\n"
+    } else if s is RtSingleton.Root && target_uses_mmap_arena(target) {
+        let tail_bytes = row.bytes - ROOT_ARENA_MMAP_OFF - 4u64
+        "global { [${ROOT_ARENA_MMAP_OFF} x i8], i32, [${tail_bytes} x i8] } { [${ROOT_ARENA_MMAP_OFF} x i8] zeroinitializer, i32 1, [${tail_bytes} x i8] zeroinitializer }, align ${row.align}\n"
     } else {
         "global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n"
     }
@@ -64,37 +72,21 @@ priv fn rt_singleton_def_body(s: RtSingleton, row: RtSingletonRow) -> str {
 /// not a unit reads one: a host built with `--export-rt` exports all three, so a `--dylib` that
 /// declares one always finds it.
 pub fn rt_singletons_defined(mode: RtMode, link: str) -> str {
-    let out: str = ""
-    for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
-        let row = rt_singleton(s)
-        let tl: str = rt_singleton_tls_word(mode, LlvmTarget.X86_64Linux, row.tls)
-        out.push("${row.sym} = ${link}${tl}${rt_singleton_def_body(s, row)}")
-    }
-    out
+    rt_singletons_defined_for(mode, link, LlvmTarget.X86_64Linux)
 }
 
 /// Target-aware runtime singleton definitions for `rt.ll`: Windows COFF emits a single strong
 /// `dso_local [thread_local] global` definition per singleton; Wasm emits plain
 /// `${link}thread_local global`; Unix and Mach-O keep the initial-exec word per mode.
 pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) -> str {
-    if target_is_windows(target) {
-        let out: str = ""
-        for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
-            let row = rt_singleton(s)
-            let tl: str = rt_singleton_tls_word(mode, target, row.tls)
-            out.push("${row.sym} = dso_local ${tl}${rt_singleton_def_body(s, row)}")
-        }
-        return out
+    let vis: str = if target_is_windows(target) { "dso_local " } else { link }
+    let out: str = ""
+    for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
+        let row = rt_singleton(s)
+        let tl: str = rt_singleton_tls_word(mode, target, row.tls)
+        out.push("${row.sym} = ${vis}${tl}${rt_singleton_def_body(s, row, target)}")
     }
-    if target_is_wasm(target) {
-        let out: str = ""
-        for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
-            let row = rt_singleton(s)
-            out.push("${row.sym} = ${link}${rt_singleton_tls_word(mode, target, row.tls)}${rt_singleton_def_body(s, row)}")
-        }
-        return out
-    }
-    rt_singletons_defined(mode, link)
+    out
 }
 
 pub fn body_scalar(m: BirModule, ty: u32) -> BirScalar {

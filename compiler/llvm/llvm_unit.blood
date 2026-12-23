@@ -26,20 +26,42 @@ pub fn write_arena_scratch_reset(mut out: str, link: str, arena_release: Option<
     out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${release_call}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
 }
 
+/// 64-byte size-prefix header ahead of each Linux/Android `mmap`-backed per-thread arena block.
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+priv const ARENA_MMAP_PROT_RW: i32 = 3i32
+priv const ARENA_MMAP_FLAGS_LINUX: i32 = 34i32
+
+/// Whether `target` (Linux or Android, matching `std.os.linux()`) backs per-thread arena blocks
+/// directly with `mmap`/`munmap` instead of `posix_memalign`/`free`.
+priv fn target_uses_mmap_arena(target: LlvmTarget) -> bool {
+    target_os_tag(target) == 0u8
+}
+
+/// IR statements freeing a non-null per-thread arena block `ptr_reg` on `target`.
+priv fn arena_block_free_ir(ptr_reg: str, target: LlvmTarget) -> str {
+    if target_uses_mmap_arena(target) {
+        "  %abf_raw = getelementptr inbounds i8, ptr ${ptr_reg}, i64 -${ARENA_MMAP_HDR_BYTES}\n  %abf_tot = load i64, ptr %abf_raw, align 8\n  %abf_raw_i = ptrtoint ptr %abf_raw to i64\n  %abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n"
+    } else {
+        let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+        "  call void ${free_fn}(ptr ${ptr_reg})\n"
+    }
+}
+
 /// The runtime's one teardown of an arena block a foreign thread adopted (a callback trampoline, an
 /// `@export` that opened it, or the `--cdylib` thread-exit hook): [[write_arena_scratch_reset]]
-/// releases overflow through `std.rt.arena_release` (when linked), then the block goes, and the
+/// releases overflow through `std.rt.arena_release` (when linked), then frees the block (`munmap`
+/// via its 64-byte size prefix on Linux/Android, `_aligned_free` on Windows, `free` elsewhere), and the
 /// thread's base reads empty. When `buf_flush` is present (native
 /// `RtMode.Library`), `std.rt.buf_flush` runs afterward on both paths so arena-free foreign threads
 /// also drain their `%BufCacheExt`, free lists and owned slabs.
 pub fn write_arena_foreign_exit(mut out: str, link: str, pal: u64, target: LlvmTarget, buf_flush: Option<UnitSym>) {
-    let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+    let free_ir: str = arena_block_free_ir("%base", target)
     let flush_call: str = match buf_flush {
         Option.Some(bf) => "  call fastcc i8 ${bf.raw}()\n"
         Option.None => ""
     }
     out.push("define ${link}void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @__blood_arena_scratch_reset()\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %base_p, align 8\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %free_block\n")
-    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n  call void ${free_fn}(ptr %base)\n  br label %done\ndone:\n${flush_call}  ret void\n}\n\n")
+    out.push("free_block:\n  store ptr null, ptr %base_p, align 8\n${free_ir}  br label %done\ndone:\n${flush_call}  ret void\n}\n\n")
 }
 
 /// `emit_fn_unit_at` for one unit of a shard: glue `shard_glue` names is already in the shard from

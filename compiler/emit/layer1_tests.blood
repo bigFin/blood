@@ -179,6 +179,7 @@ test "layer1: start and boundary IR validate inputs, omit @main/@blood_dev_plt, 
     assert !start_full.contains("call fastcc void %fn()")
     assert start_full.contains("call void @blood_dev_arena_release()")
     assert start_full.contains("call void @blood_dev_buf_flush()")
+    assert start_full.contains("call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)") && !start_full.contains("call void @free(")
     assert start_full.contains("@.dev_user_main = private global ptr null")
     assert start_full.contains("@.dev_ret_u8 = private global i8 0")
 
@@ -391,6 +392,7 @@ test "layer1: thin_shim_ir and thin_shim_link_args emit zero hidden TLS refs and
     assert ir_void.contains("call fastcc i8 %fn()")
     assert !ir_void.contains("call fastcc void %fn()")
     assert ir_void.contains("call i32 @blood_dev_finish(i32 0)")
+    assert ir_void.contains("call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)") && !ir_void.contains("call void @free(")
     assert ir_void.contains("getelementptr inbounds i8, ptr %plt, i64 0")
     assert !ir_void.contains("blood_dev_arena_release")
     assert !ir_void.contains("blood_dev_buf_flush")

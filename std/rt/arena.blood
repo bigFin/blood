@@ -43,6 +43,11 @@ priv const SLAB_OFF_FLAGS: u64 = 40;
 priv const SLAB_FLAG_REGION: u64 = 1;
 priv const SLAB_FLAG_TRACKED: u64 = 2;
 
+/// 64-byte prefix ahead of each Linux `mmap`-backed per-thread arena block holding the total
+/// mapped length (`cap + ARENA_MMAP_HDR_BYTES`). Keeps the returned base 64-byte aligned while
+/// letting [[arena_block_free]] and emitted teardowns unmap arbitrary block capacities.
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+
 /// The block's last bytes, past every block offset: the chain tag and head live in its last 16.
 pub const std.rt.ARENA_TAIL_BYTES: u64 = 64;
 priv const ARENA_TAIL_TAG: u64 = 0xB100_DA7E_4A5E_6A11u64;
@@ -394,57 +399,103 @@ priv fn arena_aligned(start: u64, align: u64) -> u64 {
 
 /// This thread's arena when it has none yet: one `cap`-byte block, kept for the thread's life, or
 /// `arena_out_of_memory` when the program has no arena (`CAP < ARENA_TAIL_BYTES`) or the host refuses.
+/// On Linux/Android (when `ROOT_ARENA_MMAP` is set by the runtime unit) the block comes straight
+/// from `mmap` with a 64-byte size prefix so freeing it does not raise glibc's dynamic `mmap`
+/// threshold; anonymous mappings arrive zero-filled so the tail needs no initial touch.
 /// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
 @cold
 @overflow(trap)
 pub fn arena_adopt(cap: u64, site: u64) -> u64 {
-    if cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) };
+    if cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    if std.os.target() is .Linux {
+        if std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_ARENA_MMAP, .Relaxed) != 0u32 {
+            if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+            let total: u64 = cap + ARENA_MMAP_HDR_BYTES
+            let got: u64 = provide { std.rt.RtSys } {
+                std.rt.RtSys.mmap(
+                    0u64, total, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                    std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1i32, 0u64,
+                )
+            }
+            if got == 0u64 || got == std.rt.MAP_FAILED { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+            rt_store_u64(got, 0u64, total)
+            let base: u64 = got + ARENA_MMAP_HDR_BYTES
+            rt_state_set(STATE_ARENA_BASE, base)
+            return base
+        }
+    }
     let raw: u64 = if std.os.target_os() == 2u8 {
         std.rt.win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(if cap == 0u64 { 1u64 } else { cap }, 64u64) })
     } else {
         provide { std.rt.RtSys } {
-            let mem: u64 = 0u64;
-            let rc: i32 = std.rt.RtSys.posix_memalign(mut mem, 64u64, cap);
+            let mem: u64 = 0u64
+            let rc: i32 = std.rt.RtSys.posix_memalign(mut mem, 64u64, cap)
             if rc != 0 { 0u64 } else { mem }
         }
-    };
-    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) };
-    rt_store_u64(raw, cap - 16u64, 0u64);
-    rt_store_u64(raw, cap - 8u64, 0u64);
-    rt_state_set(STATE_ARENA_BASE, raw);
+    }
+    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    rt_store_u64(raw, cap - 16u64, 0u64)
+    rt_store_u64(raw, cap - 8u64, 0u64)
+    rt_state_set(STATE_ARENA_BASE, raw)
     raw
 }
 
 /// A fresh `cap`-byte arena block, or zero when the host refuses or `cap` leaves no room for the
 /// tail (`posix_memalign(64, 0)` answers a live 0-byte chunk): 64-byte aligned as the entry's
 /// block is, and its last 16 bytes zero, so [[arena_chain]] reads a tail this thread wrote rather
-/// than whatever the host left there.
+/// than whatever the host left there. On Linux/Android (when `ROOT_ARENA_MMAP` is set) uses
+/// anonymous `mmap` with a 64-byte size prefix, matching [[arena_adopt]], [[arena_block_free]],
+/// and the emitted entry/foreign-exit teardowns.
 @overflow(trap)
 pub fn arena_block_new(cap: u64) -> u64 {
     if cap < ARENA_TAIL_BYTES { return 0u64 }
-    // The entry's own arena base is freed from emitted IR (`push_entry_main_tail`), which calls the
-    // host's `free`; the block therefore stays on the host allocator, where every Arena's alloc and
-    // free pair meets, rather than in the guarded vault.
-    let raw: u64 = rt_host_alloc_aligned(cap, 64u64);
+    if std.os.target() is .Linux {
+        if std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_ARENA_MMAP, .Relaxed) != 0u32 {
+            if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { return 0u64 }
+            let total: u64 = cap + ARENA_MMAP_HDR_BYTES
+            let got: u64 = provide { std.rt.RtSys } {
+                std.rt.RtSys.mmap(
+                    0u64, total, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                    std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1i32, 0u64,
+                )
+            }
+            if got == 0u64 || got == std.rt.MAP_FAILED { return 0u64 }
+            rt_store_u64(got, 0u64, total)
+            return got + ARENA_MMAP_HDR_BYTES
+        }
+    }
+    // Outside the Linux/Android `mmap` path, emitted teardowns call the host's `free` (or
+    // `_aligned_free` on Windows), so the block stays on the host allocator rather than in the
+    // guarded vault.
+    let raw: u64 = rt_host_alloc_aligned(cap, 64u64)
     if raw != 0u64 {
-        rt_store_u64(raw, cap - 16u64, 0u64);
+        rt_store_u64(raw, cap - 16u64, 0u64)
         rt_store_u64(raw, cap - 8u64, 0u64)
     }
     raw
 }
 
-/// Frees a host-allocated arena block returned by [[arena_block_new]] or a `SlabCharge.Region`
-/// TLS overflow slab (never a guarded-vault block): `_aligned_free` on Windows, `free` elsewhere.
-/// On Windows `WinPtr.addr` is private, so the pointer converts through `std.rt.win_opt_ptr_uncounted`.
+/// Frees a per-thread arena block returned by [[arena_block_new]], [[arena_adopt]], or the
+/// program entry's eager setup (never a guarded-vault block or a chained slab segment): `munmap`
+/// via its 64-byte size prefix on Linux/Android when `ROOT_ARENA_MMAP` is set, `_aligned_free` on
+/// Windows, `free` elsewhere. On Windows `WinPtr.addr` is private, so the pointer converts through
+/// `std.rt.win_opt_ptr_uncounted`.
 @cold
 @overflow(trap)
 pub fn arena_block_free(addr: u64) {
-    if addr != 0u64 {
-        if std.os.target_os() == 2u8 {
-            provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr_uncounted(addr)) }
-        } else {
-            rt_free_host(addr)
+    if addr == 0u64 { return () }
+    if std.os.target() is .Linux {
+        if std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_ARENA_MMAP, .Relaxed) != 0u32 {
+            let raw: u64 = addr - ARENA_MMAP_HDR_BYTES
+            let total: u64 = rt_load_u64(raw, 0u64)
+            provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(raw, total) }
+            return ()
         }
+    }
+    if std.os.target_os() == 2u8 {
+        provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr_uncounted(addr)) }
+    } else {
+        rt_free_host(addr)
     }
 }
 
@@ -463,9 +514,9 @@ priv fn arena_heap_bytes_add(bytes: u64) {
 priv fn slab_alloc_segment(prev: u64, seg_bytes: u64, segs: u64, prev_used: u64, charge: SlabCharge) -> u64 {
     if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
     if charge is SlabCharge.Heap { buf_heap_charge(0u64) };
-    // Keep TLS arena overflow segments (`SlabCharge.Region`) on the host allocator alongside
-    // `arena_block_new` rather than in the guarded vault; [[arena_release]] frees and scrubs them
-    // through [[slab_free]] -> [[arena_block_free]].
+    // Keep TLS arena overflow segments (`SlabCharge.Region`) on the host allocator rather than in
+    // the guarded vault; [[arena_release]] frees and scrubs them through [[slab_free]] ->
+    // [[slab_release_segment]].
     let raw: u64 = if charge is SlabCharge.Region { rt_host_alloc_aligned(seg_bytes, 16u64) } else { block_fresh(seg_bytes, 16u64) };
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
     if charge is SlabCharge.Heap {
@@ -659,7 +710,8 @@ pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
     // SlabCharge.Heap segment only needs the guarded-vault free path while
     // BLOOD_RT_GUARD=1 is active (ROOT_GUARD_STATE READY) and the vault actually holds
     // the block; guarded-vault teardown stays in std/rt/guard.blood. Non-guarded segments
-    // fall through to arena_block_free (not step-counted rt_host_free / win_opt_ptr).
+    // go straight back to the host allocator (not step-counted rt_host_free / win_opt_ptr, and
+    // not arena_block_free, which unmaps mmap-backed per-thread arena blocks on Linux/Android).
     if cur != 0u64
         && (flags & SLAB_FLAG_REGION) == 0u64
         && std.os.target_os() != 3u8
@@ -667,9 +719,13 @@ pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
         && rt_guard_holds(cur)
     {
         rt_guard_free(cur)
-    } else {
-        arena_block_free(cur)
-    };
+    } else if cur != 0u64 {
+        if std.os.target_os() == 2u8 {
+            provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr_uncounted(cur)) }
+        } else {
+            rt_free_host(cur)
+        }
+    }
 }
 
 /// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.

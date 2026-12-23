@@ -142,7 +142,7 @@ pub fn thin_shim_ir(
     ir.push("declare ptr @blood_dev_arena_base_address() nounwind\n")
     ir.push("declare void @blood_dev_arena_restore(i64)\n")
     ir.push("declare i32 @fflush(ptr)\n")
-    ir.push("declare void @free(ptr)\n")
+    ir.push("declare i32 @munmap(i64, i64) nounwind\n")
     if has_arena_release { ir.push("declare void @blood_dev_arena_release()\n") }
     if has_buf_flush { ir.push("declare void @blood_dev_buf_flush()\n") }
     ir.push("\ndefine private i32 @blood_dev_finish(i32 %ec) {\nentry:\n")
@@ -170,6 +170,9 @@ pub fn thin_shim_ir(
     ir
 }
 
+/// 64-byte size-prefix header ahead of each Linux `mmap`-backed per-thread arena block.
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+
 priv fn push_dev_epilogue_ir(mut ir: str, arena_base_call: str, arena_restore_fn: str, has_arena_release: bool, has_buf_flush: bool) {
     ir.push("  %fl = call i32 @fflush(ptr null)\n")
     ir.push("  %bp = call ptr $arena_base_call\n")
@@ -179,7 +182,10 @@ priv fn push_dev_epilogue_ir(mut ir: str, arena_base_call: str, arena_restore_fn
     ir.push("  call void $arena_restore_fn(i64 0)\n")
     if has_arena_release { ir.push("  call void @blood_dev_arena_release()\n") }
     ir.push("  store ptr null, ptr %bp, align 8\n")
-    ir.push("  call void @free(ptr %p)\n")
+    ir.push("  %abf_raw = getelementptr inbounds i8, ptr %p, i64 -${ARENA_MMAP_HDR_BYTES}\n")
+    ir.push("  %abf_tot = load i64, ptr %abf_raw, align 8\n")
+    ir.push("  %abf_raw_i = ptrtoint ptr %abf_raw to i64\n")
+    ir.push("  %abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n")
     ir.push("  br label %done\ndone:\n")
     if has_buf_flush { ir.push("  call void @blood_dev_buf_flush()\n") }
     ir.push("  ret i32 %ec\n}\n\n")
@@ -200,7 +206,7 @@ pub fn layer1_start_ir(triple: str, has_arena_release: bool, has_buf_flush: bool
     ir.push("declare hidden void @__blood_arena_restore(i64)\n")
     ir.push("declare i32 @__libc_start_main(ptr, i32, ptr, ptr, ptr, ptr, ptr)\n")
     ir.push("declare i32 @fflush(ptr)\n")
-    ir.push("declare void @free(ptr)\n")
+    ir.push("declare i32 @munmap(i64, i64) nounwind\n")
     ir.push("declare void @_exit(i32) noreturn\n")
     ir.push("declare ptr @llvm.threadlocal.address.p0(ptr) nounwind\n")
     if has_arena_release { ir.push("declare void @blood_dev_arena_release()\n") }

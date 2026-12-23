@@ -716,3 +716,122 @@ test "slab_align rounds to the next power of two across 0..=2^63 and traps above
         std.test.expect_trap_msg("arena_out_of_memory", || { let _ = slab_align(std.u64.MAX) })
     }
 }
+
+/// `ROOT_ARENA_MMAP` occupies the unused high `u32` of `ROOT_GUARD_STATE` on line 1 of `RtRoot`,
+/// aligned to 4 bytes and disjoint from `ROOT_GUARD_BASE`.
+test "ROOT_ARENA_MMAP shares the ROOT_GUARD_STATE 64-byte line without overlapping ROOT_GUARD_BASE" {
+    assert ROOT_ARENA_MMAP == ROOT_GUARD_STATE + 4u64
+    assert ROOT_ARENA_MMAP == 76u64 && (ROOT_ARENA_MMAP & 3u64) == 0u64
+    assert ROOT_ARENA_MMAP + 4u64 == ROOT_GUARD_BASE
+    assert (ROOT_ARENA_MMAP >> 6u64) == (ROOT_GUARD_STATE >> 6u64)
+}
+
+/// Arena blocks of varying capacities stay 64-byte aligned with zeroed tails, reject overflowing
+/// lengths cleanly, record the total mapped byte count in their 64-byte prefix when Linux `mmap`
+/// backing is active, and coexist cleanly with host-backed `SlabArena` / overflow slab teardown
+/// under default, `BLOOD_RT_SCRUB=1`, and `BLOOD_RT_GUARD=1`.
+test "arena_block_new alignment, size prefix, overflow cap rejection, and slab parity" {
+    assert arena_block_new(std.u64.MAX) == 0u64
+    assert arena_block_new(std.u64.MAX - ARENA_MMAP_HDR_BYTES + 1u64) == 0u64
+    let mmap_active: bool = std.os.target() is .Linux
+        && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_ARENA_MMAP, .Relaxed) != 0u32
+    let sizes: [u64; 4] = [ARENA_TAIL_BYTES, 4096u64, 65536u64, ARENA_SLAB_BYTES]
+    for cap in sizes {
+        let blk: u64 = arena_block_new(cap)
+        assert blk != 0u64 && (blk & 63u64) == 0u64
+        assert rt_load_u64(blk, cap - 16u64) == 0u64 && rt_load_u64(blk, cap - 8u64) == 0u64
+        if mmap_active {
+            let raw: u64 = blk - ARENA_MMAP_HDR_BYTES
+            assert (raw & 4095u64) == 0u64
+            assert rt_load_u64(raw, 0u64) == cap + ARENA_MMAP_HDR_BYTES
+            if !(std.os.target() is .Wasm) { assert !rt_guard_holds(blk) }
+        }
+        rt_store_u64(blk, 0u64, cap ^ 0x5A5Au64)
+        assert rt_load_u64(blk, 0u64) == (cap ^ 0x5A5Au64)
+        arena_block_free(blk)
+    }
+    // Host-backed `SlabArena` (and guarded vault under BLOOD_RT_GUARD=1) plus `SlabCharge.Region`
+    // overflow segments must free via `slab_release_segment` without entering `arena_block_free`.
+    let saved_base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let saved_wm: u64 = rt_state_get(STATE_ARENA_WM)
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP)
+    let heap_slab: u64 = slab_new(0u64)
+    assert heap_slab != 0u64
+    let (h2, p): (u64, u64) = slab_alloc(heap_slab, 128u64, 64u64)
+    assert h2 != 0u64 && p != 0u64 && (p & 63u64) == 0u64
+    slab_free(h2)
+    if cap >= ARENA_TAIL_BYTES {
+        let blk: u64 = arena_block_new(cap)
+        assert blk != 0u64
+        rt_state_set(STATE_ARENA_BASE, blk)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        defer {
+            arena_release()
+            arena_block_free(blk)
+            rt_state_set(STATE_ARENA_BASE, saved_base)
+            rt_state_set(STATE_ARENA_WM, saved_wm)
+        }
+        let ov: u64 = arena_alloc(0u64, cap + 64u64, 64u64, false, 0u64)
+        assert ov != 0u64 && (ov & 63u64) == 0u64
+        rt_store_u64(ov, 0u64, 0xCAFEu64)
+        arena_release()
+        assert arena_overflow_segments() == 0u64
+    }
+}
+
+priv fn arena_cycle_worker(rounds: u64) -> bool {
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP)
+    if cap < ARENA_TAIL_BYTES { return true }
+    let mmap_active: bool = std.os.target() is .Linux
+        && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_ARENA_MMAP, .Relaxed) != 0u32
+    let saved_base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let saved_wm: u64 = rt_state_get(STATE_ARENA_WM)
+    defer {
+        rt_state_set(STATE_ARENA_BASE, saved_base)
+        rt_state_set(STATE_ARENA_WM, saved_wm)
+    }
+    for i in 0u64..rounds {
+        rt_state_set(STATE_ARENA_BASE, 0u64)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        let p: u64 = arena_alloc(0u64, 64u64, 64u64, false, 0u64)
+        let adopted: u64 = rt_state_get(STATE_ARENA_BASE)
+        if adopted == 0u64 || (adopted & 63u64) != 0u64 || p != adopted { return false }
+        if mmap_active {
+            let raw: u64 = adopted - ARENA_MMAP_HDR_BYTES
+            if (raw & 4095u64) != 0u64 || rt_load_u64(raw, 0u64) != cap + ARENA_MMAP_HDR_BYTES {
+                arena_block_free(adopted)
+                return false
+            }
+        }
+        rt_store_u64(p, 0u64, i + 1u64)
+        if rt_load_u64(p, 0u64) != i + 1u64 {
+            arena_block_free(adopted)
+            return false
+        }
+        arena_release()
+        rt_state_set(STATE_ARENA_BASE, 0u64)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        arena_block_free(adopted)
+    }
+    true
+}
+
+/// Concurrent workers repeatedly adopt and retire fresh per-thread arenas without alignment drift,
+/// prefix corruption, or cross-thread allocator mismatches.
+test "multi-thread arena adopt and retire cycle keeps alignment and prefix intact" {
+    if std.os.target() is .Wasm { return () }
+    let ok: bool = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t0 = fork { arena_cycle_worker(16u64) }
+            let t1 = fork { arena_cycle_worker(16u64) }
+            let t2 = fork { arena_cycle_worker(16u64) }
+            let t3 = fork { arena_cycle_worker(16u64) }
+            let r0: bool = std.tasks.Task.join(move t0) is .Ok(true)
+            let r1: bool = std.tasks.Task.join(move t1) is .Ok(true)
+            let r2: bool = std.tasks.Task.join(move t2) is .Ok(true)
+            let r3: bool = std.tasks.Task.join(move t3) is .Ok(true)
+            r0 && r1 && r2 && r3
+        }
+    }
+    assert ok
+}

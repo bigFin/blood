@@ -125,12 +125,14 @@ test "a --dylib unit imports the root and TLS cells and the thread id, an --expo
 /// every unit's `CurrentTid` reads the one `@__blood_tls_tid`, never a private copy.
 test "the runtime unit defines the root, TLS and thread-id singletons at the mode's linkage" {
     let host = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.HostExport })?
-    assert host.contains("@__blood_rt_root = global [1024 x i8] zeroinitializer, align 64\n")
+    assert host.contains("@__blood_rt_root = global { [76 x i8], i32, [944 x i8] } { [76 x i8] zeroinitializer, i32 1, [944 x i8] zeroinitializer }, align 64\n")
     assert host.contains("@__blood_rt_tls = thread_local(initialexec) global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16\n")
     assert host.contains("@__blood_tls_tid = thread_local(initialexec) global [1 x i8] zeroinitializer, align 16\n")
     assert !host.contains("@__blood_tls_tid = linkonce_odr hidden")
     let prog = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
-    assert prog.contains("@__blood_rt_root = hidden global [1024 x i8]") && prog.contains("@__blood_tls_tid = hidden thread_local(initialexec) global [1 x i8]")
+    assert prog.contains("@__blood_rt_root = hidden global { [76 x i8], i32, [944 x i8] }") && prog.contains("@__blood_tls_tid = hidden thread_local(initialexec) global [1 x i8]")
+    let mac = unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    assert mac.contains("@__blood_rt_root = hidden global [1024 x i8] zeroinitializer, align 64\n")
     let w = rtp_wire("x86_64-unknown-linux-gnu", 14u8, false)
     let u = ir_probe_unit(w, [])?
     u.rt_mode = RtMode.Shared

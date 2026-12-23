@@ -92,7 +92,8 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
         let mod_ir = "source_filename = \"cdylib_trap_abi\"\n"
         mod_ir.push("@__blood_arena_base = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n@__blood_arena_cap = global i64 4096, align 8\n")
         mod_ir.push("@__blood_export_jmp = thread_local global ptr null, align 8\n@__blood_trap_code = thread_local global i32 0, align 4\n@__blood_export_err = thread_local global [1024 x i8] zeroinitializer, align 16\n@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16\n")
-        mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare void @free(ptr)\ndeclare i64 @c_inner_recovers(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
+        let arena_free_decl: str = if target_uses_mmap_arena(target) { "declare i32 @munmap(i64, i64)\n" } else { "declare void @free(ptr)\n" }
+        mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\n${arena_free_decl}declare i64 @c_inner_recovers(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
         write_embed_globals(mut mod_ir, "internal ", target)
         write_thread_arena_attach(mut mod_ir, "internal ", target)
         write_thread_arena_dtor(mut mod_ir, "internal ", target)

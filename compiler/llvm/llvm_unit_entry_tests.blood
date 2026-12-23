@@ -376,10 +376,31 @@ test "clang-23 parses the program entry's own arena: a block of at least the tai
         assert cc != ""
         let ir = program_entry_arena_probe(true)?
         assert ir.contains("%has_cap = icmp uge i64 %cap_v, 64") && !ir.contains("icmp ugt i64 %cap_v, 0")
-        assert ir.contains("arena_ok:\n  %ab_new = load ptr, ptr %ab_slot, align 8\n  %ab_t16 = sub i64 %cap_v, 16")
-        assert !ir.contains("%cap_hi") && !ir.contains("arena_pm")
+        assert ir.contains("call i64 @mmap(i64 0, i64 %ab_tot, i32 3, i32 34, i32 -1, i64 0)")
+        assert ir.contains("call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)")
+        assert !ir.contains("call i32 @posix_memalign") && !ir.contains("%ab_slot")
+        assert ir.contains("store i64 %ab_tot, ptr %ab_raw, align 8")
+        assert ir.contains("%ab_new = getelementptr inbounds i8, ptr %ab_raw, i64 64")
         assert ir.contains("store i64 0, ptr %ab_tail, align 8") && ir.contains("store i64 0, ptr %ab_tail8, align 8")
         ir_judge(cc, "entry_arena", ir)?
+
+        let lazy_ir = program_entry_arena_probe(false)?
+        assert !lazy_ir.contains("declare i64 @mmap(") && lazy_ir.contains("call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)")
+        ir_judge(cc, "entry_arena_lazy_linux", lazy_ir)?
+
+        let w = test_program_entry_wire(TestProgCfg { ret: EntryReturn.ExitCode, arena: EntryArena.Used, process: EntryProcess.Used, flush: TestToggle.Off, trap: TestToggle.Off, caller_site: EntryCallerSite.Off })
+        let es = fixture_fn_syms(w.module, 1)?
+        let mac_ir = unit_entry_ir_tracked(EntryIrSpec {
+            target: "aarch64-apple-darwin", rt_decls: runtime_decls(RtMode.Program), arena: EntryArena.Used, arena_pre_adopt: true, process: EntryProcess.Used,
+            buf_flush_sym: Option<UnitSym>.None, const_trap: Option<EntryConstTrap>.None,
+            blames: test_direct_blames(w.module)?,
+            kind: EntryIrKind.Program {
+                entry_sym: es.fn_sym.clone(), entry_blame: es.blame_sym.clone(),
+                ret: EntryProgramRet.ExitCode, caller_site: EntryCallerSite.Off,
+            },
+        })?.ir
+        assert mac_ir.contains("arena_ok:\n  %ab_new = load ptr, ptr %ab_slot, align 8\n  %ab_t16 = sub i64 %cap_v, 16")
+        assert mac_ir.contains("call void @free(ptr %ab_exit)") && !mac_ir.contains("@mmap(") && !mac_ir.contains("@munmap(")
     }
 }
 
@@ -2211,7 +2232,8 @@ test "FallibleSret records size and enforces MAX_STACK_FRAME_BYTES in entry_test
     // 2. entry_emit_main enforces MAX_STACK_FRAME_BYTES (including %ab_slot, %win_sg, overflow, bad align).
     let _ = unit_entry_ir_direct(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES, 8u64, "x86_64-unknown-linux-gnu", false)?)?
     assert entry_rejects_with(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES + 1u64, 8u64, "x86_64-unknown-linux-gnu", false)?, "stack frame size")
-    assert entry_rejects_with(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES, 8u64, "x86_64-unknown-linux-gnu", true)?, "stack frame size")
+    let _ = unit_entry_ir_direct(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES, 8u64, "x86_64-unknown-linux-gnu", true)?)?
+    assert entry_rejects_with(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES, 8u64, "aarch64-apple-darwin", true)?, "stack frame size")
     let _ = unit_entry_ir_direct(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES - 4u64, 4u64, "x86_64-pc-windows-msvc", false)?)?
     assert entry_rejects_with(entry_sret_prog_spec(MAX_STACK_FRAME_BYTES, 4u64, "x86_64-pc-windows-msvc", false)?, "stack frame size")
     assert entry_rejects_with(entry_sret_prog_spec(std.u64.MAX, 8u64, "x86_64-unknown-linux-gnu", false)?, "overflow")

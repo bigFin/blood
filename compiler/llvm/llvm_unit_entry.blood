@@ -664,12 +664,16 @@ priv fn push_entry_u64_parse(mut out: str, idx: u64, pal: u64) {
     push_entry_u64_parse_body(mut out, tag, idx + 1, "%cli_slot_${tag}", next_lbl, pal)
 }
 
-/// Expects the caller's `entry:` block to hold `%ab_slot = alloca ptr, align $pal` on non-Windows
-/// targets so `TestBatch` `args_parse_*` blocks never emit a non-entry `alloca`.
+/// Expects the caller's `entry:` block to hold `%ab_slot = alloca ptr, align $pal` on targets that
+/// allocate via `posix_memalign` (neither Windows nor Linux/Android) so `TestBatch` `args_parse_*`
+/// blocks never emit a non-entry `alloca`.
 priv fn push_entry_arena_setup(mut out: str, mut traps: TrapSiteTable, oom_blame: str, target: LlvmTarget) {
     let site = intern_site(mut traps, oom_blame, Option.Some(0), target)
     if target_is_windows(target) {
         out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %cap_v = load i64, ptr @__blood_arena_cap, align 8\n  %has_cap = icmp uge i64 %cap_v, ${std.rt.ARENA_TAIL_BYTES}\n  br i1 %has_cap, label %arena_alloc, label %arena_done\narena_alloc:\n  %ab_new = call ptr @_aligned_malloc(i64 %cap_v, i64 64)\n  %ma_ok = icmp ne ptr %ab_new, null\n  br i1 %ma_ok, label %arena_ok, label %arena_fail\narena_fail:\n  call void @__blood_trap_arena_out_of_memory(ptr $site) #1\n  unreachable\narena_ok:\n  %ab_t16 = sub i64 %cap_v, 16\n  %ab_tail = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t16\n  store i64 0, ptr %ab_tail, align 8\n  %ab_t8 = sub i64 %cap_v, 8\n  %ab_tail8 = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t8\n  store i64 0, ptr %ab_tail8, align 8\n  store ptr %ab_new, ptr %ab_base_p, align 8\n  store i64 0, ptr %ab_wm_p, align 8\n  br label %arena_done\narena_done:\n")
+    } else if target_uses_mmap_arena(target) {
+        let max_cap: u64 = std.u64.MAX - ARENA_MMAP_HDR_BYTES
+        out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %cap_v = load i64, ptr @__blood_arena_cap, align 8\n  %has_cap = icmp uge i64 %cap_v, ${std.rt.ARENA_TAIL_BYTES}\n  br i1 %has_cap, label %arena_alloc, label %arena_done\narena_alloc:\n  %ab_ovf = icmp ugt i64 %cap_v, ${max_cap}\n  br i1 %ab_ovf, label %arena_fail, label %arena_map\narena_map:\n  %ab_tot = add nuw i64 %cap_v, ${ARENA_MMAP_HDR_BYTES}\n  %ab_raw_i = call i64 @mmap(i64 0, i64 %ab_tot, i32 ${ARENA_MMAP_PROT_RW}, i32 ${ARENA_MMAP_FLAGS_LINUX}, i32 -1, i64 0)\n  %ma_bad_hi = icmp eq i64 %ab_raw_i, -1\n  %ma_bad_lo = icmp eq i64 %ab_raw_i, 0\n  %ma_bad = or i1 %ma_bad_hi, %ma_bad_lo\n  br i1 %ma_bad, label %arena_fail, label %arena_ok\narena_fail:\n  call void @__blood_trap_arena_out_of_memory(ptr $site) #1\n  unreachable\narena_ok:\n  %ab_raw = inttoptr i64 %ab_raw_i to ptr\n  store i64 %ab_tot, ptr %ab_raw, align 8\n  %ab_new = getelementptr inbounds i8, ptr %ab_raw, i64 ${ARENA_MMAP_HDR_BYTES}\n  %ab_t16 = sub i64 %cap_v, 16\n  %ab_tail = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t16\n  store i64 0, ptr %ab_tail, align 8\n  %ab_t8 = sub i64 %cap_v, 8\n  %ab_tail8 = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t8\n  store i64 0, ptr %ab_tail8, align 8\n  store ptr %ab_new, ptr %ab_base_p, align 8\n  store i64 0, ptr %ab_wm_p, align 8\n  br label %arena_done\narena_done:\n")
     } else {
         let pal = ptr_bytes(target_ptr_width(target))
         let pm_call: str = if pal == 4 {
@@ -691,11 +695,11 @@ priv fn push_entry_main_tail(mut out: str, ec: str, arena: EntryArena, arena_sym
     out.push("  %fl = call i32 @fflush(ptr null)\n")
     if arena is EntryArena.Used {
         let pal = ptr_bytes(target_ptr_width(target))
-        let free_fn: str = if target_is_windows(target) { "@_aligned_free" } else { "@free" }
+        let free_ir: str = arena_block_free_ir("%ab_exit", target)
         out.push("  %ab_exit_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_exit = load ptr, ptr %ab_exit_p, align $pal\n  %ab_owned = icmp ne ptr %ab_exit, null\n  br i1 %ab_owned, label %arena_owned, label %arena_exit_done\narena_owned:\n")
         out.push("  call void @__blood_arena_restore(i64 0)\n")
         if arena_sym is Option.Some(a) { out.push("  call fastcc i8 ${a.raw}()\n") }
-        out.push("  store ptr null, ptr %ab_exit_p, align $pal\n  call void ${free_fn}(ptr %ab_exit)\n  br label %arena_exit_done\narena_exit_done:\n")
+        out.push("  store ptr null, ptr %ab_exit_p, align $pal\n${free_ir}  br label %arena_exit_done\narena_exit_done:\n")
     }
     if buf_flush is Option.Some(bf) {
         out.push("  call fastcc i8 ${bf.raw}()\n")
@@ -834,7 +838,7 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
         out.push("  %win_em = call i32 @SetErrorMode(i32 3)\n  store i32 32768, ptr %win_sg, align 4\n  %win_sgr = call i32 @SetThreadStackGuarantee(ptr nonnull %win_sg)\n  %win_m0 = call i32 @_setmode(i32 0, i32 32768)\n  %win_m1 = call i32 @_setmode(i32 1, i32 32768)\n  %win_m2 = call i32 @_setmode(i32 2, i32 32768)\n")
     }
     let pal = ptr_bytes(target_ptr_width(target))
-    if !win && spec.arena is EntryArena.Used && spec.arena_pre_adopt {
+    if !win && !target_uses_mmap_arena(target) && spec.arena is EntryArena.Used && spec.arena_pre_adopt {
         fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "program entry")?
         out.push("  %ab_slot = alloca ptr, align $pal\n")
     }
@@ -1064,6 +1068,10 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
             "_aligned_malloc", "_aligned_free", "_dup2", "_setmode",
             "GetStdHandle", "SetStdHandle", "SetErrorMode", "SetThreadStackGuarantee", "snprintf",
         ], target_ptr_width(target))
+    }
+    if target_uses_mmap_arena(target) && spec.arena is EntryArena.Used {
+        let arena_syms: Vec<str> = if spec.arena_pre_adopt { ["mmap", "munmap"] } else { ["munmap"] }
+        push_c_decls_for(mut decls, arena_syms, target_ptr_width(target))
     }
     if target is LlvmTarget.Wasm32Wasi {
         decls.push(c_decl("__wasi_proc_exit", "declare void @__wasi_proc_exit(i32) noreturn nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\""))

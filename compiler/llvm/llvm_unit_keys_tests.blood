@@ -1029,12 +1029,12 @@ test "an @export from a unit with no arena_alloc frees overflow via arena_releas
     assert !ir.contains("chain_loop") && !ir.contains("spare_loop")
     assert ir.contains("call fastcc i8 @probe_arena_release()")
     write_arena_foreign_exit(mut ir, "internal ", 8, LlvmTarget.X86_64Linux, Option<UnitSym>.None)
-    ir.push("declare i32 @posix_memalign(ptr, i64, i64)\ndeclare void @free(ptr)\ndeclare void @c_on_arena_release(ptr)\n")
+    ir.push("declare i64 @mmap(i64, i64, i32, i32, i32, i64)\ndeclare i32 @munmap(i64, i64)\ndeclare void @c_on_arena_release(ptr)\n")
     ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare hidden void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\n")
     ir.push("define internal fastcc i8 @probe_arena_release() #0 {\nentry:\n  %bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %b = load ptr, ptr %bp, align 8\n  call void @c_on_arena_release(ptr %b)\n  ret i8 0\n}\n")
     ir.push("define internal void @__blood_arena_restore(i64 %wm) #0 {\nentry:\n  store i64 %wm, ptr @__blood_arena_wm, align 8\n  ret void\n}\n")
     ir.push("define internal void @__blood_export_enter(ptr %f, ptr %o, i64 %w) #0 {\nentry:\n  ret void\n}\ndefine internal void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n")
-    ir.push("define internal fastcc i64 @probe_impl() #0 {\nentry:\n  %bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %cap = load i64, ptr @__blood_arena_cap, align 8\n  %bs = alloca ptr, align 8\n  %rc = call i32 @posix_memalign(ptr nonnull %bs, i64 64, i64 %cap)\n  %b = load ptr, ptr %bs, align 8\n  store ptr %b, ptr %bp, align 8\n  store ptr %b, ptr @g_base, align 8\n  ret i64 7\n}\n\n")
+    ir.push("define internal fastcc i64 @probe_impl() #0 {\nentry:\n  %bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %cap = load i64, ptr @__blood_arena_cap, align 8\n  %tot = add i64 %cap, 64\n  %ri = call i64 @mmap(i64 0, i64 %tot, i32 3, i32 34, i32 -1, i64 0)\n  %raw = inttoptr i64 %ri to ptr\n  store i64 %tot, ptr %raw, align 8\n  %b = getelementptr inbounds i8, ptr %raw, i64 64\n  store ptr %b, ptr %bp, align 8\n  store ptr %b, ptr @g_base, align 8\n  ret i64 7\n}\n\n")
     ir.push(wrapper)
     ir.push(UNIT_ATTRS)
     provide { std.os.Libc } {
@@ -1047,10 +1047,10 @@ test "an @export from a unit with no arena_alloc frees overflow via arena_releas
             let h = "#include <stdint.h>\n#include <stdlib.h>\n#include <unistd.h>\n"
             h.push("extern void *g_base;\nextern uint64_t probe(void);\n")
             h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
-            h.push("static void *g_freed[64];\nstatic int g_nfreed, g_releases, g_released_before_free;\nstatic void *g_release_base;\n")
+            h.push("static void *g_freed[64];\nstatic size_t g_freed_len[64];\nstatic int g_nfreed, g_releases, g_released_before_free;\nstatic void *g_release_base;\n")
             h.push("void c_on_arena_release(void *b) { g_releases++; g_release_base = b; if (g_nfreed == 0) g_released_before_free = 1; }\n")
-            h.push("void free(void *p) { if (g_nfreed < 64) g_freed[g_nfreed++] = p; }\n")
-            h.push("int main(void) {\n  g_nfreed = 0;\n  if (probe() != 7) return 1;\n  if (g_releases != 1 || g_release_base != g_base || !g_released_before_free) return 2;\n  if (g_nfreed != 1 || g_freed[0] != g_base) return 4;\n  return 0;\n}\n")
+            h.push("int munmap(void *p, size_t len) { if (g_nfreed < 64) { g_freed[g_nfreed] = (char *)p + 64; g_freed_len[g_nfreed] = len; g_nfreed++; } return 0; }\n")
+            h.push("int main(void) {\n  g_nfreed = 0;\n  if (probe() != 7) return 1;\n  if (g_releases != 1 || g_release_base != g_base || !g_released_before_free) return 2;\n  if (g_nfreed != 1 || g_freed[0] != g_base || g_freed_len[0] != 4096 + 64) return 4;\n  return 0;\n}\n")
             shard_test_write("$dir/h.c", h)?
             let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/h.c\" \"$$1/x.ll\" -o \"$$1/run\" && \"$$1/run\" && echo OK", "sh", dir.clone()])?
             assert out.contains("OK")
