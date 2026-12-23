@@ -36,7 +36,7 @@ priv const CT_MAP: u8 = 11
 priv const CT_STRUCT: u8 = 12
 priv const CT_UUID: u8 = 13
 
-/// Typed errors returned by `parquet` on malformed files or unsupported features.
+/// Typed errors for malformed inputs, unsupported features, and size limits.
 @derive(Eq, Show)
 pub enum Error {
     InvalidMagic,
