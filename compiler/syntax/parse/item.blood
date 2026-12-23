@@ -3,12 +3,19 @@ namespace blood;
 priv fn item_field(mut c: ParseCursor, mut tree: Surface) -> SurfaceField fails { Rejected } {
     let lo = peek_lo(c)
     let attrs = parse_attrs(mut c, mut tree)?
-    let private = parse_vis(mut c)? is Vis.Private
+    let (vis, vis_span) = parse_vis(mut c)?
+    let private = vis is .Private
     let name = parse_ident(mut c)?
-    expect_punct(mut c, Punct.Colon)?;
+    expect_punct(mut c, .Colon)?
     let ty = parse_type(mut c, mut tree)?
-    let default: Option<SurfaceExprId> = if eat_punct(mut c, Punct.Assign) { Option.Some(parse_expr(mut c, mut tree)?) } else { Option.None }
-    SurfaceField { name, ty, default, span: parsed_span(c, lo), attrs, private }
+    let default: Option<SurfaceExprId> = if eat_punct(mut c, .Assign) {
+        .Some(parse_expr(mut c, mut tree)?)
+    } else {
+        .None
+    }
+    SurfaceField {
+        name, ty, default, span: parsed_span(c, lo), attrs, private, vis, vis_span: .Some(vis_span),
+    }
 }
 
 /// A struct's or variant's fields: each name once, the second spelling refused where the
@@ -54,7 +61,8 @@ priv fn item_enum(mut c: ParseCursor, mut tree: Surface) -> SurfaceItemKind fail
         if eat_punct(mut c, Punct.RBrace) { break () };
         let lo = peek_lo(c)
         let attrs = parse_attrs(mut c, mut tree)?
-        let private = parse_vis(mut c)? is Vis.Private
+        let (vis, vis_span) = parse_vis(mut c)?
+        let private = vis is .Private
         let name_lo = peek_lo(c)
         let name = parse_ident(mut c)?
         if name_seen_take(mut seen, name, lo) is Option.Some(prior) {
@@ -62,7 +70,9 @@ priv fn item_enum(mut c: ParseCursor, mut tree: Surface) -> SurfaceItemKind fail
         }
         let fields: Vec<SurfaceField> = if at_punct(c, Punct.LBrace) { item_fields(mut c, mut tree)? }
             else if at_punct(c, Punct.LParen) { item_positional_fields(mut c, mut tree)? } else { Vec.new() }
-        variants.push(SurfaceVariant { name, fields, span: parsed_span(c, lo), attrs, private });
+        variants.push(SurfaceVariant {
+            name, fields, span: parsed_span(c, lo), attrs, private, vis, vis_span: .Some(vis_span),
+        })
         parse_sep(mut c, Punct.RBrace, "comma, newline")?;
         continue
     };
@@ -485,8 +495,8 @@ priv fn item_members_rest(mut c: ParseCursor, mut tree: Surface, owner: ItemOwne
         let lo = peek_lo(c)
         let raw_attrs = parse_attrs(mut c, mut tree)?
         let objc_attr = if owner is ItemOwner.Extern { parse_objc_extern_attr(tree, raw_attrs)? } else { ObjcExternAttr { binding: Option.None, rest: raw_attrs } }
-        let private_item = parse_vis(mut c)? is Vis.Private
-        expect_kw(mut c, Keyword.Fn)?;
+        let (vis, vis_span) = parse_vis(mut c)?
+        expect_kw(mut c, .Fn)?
         let name_lo = peek_lo(c)
         let name = if owner is ItemOwner.Extern { parse_ident(mut c)? } else { parse_type_path(mut c)? }
         let name_span = parsed_span(c, name_lo)
@@ -495,8 +505,10 @@ priv fn item_members_rest(mut c: ParseCursor, mut tree: Surface, owner: ItemOwne
             fail parse_gap(name_span.lo, "duplicate member `${item.name}`, first declared at byte ${prior_lo}")
         }
         item.name_span = name_span
-        item.private_item = private_item;
-        item.attrs = objc_attr.rest;
+        item.private_item = vis is .Private
+        item.vis = vis
+        item.vis_span = .Some(vis_span)
+        item.attrs = objc_attr.rest
         members.push(Ordinal.of(tree.members.len()));
         tree.members.push(item)
     };

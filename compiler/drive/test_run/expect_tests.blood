@@ -469,3 +469,70 @@ test "expect_strip_markers unwraps native fail_msg lines without stopping early 
     let nested_end_raw = "pre\n\"\\x1eBLOOD_FAIL_MSG_V1\\x1ffirst \\x1e\" != \"\"\nsecond line\\x1e\" != \"\"\npost\n"
     assert expect_strip_markers(nested_end_raw) == "pre\nfirst \\x1e\" != \"\"\nsecond line\npost\n"
 }
+
+test "expect_update_file_posix_hooked reconciles ambiguous renameat and surfaces close errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-expect-eio")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let orig = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"old\")\n}\n"
+        let want = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"new\")\n}\n"
+        let pinned: Map<str, blood_core.ContentDigest> = Map.new()
+        pinned.insert("t.blood", blood.query.as_digest(blood.ingest.source_digest(orig)))
+        let sealed: Option<Map<str, blood_core.ContentDigest>> = .Some(move pinned)
+        let edits: Vec<ExpectRecord> = [ExpectRecord { file: "t.blood", line: 3, got: "new" }]
+
+        // 1. `EIO` after rename actually installed `want`: reported as Published with warning.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        let r_after = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_after is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("wrote t.blood")
+            && sync_warning.contains("rename reported an error")
+        assert b2b_read(root, "t.blood") == want
+
+        // 2. `EIO` without rename (original intact): reported as Skipped.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailWithoutRename { code: std.os.EIO }, "", .None)
+        let r_orig = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_orig is .Skipped { warnings }
+            && warnings.len() == 1
+            && warnings[0].contains("expect update skipped t.blood")
+        assert b2b_read(root, "t.blood") == orig
+
+        // 3. `EIO` with concurrent swap (neither staged nor original id): reported as Uncertain.
+        let ext = "namespace app;\ntest \"t\" {\n    std.test.expect(x, \"ext\")\n}\n"
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            0,
+            .FailWithoutRename { code: std.os.EIO },
+            "$root/t.blood",
+            .Some(ext.clone()),
+        )
+        let r_unc = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_unc is .Uncertain { warnings }
+            && warnings.len() == 1
+            && warnings[0].contains("expect update uncertain t.blood")
+        assert b2b_read(root, "t.blood") == ext
+
+        // 4. Delayed `close` error on successful publish surfaces a warning instead of hiding it.
+        b2b_put(root, "t.blood", orig)
+        StageHookGate.reset()
+        StageHookGate.arm_close(0, std.os.EIO)
+        let r_close = provide { TestCheckoutStageHook } {
+            expect_update_file_posix_hooked(root, "t.blood", edits, sealed)
+        }
+        assert r_close is .Published { updated: 1, sync_warning, .. }
+            && sync_warning.contains("closing temp file failed")
+        assert b2b_read(root, "t.blood") == want
+    }
+}

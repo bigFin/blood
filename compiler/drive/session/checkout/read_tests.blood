@@ -1961,14 +1961,15 @@ test "checkout read enforces max_bytes with System and Mem parity including file
         assert ing_read_checkout(mut sys, root, "nine.blood", "$root/nine.blood", cap8)? is CheckoutRead.Refused { why } && why == "is larger than 8 bytes"
         assert ing_read_checkout(mut mem, root, "nine.blood", "$root/nine.blood", cap8)? is CheckoutRead.Refused { why } && why == "is larger than 8 bytes"
 
-        // (b) > 16 MiB parity across ing_read_checkout, qv2_read, and lint_fix_write/lint_fix_current.
+        // (b) > 16 MiB parity across ing_read_checkout, qv2_read, read_checkout_snapshot,
+        //     commit_file_edits_hooked, and k2_replace_regular_file.
         let exact_16m = "a"
         for _ in 0..24 { exact_16m = "${exact_16m}${exact_16m}" }
         let big = "${exact_16m}a"
         let big_len = big.len()
         assert big_len == 16_777_217u64
         checkout_test_put(mut sys, "$root/big.blood", "keep")?
-        assert lint_fix_write("$root/big.blood", big)
+        assert k2_replace_regular_file("$root/big.blood", big)
         checkout_test_put(mut mem, "$root/big.blood", big)?
         assert ing_read_checkout(mut sys, root, "big.blood", "$root/big.blood", rt_cap_16m())? is CheckoutRead.Refused { why } && why == "is larger than 16 MiB"
         assert ing_read_checkout(mut mem, root, "big.blood", "$root/big.blood", rt_cap_16m())? is CheckoutRead.Refused { why } && why == "is larger than 16 MiB"
@@ -1988,11 +1989,25 @@ test "checkout read enforces max_bytes with System and Mem parity including file
             Result.Ok { value } => assert value.len() == big_len
             Result.Err { .. } => assert false
         }
-        match lint_fix_current(mut sys, root, "big.blood") {
-            Option.Some(text) => assert text.len() == big_len
-            Option.None => assert false
+        match read_checkout_text(mut sys, root, "big.blood") {
+            .Some(text) => assert text.len() == big_len
+            .None => assert false
         }
-        assert lint_fix_current(mut mem, root, "big.blood") is Option.Some(mtxt) && mtxt.len() == 16_777_217u64
+        assert read_checkout_text(mut mem, root, "big.blood") is .Some(mtxt) && mtxt.len() == 16_777_217
+        assert read_checkout_snapshot(mut sys, root, "big.blood") is .Ready { snap: ssnap }
+            && ssnap.text.len() == big_len
+            && (std.os.target() is .Windows | .Wasm || ssnap.identity is .Some(_))
+        assert read_checkout_snapshot(mut mem, root, "big.blood") is .Ready { snap: msnap }
+            && msnap.text.len() == big_len
+        checkout_test_put(mut sys, "$root/big-commit.blood", "seed")?
+        let committed_big = provide { NoFileReplaceHook } {
+            commit_file_edits_hooked(mut sys, root, [
+                FileEditPlan { path: "big-commit.blood", base: "seed", next: big },
+            ], ".blood-lint")
+        }
+        assert committed_big is .Applied { committed } && committed.len() == 1
+        assert read_checkout_snapshot(mut sys, root, "big-commit.blood") is .Ready { snap: csnap }
+            && csnap.text.len() == big_len
     }
 }
 

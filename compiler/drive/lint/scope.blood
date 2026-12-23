@@ -43,16 +43,14 @@ struct LintMember {
 /// One machine-applicable lint fix, in file byte offsets. `symbol` is the finding's store key;
 /// `label` is the declared name a person reads. `rule` and `expr` identify the originating finding
 /// (`None` on legacy header edits constructed without a rule).
-struct LintFixEdit {
-    path: str
-    symbol: str
-    label: str
-    lo: u64
-    hi: u64
-    before: str
-    after: str
-    rule: Option<blood.lint.RuleId> = Option<blood.lint.RuleId>.None
-    expr: Option<u32> = Option<u32>.None
+priv struct LintFixEdit {
+    priv path: str
+    priv symbol: str
+    priv label: str
+    priv edit: blood.rewrite.SpanEdit
+    priv before: str
+    priv rule: Option<blood.lint.RuleId> = .None
+    priv expr: Option<u32> = .None
 }
 
 /// One definition an `unmarked_copy` finding asks to mark, by its declared identity: the fix

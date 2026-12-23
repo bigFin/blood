@@ -258,6 +258,13 @@ pub fn is_test_file_path(path: str) -> bool {
         || rel.contains("/tests/")
 }
 
+/// Whether a single path segment starts with `.` (hidden directory or dotfile skipped by package
+/// discovery and confined checkout edits).
+@inline
+pub fn is_dot_segment(seg: str) -> bool {
+    seg.starts_with(".")
+}
+
 /// Whether checkout-relative `path` is always a manifest data file rather than a module:
 /// `workspace.blood` at the checkout root, or `package.blood` at any directory depth (package root
 /// or nested sub-package boundary). A source file named `workspace.blood` inside a package or
@@ -1324,7 +1331,7 @@ priv fn pkg_expand_with_wildcards(mut disk: Disk, root: str, member: str, mut wi
             local_wildcards.push(cur.clone())
             let names = disk_entries(mut disk, join_root_rel(root, cur))
             for nm in names {
-                if nm.starts_with(".") { continue }
+                if is_dot_segment(nm) { continue }
                 let dir: str = if cur == "" { nm.clone() } else { "$cur/$nm" }
                 match pkg_disk_kind(mut disk, join_root_rel(root, dir)) {
                     .Some(kind) => {
@@ -1360,7 +1367,7 @@ priv fn pkg_expand_with_wildcards(mut disk: Disk, root: str, member: str, mut wi
         let at = join_root_rel(root, parent)
         let names = disk_entries(mut disk, at)
         for nm in names {
-            if nm.starts_with(".") { continue }
+            if is_dot_segment(nm) { continue }
             let dir: str = if parent == "" { nm.clone() } else { "$parent/$nm" }
             match pkg_disk_kind(mut disk, join_root_rel(root, dir)) {
                 .Some(kind) => {
@@ -1539,7 +1546,7 @@ priv fn pkg_walk_names(
             unnameable.push(if cur == "" { leaf } else { "$cur/$leaf" })
         }
         for nm in names {
-            if nm.starts_with(".") { continue }
+            if is_dot_segment(nm) { continue }
             let child: str = if cur == "" { nm.clone() } else { "$cur/$nm" }
             let held: Option<std.sys.FileKind> = pkg_disk_kind(mut disk, join_root_rel(root, child))
             match held {
@@ -1614,7 +1621,7 @@ priv fn pkg_merge_virtual_paths(
         let segs_ok = true
         let tail_segs: Vec<str> = []
         for seg in tail.split("/") {
-            if seg == "" || seg == "." || seg == ".." || seg.starts_with(".") {
+            if seg == "" || seg == "." || seg == ".." || is_dot_segment(seg) {
                 segs_ok = false
                 break
             }

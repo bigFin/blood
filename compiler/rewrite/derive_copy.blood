@@ -1,14 +1,6 @@
 /// Declaration-header `@derive(Copy)` insertion used by `lint --fix`.
 namespace blood.rewrite;
 
-/// One exact byte-range replacement inside a definition's source text.
-@derive(Eq)
-pub struct SpanEdit {
-    lo: u64
-    hi: u64
-    after: str
-}
-
 /// Outcome of inspecting and editing one declaration header.
 pub enum HeaderEditStatus {
     Changed { edit: SpanEdit }

@@ -156,7 +156,7 @@ test "K2 two-phase wired lint falls back for cross-package callers, local test-o
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 1, c: 8, d: 62 }, "")?
         // 1. Cross-package production caller: Phase 1 cannot settle -> Phase 2 sees `other.main` calls it -> 0 findings, no fallback retry hook.
         provide { LswHookStore } {
-            provide { LswHook } {
+            provide { LswHook, NoFileReplaceHook } {
                 LswHookCtl.reset()
                 let prof = blood.drive_core.RunProfile.with_sink(.Off)
                 let lib = QueryStd {}

@@ -638,23 +638,6 @@ pub fn expect_rewrite_source(file: str, src: str, edits: Vec<ExpectRecord>) -> E
     ExpectRewrite { text: out, updated, warnings }
 }
 
-priv fn expect_no_symlink_under(root: str, rel: str) -> bool needs { std.sys.Fs } {
-    let parts = rel.split("/")
-    let cur = if root == "" || root == "." { "" } else { root.clone() }
-    let last = parts.len()
-    if last == 0u64 { return false }
-    for i in 0u64..last {
-        cur = if cur == "" { parts[i].clone() } else { "${cur}/${parts[i]}" }
-        let st = match (try std.sys.Fs.lstat(cur)) {
-            Result.Ok(v) => v
-            Result.Err { .. } => return false
-        }
-        let ok = if i + 1u64 == last { st.kind is std.sys.FileKind.File } else { st.kind is std.sys.FileKind.Dir }
-        if !ok { return false }
-    }
-    true
-}
-
 priv fn expect_read_file_text(mut disk: blood.drive_core.Disk, root: str, rel: str) -> Result<str, str> needs { std.os.Libc } {
     let full = cli_disk_for_rel(root, rel)
     let read = try { ing_read_checkout(mut disk, root, rel, full, Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? } catch {
@@ -760,6 +743,7 @@ pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) 
 priv enum ExpectFileOutcome {
     Unchanged { warnings: Vec<str>, updated: u64 }
     Skipped { warnings: Vec<str> }
+    Uncertain { warnings: Vec<str> }
     Published { warnings: Vec<str>, updated: u64, sync_warning: str }
 }
 
@@ -769,6 +753,17 @@ priv fn expect_update_file_posix(
     edits: Vec<ExpectRecord>,
     sealed_files: Option<Map<str, blood_core.ContentDigest>>,
 ) -> ExpectFileOutcome needs { std.os.Libc, std.sys.Fs } {
+    provide { NoCheckoutStageHook } {
+        expect_update_file_posix_hooked(root, rel, edits, sealed_files)
+    }
+}
+
+priv fn expect_update_file_posix_hooked(
+    root: str,
+    rel: str,
+    edits: Vec<ExpectRecord>,
+    sealed_files: Option<Map<str, blood_core.ContentDigest>>,
+) -> ExpectFileOutcome needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
     let parts = rel.split("/")
     if parts.len() == 0u64 {
         return ExpectFileOutcome.Skipped { warnings: ["expect update skipped ${rel}: empty path"] }
@@ -789,23 +784,58 @@ priv fn expect_update_file_posix(
     let rw = expect_rewrite_source(rel, orig.text, edits)
     if rw.updated == 0u64 { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: 0u64 } }
     if rw.text == orig.text { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
+    let orig_id = orig.identity()
+    let orig_text = orig.text.clone()
     let writer = CheckedCheckoutWriter { temp_prefix: ".blood-expect" }
-    match writer.replace_at(parent, base, orig, rw.text) {
-        CheckoutReplaceOutcome.Published { sync_errno: .None } => {
-            ExpectFileOutcome.Published { warnings: rw.warnings, updated: rw.updated, sync_warning: "" }
+    match move checkout_replace_at_pinned(writer, parent, base, orig, rw.text) {
+        .Published { sync_errno, pin, .. } => {
+            let close_errno = checkout_close_pin(move pin)
+            let sync_warning = match (sync_errno, close_errno) {
+                (.None, .None) => ""
+                (.Some(code), .None) => {
+                    "expect update warning: wrote ${rel}, but parent directory fsync failed (errno ${code})"
+                }
+                (.None, .Some(code)) => {
+                    "expect update warning: wrote ${rel}, but closing temp file failed (errno ${code})"
+                }
+                (.Some(sc), .Some(cc)) => {
+                    "expect update warning: wrote ${rel}, but fsync (errno ${sc}) and close (errno ${cc}) failed"
+                }
+            }
+            .Published { warnings: rw.warnings, updated: rw.updated, sync_warning }
         }
-        CheckoutReplaceOutcome.Published { sync_errno: .Some(code) } => {
-            ExpectFileOutcome.Published { warnings: rw.warnings, updated: rw.updated, sync_warning: "expect update warning: wrote ${rel}, but parent directory fsync failed (errno ${code})" }
-        }
-        CheckoutReplaceOutcome.Stale => {
+        .Stale => {
             let warnings = rw.warnings
             warnings.push("expect update skipped ${rel}: modified on disk during test run; re-run")
-            ExpectFileOutcome.Skipped { warnings }
+            .Skipped { warnings }
         }
-        CheckoutReplaceOutcome.Failed { why } => {
+        .Failed { why } => {
             let warnings = rw.warnings
             warnings.push("expect update skipped ${rel}: ${why}")
-            ExpectFileOutcome.Skipped { warnings }
+            .Skipped { warnings }
+        }
+        .RenameUncertain { why, id, pin } => {
+            let state = reconcile_uncertain_at(parent, base, orig_text, rw.text, id, orig_id)
+            std.os.close_quiet(move pin)
+            match state {
+                .Ours => .Published {
+                    warnings: rw.warnings,
+                    updated: rw.updated,
+                    sync_warning: "expect update warning: wrote ${rel}, although rename reported an error (${why})",
+                }
+                .Original => {
+                    let warnings = rw.warnings
+                    warnings.push("expect update skipped ${rel}: ${why}")
+                    .Skipped { warnings }
+                }
+                .Other => {
+                    let warnings = rw.warnings
+                    let note = "expect update uncertain ${rel}: ${why}; "
+                    note.push("file may have been replaced, inspect before re-running")
+                    warnings.push(note)
+                    .Uncertain { warnings }
+                }
+            }
         }
     }
 }
@@ -828,7 +858,7 @@ priv fn expect_update_file_fallback(
     if rw.updated == 0u64 { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: 0u64 } }
     if rw.text == orig { return ExpectFileOutcome.Unchanged { warnings: rw.warnings, updated: rw.updated } }
     let full = cli_disk_for_rel(root, rel)
-    if !expect_no_symlink_under(root, rel) || !k2_replace_regular_file(full, rw.text) {
+    if !checkout_no_symlink_under(root, rel) || !k2_replace_regular_file(full, rw.text) {
         let warnings = rw.warnings
         warnings.push("expect update skipped ${rel}: refused to write (not a writable regular file or symlink in path)")
         return ExpectFileOutcome.Skipped { warnings }
@@ -879,6 +909,7 @@ pub fn k2_apply_expect_updates(
     let total_updated: u64 = 0u64
     let written: Vec<str> = []
     let durability_warnings: Vec<str> = []
+    let uncertain_warnings: Vec<str> = []
     for rel in file_order {
         let edits = by_file.get_cloned(rel) ?? []
         let outcome = if use_dirfd {
@@ -887,14 +918,17 @@ pub fn k2_apply_expect_updates(
             expect_update_file_fallback(mut disk, root, rel, edits, sealed_files)
         }
         match outcome {
-            ExpectFileOutcome.Unchanged { warnings, updated } => {
+            .Unchanged { warnings, updated } => {
                 for w in warnings { all_warnings.push(w.clone()) }
                 total_updated += updated
             }
-            ExpectFileOutcome.Skipped { warnings } => {
+            .Skipped { warnings } => {
                 for w in warnings { all_warnings.push(w.clone()) }
             }
-            ExpectFileOutcome.Published { warnings, updated, sync_warning: dir_warn } => {
+            .Uncertain { warnings } => {
+                for w in warnings { uncertain_warnings.push(w.clone()) }
+            }
+            .Published { warnings, updated, sync_warning: dir_warn } => {
                 for w in warnings { all_warnings.push(w.clone()) }
                 total_updated += updated
                 written.push(rel.clone())
@@ -917,19 +951,33 @@ pub fn k2_apply_expect_updates(
         }
     }
     for w in all_warnings { receipt.expect_notes.push(w.clone()) }
+    for w in uncertain_warnings { receipt.expect_notes.push(w.clone()) }
     for w in durability_warnings { receipt.expect_notes.push(w.clone()) }
     let has_sync_warning = sync_warning != ""
     if has_sync_warning { receipt.expect_notes.push(move sync_warning) }
     let summary = "updated ${total_updated} expect snapshot(s) in ${written.len()} file(s)"
-    if all_warnings.len() > 0u64 { summary.push(", ${all_warnings.len()} skipped") }
-    if total_updated > 0u64 && all_warnings.len() == 0u64 && durability_warnings.len() == 0u64 && !has_sync_warning && harvested.any_failed && harvested.all_failed_expect_only {
+    if all_warnings.len() > 0 { summary.push(", ${all_warnings.len()} skipped") }
+    if uncertain_warnings.len() > 0 { summary.push(", ${uncertain_warnings.len()} uncertain") }
+    if total_updated > 0
+        && all_warnings.len() == 0
+        && uncertain_warnings.len() == 0
+        && durability_warnings.len() == 0
+        && !has_sync_warning
+        && harvested.any_failed
+        && harvested.all_failed_expect_only
+    {
         summary.push(" (all failing tests were expect-only updates; re-run to verify)")
     }
     receipt.expect_notes.push(summary)
-    if receipt.ok && all_warnings.len() > 0u64 {
-        receipt.refusals.push(K2Notice { name: "expect-update", why: "${all_warnings.len()} expect site(s) could not be updated" })
+    if receipt.ok && (all_warnings.len() > 0 || uncertain_warnings.len() > 0) {
+        let why = if uncertain_warnings.len() > 0 {
+            "${uncertain_warnings.len()} expect file(s) had uncertain replacement status"
+        } else {
+            "${all_warnings.len()} expect site(s) could not be updated"
+        }
+        receipt.refusals.push(K2Notice { name: "expect-update", why })
         receipt.refused = receipt.refusals.len()
         receipt.ok = false
-        receipt.exit_code = 1u8
+        receipt.exit_code = 1
     }
 }

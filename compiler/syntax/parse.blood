@@ -524,12 +524,18 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
             try {
                 let attrs = parse_attrs(mut c, mut tree)?
                 let head = peek_lo(c)
-                let private_item = parse_vis(mut c)? is Vis.Private
+                let (vis, vis_span) = parse_vis(mut c)?
                 let ownership = parse_decl_ownership(mut c)?
-                parse_item(mut c, mut tree)?;
+                parse_item(mut c, mut tree)?
                 let i = tree.items.len() - 1
-                tree.items[i].private_item = private_item; tree.items[i].attrs = attrs; tree.items[i].span.lo = lo;
-                tree.items[i].ns = current.clone(); tree.items[i].head = head; tree.items[i].ownership = ownership;
+                tree.items[i].private_item = vis is .Private
+                tree.items[i].vis = vis
+                tree.items[i].vis_span = .Some(vis_span)
+                tree.items[i].attrs = attrs
+                tree.items[i].span.lo = lo
+                tree.items[i].ns = current.clone()
+                tree.items[i].head = head
+                tree.items[i].ownership = ownership
             } catch { Rejected { diags } => fail parse_eof_unclosed(c, diags) }
             continue
         };
@@ -557,15 +563,24 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
 priv fn pub_marks_vis(c: ParseCursor) -> bool {
     at_ctx(c, ContextWord.Pub) && c.pos + 1 < c.tokens.len() && !c.tokens[c.pos + 1].newline && wordlike(c.tokens[c.pos + 1].kind)
 }
-priv fn parse_vis(mut c: ParseCursor) -> Vis fails { Rejected } {
+priv fn parse_vis(mut c: ParseCursor) -> (Vis, TextSpan) fails { Rejected } {
+    let lo = peek_lo(c)
     if pub_marks_vis(c) {
         skip_token(mut c)
-        if at_kw(c, Keyword.Priv) { fail parse_gap(peek_lo(c), "`pub` and `priv` are two visibility markers; write at most one") }
-        Vis.Public
-    } else if eat_kw(mut c, Keyword.Priv) {
-        if pub_marks_vis(c) { fail parse_gap(peek_lo(c), "`priv` and `pub` are two visibility markers; write at most one") }
-        Vis.Private
-    } else { Vis.Public }
+        let span = parsed_span(c, lo)
+        if at_kw(c, .Priv) {
+            fail parse_gap(peek_lo(c), "`pub` and `priv` are two visibility markers; write at most one")
+        }
+        (.Public, span)
+    } else if eat_kw(mut c, .Priv) {
+        let span = parsed_span(c, lo)
+        if pub_marks_vis(c) {
+            fail parse_gap(peek_lo(c), "`priv` and `pub` are two visibility markers; write at most one")
+        }
+        (.Private, span)
+    } else {
+        (.Bare, TextSpan { lo, hi: lo })
+    }
 }
 
 /// `linear struct`, `linear enum`: the word is a modifier only here, at an item's head and right

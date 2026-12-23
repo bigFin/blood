@@ -763,7 +763,7 @@ test "K2 targeted lint HostRefusal fallback bypasses verdict cache on retry and 
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 1, c: 4, d: 52 }, "")?
         let inv = b2b_inv(db, Command.Lint { targets: ["pkg/lib/"], fix: Option<Apply>.None })
         provide { LcFallbackStore } {
-            provide { LcFallbackHook } {
+            provide { LcFallbackHook, NoFileReplaceHook } {
                 // 1. Scoped prep hits HostRefusal on incomplete save; fallback retry succeeds and
                 // seals checkout A (line 4); a blank line (zero semantic edits, line 5) lands before
                 // replay. Replay must report line 5 without writing it under checkout A's cache key.
@@ -1029,7 +1029,7 @@ test "K2 warm bare lint HostRefusal fallback bypasses verdict cache and targeted
         assert b2b_check(root, db, id.clone()).code == 0u8
         let inv = b2b_inv(db, Command.Lint { targets: [], fix: Option<Apply>.None })
         provide { LcFallbackStore } {
-            provide { LcFallbackHook } {
+            provide { LcFallbackHook, NoFileReplaceHook } {
                 // 1. Warm bare lint hits HostRefusal on incomplete save; refused admission delegates to
                 // retry + replay, bypassing verdict-cache reads and writes.
                 b2b_put(root, "pkg/lib/lib.blood", broken)

@@ -1,92 +1,79 @@
 /// File commit, rollback, report rendering, and entry point for `blood lint`.
 namespace blood.drive;
 
-/// Whether `path` itself is a regular file: never a symlink, directory or missing entry.
-priv fn lint_fix_plain_file(path: str) -> bool needs { std.sys.Fs } {
-    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
-    match st {
-        Result.Ok(value) => value.kind is std.sys.FileKind.File
-        Result.Err { .. } => false
-    }
-}
-
-/// The bytes at `path` now, or none when they cannot be read as text.
-priv fn lint_fix_current(mut disk: blood.drive_core.Disk, root: str, path: str) -> Option<str> needs { std.os.Libc } {
-    let raw = match qv2_read(mut disk, root, path) { Result.Ok(value) => value, Result.Err { .. } => return Option<str>.None }
-    match qv2_text(raw, path) { Result.Ok(value) => Option.Some(value), Result.Err { .. } => Option<str>.None }
-}
-
-/// Replace a regular, writable checkout file at `full` via `k2_replace_regular_file`
-/// (`std.sys.Fs.write_os`) so existing POSIX permission bits survive commit and rollback without
-/// inheriting `find`'s 16 MiB cap.
-priv fn lint_fix_write(full: str, text: str) -> bool needs { std.sys.Fs } {
-    k2_replace_regular_file(full, text)
-}
-
 priv fn lint_k2_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     match fmt {
-        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "lint: $message\n", code: 2u8 }
-        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() }, 2u8)
+        .Tty | .Compact => blood.diag.Rendered { text: "lint: $message\n", code: 2 }
+        .Json => blood.diag.Rendered.json(
+            blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() },
+            2,
+        )
     }
 }
 
 priv fn lint_fix_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     match fmt {
-        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "lint --fix: $message\n", code: 1u8 }
-        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() }, 1u8)
+        .Tty | .Compact => blood.diag.Rendered { text: "lint --fix: $message\n", code: 1 }
+        .Json => blood.diag.Rendered.json(
+            blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() },
+            1,
+        )
     }
 }
 
-/// Why a committing `--fix` stopped mid-flight.
-enum LintFixAbort {
-    NotAFile { path: str }
-    Stale { path: str }
-    WriteFailed { path: str }
-}
-
-/// A commit stopped part-way: put back every file this fix already replaced, and name any file
-/// that could not be restored instead of reporting a clean refusal over a half-edited tree. A
-/// file replaced by a symlink/FIFO or changed after the fix wrote it is named, never opened or
-/// overwritten. When every earlier file restores cleanly, preserve the triggering error kind.
-priv fn lint_fix_rollback(mut disk: blood.drive_core.Disk, root: str, plan: LintFixPlan, written: Vec<str>, abort: LintFixAbort, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
-    lint_fix_rollback_with(mut disk, root, plan, written, Option<str>.None, abort, fmt)
-}
-
-priv fn lint_fix_rollback_with(mut disk: blood.drive_core.Disk, root: str, plan: LintFixPlan, written: Vec<str>, unverified: Option<str>, abort: LintFixAbort, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
-    let lost: Vec<str> = []
-    for path in written {
-        let full = cli_disk_for_rel(root, path)
-        if !lint_fix_plain_file(full) { lost.push(path.clone()); continue }
-        let ours = qv2_override_text(plan.overrides.view_of(), path) ?? ""
-        let now = lint_fix_current(mut disk, root, path)
-        if now != Option.Some(ours) { lost.push(path.clone()); continue }
-        if !lint_fix_plain_file(full) { lost.push(path.clone()); continue }
-        let text = qv2_override_text(plan.bases.view_of(), path) ?? ""
-        let restored = lint_fix_write(full, text)
-        if !restored {
-            // `std.sys.Fs.write_os` can fail during trailing directory sync after `rename`
-            // already published `text`. Report `path` lost only when it is not a plain file
-            // holding `text`.
-            if !lint_fix_plain_file(full) {
-                lost.push(path.clone())
-            } else {
-                let after = lint_fix_current(mut disk, root, path)
-                if after != Option.Some(text) {
-                    lost.push(path.clone())
-                }
-            }
-        }
-    }
-    if unverified is Option.Some(path) { lost.push(path.clone()) }
+/// Format a `CommitAbort` and any files left unrestored after best-effort rollback.
+priv fn lint_fix_render_abort(
+    abort: CommitAbort,
+    unrestored: Vec<str>,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
     let (kind, cause, clean_msg) = match abort {
-        LintFixAbort.NotAFile { path } => ("not_a_file", "$path is not a regular file", "$path is not a regular file; nothing was changed")
-        LintFixAbort.Stale { path } => ("stale", "$path changed under the fix", "$path changed under the fix; nothing was changed; run `blood lint` again")
-        LintFixAbort.WriteFailed { path } => ("write_failed", "cannot write $path", "cannot write $path; nothing was changed")
+        .PathDenied { path, reason } => {
+            let detail = edit_path_error_text(reason)
+            (
+                "path_denied",
+                "$path cannot be edited ($detail)",
+                "$path cannot be edited ($detail); nothing was changed",
+            )
+        }
+        .NotAFile { path } => (
+            "not_a_file",
+            "$path is not a regular file",
+            "$path is not a regular file; nothing was changed",
+        )
+        .Stale { path } => (
+            "stale",
+            "$path changed under the fix",
+            "$path changed under the fix; nothing was changed; run `blood lint` again",
+        )
+        .WriteFailed { path } => (
+            "write_failed",
+            "cannot write $path",
+            "cannot write $path; nothing was changed",
+        )
     }
-    if lost.len() != 0 {
-        return lint_fix_error("write_failed", "$cause, and could not restore ${std.text.join(lost, ", ")}; those files may hold the fixed text", fmt)
+    if unrestored.len() != 0 {
+        let joined = std.text.join(unrestored, ", ")
+        return lint_fix_error(
+            "write_failed",
+            "$cause, and could not restore $joined; those files may hold the fixed text",
+            fmt,
+        )
     }
     lint_fix_error(kind, clean_msg, fmt)
+}
+
+priv fn lint_fix_render_denied(
+    denied: [LintPathDenied],
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    if denied.len() == 1 {
+        let d = denied[0]
+        return lint_fix_render_abort(.PathDenied { path: d.path.clone(), reason: d.reason.clone() }, [], fmt)
+    }
+    let items = ["${d.path} (${edit_path_error_text(d.reason)})" for d in denied]
+    let joined = std.text.join(items, ", ")
+    lint_fix_error("path_denied", "cannot edit $joined; nothing was changed", fmt)
 }
 
 @derive(Copy)
@@ -167,20 +154,23 @@ priv fn lint_fix_build_plan(
     move edits: Vec<LintFixEdit>,
     move unmarked: Vec<str>,
     cur_overrides: Map<str, str>,
-    base_map: Map<str, str>,
+    base_map: Map<str, FileSnapshot>,
     base_order: Vec<str>,
 ) -> LintFixPlan {
-    let overrides: Vec<Qv2Override> = []
-    let bases: Vec<Qv2Override> = []
+    let changes: Vec<FileEditPlan> = []
     for p in base_order {
-        if base_map.get_cloned(p) is Option.Some(b) {
-            if cur_overrides.get_cloned(p) is Option.Some(o) {
-                bases.push(Qv2Override { path: p.clone(), text: b })
-                overrides.push(Qv2Override { path: p.clone(), text: o })
+        if base_map.get_cloned(p) is .Some(snap) {
+            if cur_overrides.get_cloned(p) is .Some(next) {
+                changes.push(FileEditPlan {
+                    path: p.clone(),
+                    base: snap.text,
+                    next,
+                    identity: snap.identity,
+                })
             }
         }
     }
-    LintFixPlan { edits, overrides, bases, unmarked }
+    LintFixPlan { edits, changes, unmarked }
 }
 
 priv struct LintFixOutcome {
@@ -223,7 +213,7 @@ priv fn lint_fix_run_passes(
     let all_edits: Vec<LintFixEdit> = []
     let all_unmarked: Vec<str> = []
     let seen_unmarked = Set.new<str>()
-    let base_map = Map.new<str, str>()
+    let base_map = Map.new<str, FileSnapshot>()
     let base_order: Vec<str> = []
     let cur_overrides = Map.new<str, str>()
     let pass0 = try {
@@ -231,15 +221,19 @@ priv fn lint_fix_run_passes(
     } catch {
         fault => return Result.Err(qv2_b2b_qfault(fault, fmt))
     }
+    if pass0.denied.len() != 0 {
+        return .Err(lint_fix_render_denied(pass0.denied.view_of(), fmt))
+    }
     if pass0.unreadable.len() != 0 {
-        return Result.Err(lint_fix_error("unreadable", "cannot read ${std.text.join(pass0.unreadable, ", ")}; nothing was changed", fmt))
+        let joined = std.text.join(pass0.unreadable, ", ")
+        return .Err(lint_fix_error("unreadable", "cannot read $joined; nothing was changed", fmt))
     }
     if pass0.stale.len() != 0 {
         return Result.Err(lint_fix_error("stale", "${std.text.join(pass0.stale, ", ")} changed since it was checked; run `blood lint` again", fmt))
     }
     let LintFixPass { edits: p0_edits, overrides: p0_overrides, unmarked: p0_unmarked, unapplied: p0_unapplied, had_deferred: p0_deferred, .. } = move pass0
     if p0_edits.len() == 0 {
-        let empty_plan = LintFixPlan { edits: [], overrides: [], bases: [], unmarked: p0_unmarked }
+        let empty_plan = LintFixPlan { edits: [], unmarked: p0_unmarked }
         let rem = lint_k2_fix_left(report, empty_plan)
         return Result.Ok(LintFixOutcome { plan: empty_plan, remaining: rem, unported: lint_unapplied_labels(move p0_unapplied) })
     }
@@ -331,6 +325,10 @@ priv fn lint_fix_run_passes(
                 return Result.Err(qv2_b2b_qfault(fault, fmt))
             }
         }
+        if next.denied.len() != 0 {
+            v.cs.close()
+            return .Err(lint_fix_render_denied(next.denied.view_of(), fmt))
+        }
         let LintFixPass { edits: n_edits, overrides: n_overrides, unmarked: n_unmarked, unapplied: n_unapplied, had_deferred: n_deferred, .. } = move next
         if n_edits.len() == 0 {
             lint_push_unique_labels(mut all_unmarked, mut seen_unmarked, move n_unmarked)
@@ -382,15 +380,27 @@ priv fn lint_render_fix(report: blood.lint.LintReport, contexts: Map<str, blood.
     let code: u8 = if remaining > 0u64 || plan.unmarked.len() != 0 { 1u8 } else { 0u8 }
     if fmt is blood.diag.RenderFormat.Json {
         let lint = blood.diag.render_lint_with_contexts(report, contexts, fmt).text
-        let text = "{\"ok\": ${if code == 0u8 { "true" } else { "false" }}, \"lint\": ${std.text.trim(lint)}, \"sites\": ${plan.edits.len()}, \"written\": ${if committed is Option.Some { "true" } else { "false" }}, \"remaining\": $remaining, \"unported\": ${unported.len()}, \"unmarked\": ${std.json.encode(plan.unmarked)}}\n"
+        let did_write = committed is .Some(files) && files.len() != 0
+        let text = "{\"ok\": ${if code == 0 { "true" } else { "false" }}, \"lint\": ${std.text.trim(lint)}, \"sites\": ${plan.edits.len()}, \"written\": ${if did_write { "true" } else { "false" }}, \"remaining\": $remaining, \"unported\": ${unported.len()}, \"unmarked\": ${std.json.encode(plan.unmarked)}}\n"
         return blood.diag.Rendered { text, code }
     }
     let out = blood.diag.render_lint_with_contexts(report, contexts, fmt).text
     out.push("lint --fix: ${plan.edits.len()} sites\n")
-    for e in plan.edits { out.push("  ${e.label}  ${e.path}\n    - ${e.before}\n    + ${e.after}\n") }
+    for e in plan.edits { out.push("  ${e.label}  ${e.path}\n    - ${e.before}\n    + ${e.edit.after}\n") }
     match committed {
-        Option.Some(files) => out.push("committed: wrote ${std.text.join(files, ", ")}\n")
-        Option.None => out.push(if plan.edits.len() == 0 { "nothing to change\n" } else { "dry run: nothing written\n" })
+        .Some(files) => if files.len() == 0 {
+            out.push("no files changed\n")
+        } else {
+            out.push("committed: wrote ${std.text.join(files, ", ")}\n")
+        }
+        .None => {
+            let msg = if plan.edits.len() == 0 {
+                "nothing to change\n"
+            } else {
+                "dry run: nothing written\n"
+            }
+            out.push(msg)
+        }
     }
     if plan.unmarked.len() != 0 { out.push("lint --fix: ${plan.unmarked.len()} declarations could not be marked: ${std.text.join(plan.unmarked, ", ")}\n") }
     if unported.len() != 0 { out.push("lint --fix: ${unported.len()} expression rewrites are not applied yet (${std.text.join(unported, ", ")})\n") }
@@ -503,11 +513,31 @@ priv fn lint_can_bare_seal(inv: CliInvocation, identity: blood.emit.BinaryIdenti
     lint_bare_seal_candidate(seal, request)
 }
 
-fn exec_lint_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt } {
-    provide { NoLintExecHook } { exec_lint_v2_hooked(inv, root, mut lib, identity, mut prof)? }
+priv fn exec_lint_v2(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt
+} {
+    provide { NoLintExecHook, NoFileReplaceHook } {
+        exec_lint_v2_hooked(inv, root, mut lib, identity, mut prof)?
+    }
 }
 
-fn exec_lint_v2_hooked(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process, LintExecHook } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt } {
+priv fn exec_lint_v2_hooked(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs {
+    std.os.Libc, std.sys.Fs, std.sys.Process, LintExecHook, FileReplaceHook
+} fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt
+} {
     let fmt = inv.format
     let .Lint { targets, fix, dead, entries } = inv.cmd.clone() else {
         return blood.diag.Rendered { text: "error: not a lint request\n", code: 2u8 }
@@ -768,54 +798,14 @@ fn exec_lint_v2_hooked(inv: CliInvocation, root: str, mut lib: QueryStd, identit
             // `--frozen` answers the snapshot: a fix it would apply is planned, never written.
             let eff: Apply = if inv.frozen { Apply.DryRun } else { apply }
             if eff is Apply.DryRun { return lint_render_fix(report, contexts, plan, remaining, unported, Option<Vec<str>>.None, fmt) }
-            // `lint_fix_write` (`k2_replace_regular_file` -> `std.sys.Fs.write_os`) keeps POSIX
-            // mode bits without inheriting `find`'s 16 MiB cap, and rejects non-regular or
-            // read-only files. Keep the `lstat` checks before any byte changes and around each
-            // read so symlinks and FIFOs still abort as `not_a_file` without being opened.
-            for base in plan.bases.view_of() {
-                if !lint_fix_plain_file(cli_disk_for_rel(root, base.path)) { return lint_fix_error("not_a_file", "${base.path} is not a regular file; nothing was changed", fmt) }
+            match commit_file_edits_hooked(mut disk, root, plan.changes.view_of(), ".blood-lint") {
+                .Applied { committed } => {
+                    lint_render_fix(
+                        report, contexts, plan, remaining, unported, .Some(committed), fmt,
+                    )
+                }
+                .Aborted { abort, unrestored } => lint_fix_render_abort(abort, unrestored, fmt)
             }
-            // Each file must still be the bytes the plan read right before it is replaced; a later
-            // file that changed rolls back the earlier ones.
-            let committed: Vec<str> = []
-            for base in plan.bases.view_of() {
-                let next = match qv2_override_text(plan.overrides.view_of(), base.path) { Option.Some(t) => t, Option.None => continue }
-                let full = cli_disk_for_rel(root, base.path)
-                if !lint_fix_plain_file(full) {
-                    return lint_fix_rollback(mut disk, root, plan, committed, LintFixAbort.NotAFile { path: base.path.clone() }, fmt)
-                }
-                let now = lint_fix_current(mut disk, root, base.path)
-                if now != Option.Some(base.text.clone()) {
-                    return lint_fix_rollback(mut disk, root, plan, committed, LintFixAbort.Stale { path: base.path.clone() }, fmt)
-                }
-                if !lint_fix_plain_file(full) {
-                    return lint_fix_rollback(mut disk, root, plan, committed, LintFixAbort.NotAFile { path: base.path.clone() }, fmt)
-                }
-                let wrote = lint_fix_write(full, next)
-                if !wrote {
-                    // `std.sys.Fs.write_os` can fail during trailing directory sync after `rename`
-                    // already published `next`. Leave `base.path` out of rollback only when it is
-                    // still a plain file holding `base.text`; if it already holds `next`, roll it
-                    // back too; otherwise leave it alone and report it unrestored rather than
-                    // claiming nothing changed.
-                    let unverified: Option<str> = Option<str>.None
-                    if !lint_fix_plain_file(full) {
-                        unverified = Option.Some(base.path.clone())
-                    } else {
-                        let after = lint_fix_current(mut disk, root, base.path)
-                        if after != Option.Some(base.text.clone()) {
-                            if after == Option.Some(next) {
-                                committed.push(base.path.clone())
-                            } else {
-                                unverified = Option.Some(base.path.clone())
-                            }
-                        }
-                    }
-                    return lint_fix_rollback_with(mut disk, root, plan, committed, unverified, LintFixAbort.WriteFailed { path: base.path.clone() }, fmt)
-                }
-                committed.push(base.path.clone())
-            }
-            lint_render_fix(report, contexts, plan, remaining, unported, Option.Some(committed), fmt)
         }
         Option.None => {
             let answer = lint_render_report(report, contexts, graph, dead, fmt)

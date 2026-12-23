@@ -160,7 +160,15 @@ test "lint target resolution picks a checkout directory ahead of an exact public
 }
 
 priv fn lft_edit(symbol: str, lo: u64, hi: u64, after: str, rule: Option<blood.lint.RuleId>, expr: Option<u32>) -> LintFixEdit {
-    LintFixEdit { path: "lib.blood", symbol: symbol.clone(), label: symbol.clone(), lo, hi, before: "", after: after.clone(), rule, expr }
+    LintFixEdit {
+        path: "lib.blood",
+        symbol: symbol.clone(),
+        label: symbol.clone(),
+        edit: blood.rewrite.SpanEdit { lo, hi, after: after.clone() },
+        before: "",
+        rule,
+        expr,
+    }
 }
 
 test "lint_select_file_edits picks innermost non-overlapping edits and rejects overlaps or invalid spans" {
@@ -170,8 +178,8 @@ test "lint_select_file_edits picks innermost non-overlapping edits and rejects o
         lft_edit("app.f", 4, 20, "OUT", .Some(.DeadProvideArena), .Some(1)),
         lft_edit("app.f", 8, 12, "IN", .Some(.RedundantSelfCopy), .Some(2)),
     ])
-    assert nested.kept.len() == 1 && nested.kept[0].lo == 8 && nested.kept[0].hi == 12
-    assert nested.deferred.len() == 1 && nested.deferred[0].lo == 4 && nested.deferred[0].hi == 20
+    assert nested.kept.len() == 1 && nested.kept[0].edit.lo == 8 && nested.kept[0].edit.hi == 12
+    assert nested.deferred.len() == 1 && nested.deferred[0].edit.lo == 4 && nested.deferred[0].edit.hi == 20
     assert nested.rejected.len() == 0
     assert lint_splice(text, nested.kept.view_of()) == "01234567INcdefghij"
 
@@ -180,8 +188,8 @@ test "lint_select_file_edits picks innermost non-overlapping edits and rejects o
         lft_edit("app.f", 6, 14, "B", .Some(.NeedlessClone), .Some(2)),
         lft_edit("app.f", 2, 10, "A", .Some(.NeedlessClone), .Some(1)),
     ])
-    assert partial.kept.len() == 1 && partial.kept[0].lo == 2 && partial.kept[0].hi == 10
-    assert partial.deferred.len() == 1 && partial.deferred[0].lo == 6 && partial.deferred[0].hi == 14
+    assert partial.kept.len() == 1 && partial.kept[0].edit.lo == 2 && partial.kept[0].edit.hi == 10
+    assert partial.deferred.len() == 1 && partial.deferred[0].edit.lo == 6 && partial.deferred[0].edit.hi == 14
 
     // Duplicate non-empty span and duplicate zero-width insertion: keep one, defer the second.
     let dup = lint_select_file_edits(text, [
@@ -206,8 +214,8 @@ test "lint_select_file_edits picks innermost non-overlapping edits and rejects o
         lft_edit("app.f", 3, 8, "WIDE", .Some(.NeedlessClone), .Some(1)),
         lft_edit("app.T", 5, 5, "INS", .Some(.UnmarkedCopy), .None),
     ])
-    assert inside.kept.len() == 1 && inside.kept[0].lo == 5 && inside.kept[0].hi == 5
-    assert inside.deferred.len() == 1 && inside.deferred[0].lo == 3 && inside.deferred[0].hi == 8
+    assert inside.kept.len() == 1 && inside.kept[0].edit.lo == 5 && inside.kept[0].edit.hi == 5
+    assert inside.deferred.len() == 1 && inside.deferred[0].edit.lo == 3 && inside.deferred[0].edit.hi == 8
 
     // Out-of-bounds, inverted, and mid-UTF-8 offsets are rejected (never deferred or spliced).
     let utf8 = "café!"
@@ -235,18 +243,21 @@ test "lint_k2_fix_left matches expression rewrites by symbol, rule, and expr id"
     report.push(blood.lint.LintFinding { rule: .NeedlessClone, severity: .Warning, def_name: "app.f", site: .Expr { id: 1u32 }, message: "m1" })
     report.push(blood.lint.LintFinding { rule: .NeedlessClone, severity: .Warning, def_name: "app.f", site: .Expr { id: 2u32 }, message: "m2" })
     report.push(blood.lint.LintFinding { rule: .DeadProvideArena, severity: .Advice, def_name: "app.f", site: .Expr { id: 3u32 }, message: "adv" })
-    let none = LintFixPlan { edits: [], overrides: [], bases: [], unmarked: [] }
+    let none = LintFixPlan { edits: [], unmarked: [] }
     assert lint_k2_fix_left(report, none) == 2u64
-    let wrong_rule = LintFixPlan { edits: [lft_edit("app.f", 0, 1, "x", .Some(.RedundantSelfCopy), .Some(1u32))], overrides: [], bases: [], unmarked: [] }
+    let wrong_rule = LintFixPlan {
+        edits: [lft_edit("app.f", 0, 1, "x", .Some(.RedundantSelfCopy), .Some(1))],
+        unmarked: [],
+    }
     assert lint_k2_fix_left(report, wrong_rule) == 2u64
-    let one = LintFixPlan { edits: [lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1u32))], overrides: [], bases: [], unmarked: [] }
+    let one = LintFixPlan { edits: [lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1))], unmarked: [] }
     assert lint_k2_fix_left(report, one) == 1u64
     let both = LintFixPlan {
         edits: [
-            lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1u32)),
-            lft_edit("app.f", 2, 3, "y", .Some(.NeedlessClone), .Some(2u32)),
+            lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1)),
+            lft_edit("app.f", 2, 3, "y", .Some(.NeedlessClone), .Some(2)),
         ],
-        overrides: [], bases: [], unmarked: [],
+        unmarked: [],
     }
     assert lint_k2_fix_left(report, both) == 0u64
 }

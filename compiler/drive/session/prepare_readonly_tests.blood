@@ -872,7 +872,7 @@ test "K2 lint --fix counts expression rewrites as unported without leaking priva
         if has_fix && f.site is blood.Site.Expr { unported.push(blood.ingest.vis_label(f.def_name)) }
     }
     assert unported.len() == 1 && unported[0] == "app.secret"
-    let plan = LintFixPlan { edits: [], overrides: [], bases: [], unmarked: [] }
+    let plan = LintFixPlan { edits: [], unmarked: [] }
     // The advice never fails the fix; the unported warning does, and is named by declared label.
     assert lint_k2_fix_left(report, plan) == 1u64
     let json = lint_render_fix(report, Map.new<str, blood.diag.DiagSpanContext>(), plan, 1u64, unported, Option<Vec<str>>.None, blood.diag.RenderFormat.Json)
@@ -1152,43 +1152,74 @@ priv extern service B2bPosixLink {
     @target(os = "linux", os = "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
 
+priv fn commit_expect_abort(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    changes: [FileEditPlan],
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, ReplaceFaultGate } {
+    let outcome = provide { ReplaceFaultHook } {
+        commit_file_edits_hooked(mut disk, root, changes, ".blood-lint")
+    }
+    match outcome {
+        .Aborted { abort, unrestored } => lint_fix_render_abort(abort, unrestored, .Json)
+        .Applied { .. } => {
+            assert false
+            blood.diag.Rendered { text: "", code: 0 }
+        }
+    }
+}
+
 test "K2 lint --fix refuses symlinks and FIFOs before reading and preserves abort kinds across clean or blocked rollback" {
-    provide { std.os.Libc, std.sys.SystemFs } {
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore } {
         let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-rollback")?
         defer { std.os.remove_all(dir) ?? () }
         let root = "$dir/app"
         let base_a = "namespace app;\nstruct A { x: u64 }\n"
         let fixed_a = "namespace app;\n@derive(Copy)\nstruct A { x: u64 }\n"
-        b2b_put(root, "a.blood", fixed_a)
-        if std.os.target_os() < 2u8 {
-            k2f_chmod("$root/a.blood", 384u32)?
-            assert k2f_perm("$root/a.blood")? == 384u16
+        let base_b = "namespace app;\nstruct B { x: u64 }\n"
+        let fixed_b = "namespace app;\n@derive(Copy)\nstruct B { x: u64 }\n"
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 {
+            k2f_chmod("$root/a.blood", 384)?
+            assert k2f_perm("$root/a.blood")? == 384
         }
-        assert lint_fix_plain_file("$root/a.blood")
-        assert !lint_fix_plain_file("$root/missing.blood")
-        assert !lint_fix_plain_file(root)
-        let plan = LintFixPlan {
-            edits: [],
-            overrides: [Qv2Override { path: "a.blood", text: fixed_a.clone() }],
-            bases: [Qv2Override { path: "a.blood", text: base_a.clone() }],
-            unmarked: []
-        }
+        assert checkout_no_symlink_under(root, "a.blood")
+        assert !checkout_no_symlink_under(root, "missing.blood")
+        assert !checkout_no_symlink_under(dir, "app")
         let disk = blood.drive_core.system_disk()
-        // Clean rollback preserves `"not_a_file"` and `"stale"` (not `"write_failed"`) and restores `a.blood` bytes and mode.
-        let r_naf = lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.NotAFile { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        assert r_naf.code == 1u8 && r_naf.text.contains("\"not_a_file\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/a.blood")? == 384u16 }
-        b2b_put(root, "a.blood", fixed_a)
-        if std.os.target_os() < 2u8 { k2f_chmod("$root/a.blood", 488u32)? }
-        let r_stale = lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.Stale { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        assert r_stale.code == 1u8 && r_stale.text.contains("\"stale\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/a.blood")? == 488u16 }
-        b2b_put(root, "a.blood", fixed_a)
-        if std.os.target_os() < 2u8 { k2f_chmod("$root/a.blood", 384u32)? }
-        let r_wf = lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.WriteFailed { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        assert r_wf.code == 1u8 && r_wf.text.contains("\"write_failed\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/a.blood")? == 384u16 }
-        if std.os.target_os() < 2u8 {
+        let pair: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b.clone() },
+        ]
+
+        // Clean rollback via `commit_file_edits_hooked` preserves `"not_a_file"` and `"stale"`
+        // (not `"write_failed"`) and restores `a.blood` bytes and mode.
+        ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_naf = commit_expect_abort(mut disk, root, pair.view_of())
+        assert r_naf.code == 1 && r_naf.text.contains("\"not_a_file\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 488)? }
+        ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+        let r_stale = commit_expect_abort(mut disk, root, [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: "namespace app;\nstruct Old {}\n", next: fixed_b.clone() },
+        ])
+        assert r_stale.code == 1 && r_stale.text.contains("\"stale\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 488 }
+
+        b2b_put(root, "a.blood", base_a)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        ReplaceFaultGate.arm("$root/b.blood", .FailBefore, .Pass, .None)
+        let r_wf = commit_expect_abort(mut disk, root, pair.view_of())
+        assert r_wf.code == 1 && r_wf.text.contains("\"write_failed\"") && b2b_read(root, "a.blood") == base_a
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+
+        if std.os.target_os() < 2 {
             // Multi-file commit: `a.blood` (0600) and `b.blood` (0750) are rewritten first
             // (`DefName` order: `A` < `B` < `C`), then `c.blood` (0444) is refused and rollback
             // restores both earlier files' original bytes and exact modes.
@@ -1200,167 +1231,51 @@ test "K2 lint --fix refuses symlinks and FIFOs before reading and preserves abor
             b2b_put(root2, "a.blood", src_a)
             b2b_put(root2, "b.blood", src_b)
             b2b_put(root2, "c.blood", src_c)
-            k2f_chmod("$root2/a.blood", 384u32)?
-            k2f_chmod("$root2/b.blood", 488u32)?
-            k2f_chmod("$root2/c.blood", 292u32)?
+            k2f_chmod("$root2/a.blood", 384)?
+            k2f_chmod("$root2/b.blood", 488)?
+            k2f_chmod("$root2/c.blood", 292)?
             let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 47 }, "")?
-            let apply_fail = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv("$dir/db-fail", Command.Lint { targets: [], fix: Option.Some(Apply.Commit) }) }
+            let apply_fail = CliInvocation {
+                format: .Json,
+                ..b2b_inv("$dir/db-fail", .Lint { targets: [], fix: .Some(.Commit) })
+            }
             let failed = provide { std.sys.SystemProcess } { b2b_lint(root2, apply_fail, id) }
-            assert failed.code == 1u8 && failed.text.contains("\"write_failed\"") && failed.text.contains("cannot write c.blood; nothing was changed")
-            assert b2b_read(root2, "a.blood") == src_a && k2f_perm("$root2/a.blood")? == 384u16
-            assert b2b_read(root2, "b.blood") == src_b && k2f_perm("$root2/b.blood")? == 488u16
-            assert b2b_read(root2, "c.blood") == src_c && k2f_perm("$root2/c.blood")? == 292u16
-            // Symlink swapped into an already-written path (even pointing to `fixed_a`!) is refused by `lint_fix_plain_file`,
-            // left as a symlink without touching `victim.blood`, and reported unrestored.
+            assert failed.code == 1
+                && failed.text.contains("\"write_failed\"")
+                && failed.text.contains("cannot write c.blood; nothing was changed")
+            assert b2b_read(root2, "a.blood") == src_a && k2f_perm("$root2/a.blood")? == 384
+            assert b2b_read(root2, "b.blood") == src_b && k2f_perm("$root2/b.blood")? == 488
+            assert b2b_read(root2, "c.blood") == src_c && k2f_perm("$root2/c.blood")? == 292
+
+            // Symlink and FIFO swapped into already-written paths (even pointing to `fixed_a`!)
+            // before rollback are refused, leaving `victim.blood` untouched and both unrestored.
             let victim = "$dir/victim.blood"
-            std.sys.Fs.write(victim.clone(), std.bytes.of_str(fixed_a)) ?? ()
-            std.sys.Fs.remove("$root/a.blood") ?? ()
-            provide { B2bPosixLink } {
-                let _ = B2bPosixLink.symlink(victim.clone(), "$root/a.blood")?
-                let _ = B2bPosixLink.mkfifo("$root/pipe.blood", 438u32)?
-            }
-            assert !lint_fix_plain_file("$root/a.blood")
-            assert !lint_fix_plain_file("$root/pipe.blood")
-            let link_plan = LintFixPlan {
-                edits: [],
-                overrides: [Qv2Override { path: "a.blood", text: fixed_a.clone() }, Qv2Override { path: "pipe.blood", text: fixed_a.clone() }],
-                bases: [Qv2Override { path: "a.blood", text: base_a.clone() }, Qv2Override { path: "pipe.blood", text: base_a.clone() }],
-                unmarked: []
-            }
-            // Neither the symlink nor the unread FIFO is opened or overwritten during rollback.
-            let r_lost = lint_fix_rollback(mut disk, root, link_plan, ["a.blood", "pipe.blood"], LintFixAbort.NotAFile { path: "b.blood" }, blood.diag.RenderFormat.Json)
-            assert r_lost.code == 1u8 && r_lost.text.contains("\"write_failed\"") && r_lost.text.contains("a.blood") && r_lost.text.contains("pipe.blood")
+            std.sys.Fs.write(victim, std.bytes.of_str(fixed_a)) ?? ()
+            b2b_put(root, "a.blood", base_a)
+            b2b_put(root, "pipe.blood", base_a)
+            b2b_put(root, "b.blood", base_b)
+            ReplaceFaultGate.arm("$root/b.blood", .FailBefore, .Pass, .None)
+            ReplaceFaultGate.arm_before("$root/b.blood", [
+                .SwapSymlink { path: "$root/a.blood", target: victim.clone() },
+                .SwapFifo { path: "$root/pipe.blood" },
+            ])
+            let r_lost = commit_expect_abort(mut disk, root, [
+                FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+                FileEditPlan { path: "pipe.blood", base: base_a.clone(), next: fixed_a.clone() },
+                FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b.clone() },
+            ])
+            assert !checkout_no_symlink_under(root, "a.blood")
+            assert !checkout_no_symlink_under(root, "pipe.blood")
+            assert r_lost.code == 1
+                && r_lost.text.contains("\"write_failed\"")
+                && r_lost.text.contains("a.blood")
+                && r_lost.text.contains("pipe.blood")
             let st = std.sys.Fs.lstat("$root/a.blood")?
-            assert st.kind is std.sys.FileKind.Symlink
+            assert st.kind is .Symlink
             let victim_raw = std.sys.Fs.read(victim) ?? []
             assert ((try std.bytes.to_str(victim_raw.view_of())).ok() ?? "") == fixed_a
         }
     }
-}
-
-@derive(Copy)
-priv enum LintFixWriteMode {
-    Pass
-    FailBefore
-    FailAfter
-    FailAfterOverwrite
-}
-
-priv struct LintFixFaultState {
-    target: str = ""
-    calls: u64 = 0u64
-    first: LintFixWriteMode = LintFixWriteMode.Pass
-    rest: LintFixWriteMode = LintFixWriteMode.Pass
-    overwrite: str = ""
-}
-
-priv shareable service LintFixFaultGate {
-    fn arm(target: str, first: LintFixWriteMode, rest: LintFixWriteMode, overwrite: str);
-    fn on_write_os(path: str) -> LintFixWriteMode;
-    fn overwrite() -> str;
-    fn calls() -> u64;
-}
-
-priv layer LintFixFaultStore(): LintFixFaultGate {
-    let state: std.sync.Shared<std.sync.Mutex<LintFixFaultState>> =
-        std.sync.Shared.new_mutex<LintFixFaultState>(LintFixFaultState {})
-
-    fn arm(target: str, first: LintFixWriteMode, rest: LintFixWriteMode, overwrite: str) {
-        std.sync.Shared.with_mutex<LintFixFaultState, ()>(state, |mut s: LintFixFaultState| {
-            s.target = target.clone()
-            s.calls = 0u64
-            s.first = first
-            s.rest = rest
-            s.overwrite = overwrite.clone()
-        })
-    }
-
-    fn on_write_os(path: str) -> LintFixWriteMode {
-        std.sync.Shared.with_mutex<LintFixFaultState, LintFixWriteMode>(state, |mut s: LintFixFaultState| -> LintFixWriteMode {
-            if path != s.target {
-                LintFixWriteMode.Pass
-            } else {
-                s.calls += 1u64
-                if s.calls == 1u64 { s.first } else { s.rest }
-            }
-        })
-    }
-
-    fn overwrite() -> str {
-        let out: str = ""
-        std.sync.Shared.with_mutex<LintFixFaultState, ()>(state, |mut s: LintFixFaultState| {
-            out = s.overwrite.clone()
-        })
-        out
-    }
-
-    fn calls() -> u64 {
-        std.sync.Shared.with_mutex<LintFixFaultState, u64>(state, |mut s: LintFixFaultState| -> u64 {
-            s.calls
-        })
-    }
-}
-
-/// Forwarding `Fs` that injects pre- or post-publish `EIO` faults on `write_os` for one target
-/// path (mirroring a trailing directory-sync failure after `save_atomic_bytes` renamed it).
-priv layer LintFixFaultFs: std.sys.Fs needs { std.sys.Fs, LintFixFaultGate } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
-    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
-    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
-    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
-    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
-    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
-    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
-    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
-    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
-    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
-    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
-    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
-    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
-    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
-    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
-    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
-    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
-        let shown = path.display_safe()
-        match LintFixFaultGate.on_write_os(shown.clone()) {
-            LintFixWriteMode.Pass => std.sys.Fs.write_os(path, bytes)?
-            LintFixWriteMode.FailBefore => fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, shown)
-            LintFixWriteMode.FailAfter => {
-                std.sys.Fs.write_os(path, bytes)?
-                fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, shown)
-            }
-            LintFixWriteMode.FailAfterOverwrite => {
-                let ext = LintFixFaultGate.overwrite()
-                std.sys.Fs.write_os(path, std.bytes.of_str(ext))?
-                fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, shown)
-            }
-        }
-    }
-    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
-    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
-    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
-    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
-    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
-    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
-    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
-    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
-    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
 }
 
 priv fn lint_fix_seed_abc(root: str, src_a: str, src_b: str, src_c: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
@@ -1368,11 +1283,39 @@ priv fn lint_fix_seed_abc(root: str, src_a: str, src_b: str, src_c: str) needs {
     b2b_put(root, "a.blood", src_a)
     b2b_put(root, "b.blood", src_b)
     b2b_put(root, "c.blood", src_c)
-    if std.os.target_os() < 2u8 {
-        k2f_chmod("$root/a.blood", 384u32)?
-        k2f_chmod("$root/b.blood", 488u32)?
-        k2f_chmod("$root/c.blood", 416u32)?
+    if std.os.target_os() < 2 {
+        k2f_chmod("$root/a.blood", 384)?
+        k2f_chmod("$root/b.blood", 488)?
+        k2f_chmod("$root/c.blood", 416)?
     }
+}
+
+priv fn lint_fix_exec_hooked(
+    root: str,
+    db: str,
+    id: blood.emit.BinaryIdentity,
+) -> (blood.diag.Rendered, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, ReplaceFaultGate } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let inv = CliInvocation {
+        format: .Json,
+        ..b2b_inv(db, .Lint { targets: [], fix: .Some(.Commit) })
+    }
+    let out = provide { NoLintExecHook, ReplaceFaultHook } {
+        try { exec_lint_v2_hooked(inv, root, mut lib, id, mut prof)? } catch {
+            blood.drive_core.IoFailed { path, code } => {
+                b2b_fault(blood.drive_core.IoFailed { path, code })
+            }
+            blood.drive_core.BackingRefused { dir, .. } => {
+                blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2 }
+            }
+            blood.drive_core.Corrupt { what, at } => {
+                blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2 }
+            }
+        }
+    }
+    (out, ReplaceFaultGate.calls())
 }
 
 priv fn lint_fix_fault_run(
@@ -1380,19 +1323,17 @@ priv fn lint_fix_fault_run(
     db: str,
     id: blood.emit.BinaryIdentity,
     target: str,
-    first: LintFixWriteMode,
-    rest: LintFixWriteMode,
-    overwrite: str,
+    first: ReplaceFaultMode,
+    rest: ReplaceFaultMode,
+    overwrite: Option<str>,
 ) -> (blood.diag.Rendered, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    provide { LintFixFaultStore } {
-        LintFixFaultGate.arm(target, first, rest, overwrite)
-        let inv = CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv(db, Command.Lint { targets: [], fix: Option.Some(Apply.Commit) }) }
-        let out = provide { LintFixFaultFs } { b2b_lint(root, inv, id) }
-        (out, LintFixFaultGate.calls())
+    provide { ReplaceFaultStore } {
+        ReplaceFaultGate.arm(target, first, rest, overwrite)
+        lint_fix_exec_hooked(root, db, id)
     }
 }
 
-test "K2 lint --fix accounts for post-rename write_os failure and writes past 16 MiB" {
+test "K2 lint --fix accounts for post-rename publish failure and writes past 16 MiB" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-post-rename")?
         defer { std.os.remove_all(dir) ?? () }
@@ -1404,11 +1345,13 @@ test "K2 lint --fix accounts for post-rename write_os failure and writes past 16
         let ext_c = "namespace app;\n\n// concurrent\nstruct C {\n    x: u64\n    y: u64\n}\n\npub fn pick_c(v: C) -> C { v }\n"
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 48 }, "")?
 
-        // 1. Transient post-rename failure on `c.blood`: `c.blood` was published before `write_os`
-        //    failed, then rollback restores `a.blood`, `b.blood`, and `c.blood` (bytes and modes).
+        // 1. Transient post-rename failure on `c.blood`: `c.blood` was published before publish
+        //    completion failed, then rollback restores `a.blood`, `b.blood`, and `c.blood`.
         let r1 = "$dir/app-transient"
         lint_fix_seed_abc(r1, src_a, src_b, src_c)?
-        let (out1, calls1) = lint_fix_fault_run(r1, "$dir/db-transient", id.clone(), "$r1/c.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.Pass, "")
+        let (out1, calls1) = lint_fix_fault_run(
+            r1, "$dir/db-transient", id, "$r1/c.blood", .FailAfter, .Pass, .None,
+        )
         assert out1.code == 1u8 && calls1 == 2u64
         assert out1.text.contains("\"write_failed\"") && out1.text.contains("cannot write c.blood; nothing was changed")
         assert b2b_read(r1, "a.blood") == src_a && b2b_read(r1, "b.blood") == src_b && b2b_read(r1, "c.blood") == src_c
@@ -1420,7 +1363,9 @@ test "K2 lint --fix accounts for post-rename write_os failure and writes past 16
         //    keeps `want_c` and is reported unrestored (never "nothing was changed").
         let r2 = "$dir/app-persist"
         lint_fix_seed_abc(r2, src_a, src_b, src_c)?
-        let (out2, calls2) = lint_fix_fault_run(r2, "$dir/db-persist", id.clone(), "$r2/c.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.FailBefore, "")
+        let (out2, calls2) = lint_fix_fault_run(
+            r2, "$dir/db-persist", id, "$r2/c.blood", .FailAfter, .FailBefore, .None,
+        )
         assert out2.code == 1u8 && calls2 == 2u64
         assert out2.text.contains("\"write_failed\"") && !out2.text.contains("nothing was changed")
         assert out2.text.contains("cannot write c.blood, and could not restore c.blood; those files may hold the fixed text")
@@ -1434,7 +1379,9 @@ test "K2 lint --fix accounts for post-rename write_os failure and writes past 16
         //    `b.blood`, and names `c.blood` unrestored without attempting a second write.
         let r3 = "$dir/app-ext"
         lint_fix_seed_abc(r3, src_a, src_b, src_c)?
-        let (out3, calls3) = lint_fix_fault_run(r3, "$dir/db-ext", id.clone(), "$r3/c.blood", LintFixWriteMode.FailAfterOverwrite, LintFixWriteMode.Pass, ext_c)
+        let (out3, calls3) = lint_fix_fault_run(
+            r3, "$dir/db-ext", id, "$r3/c.blood", .FailAfter, .Pass, .Some(ext_c.clone()),
+        )
         assert out3.code == 1u8 && calls3 == 1u64
         assert out3.text.contains("\"write_failed\"") && !out3.text.contains("nothing was changed")
         assert out3.text.contains("cannot write c.blood, and could not restore c.blood; those files may hold the fixed text")
@@ -1446,7 +1393,9 @@ test "K2 lint --fix accounts for post-rename write_os failure and writes past 16
         b2b_put(r4, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r4, "lib.blood", src_a)
         if std.os.target_os() < 2u8 { k2f_chmod("$r4/lib.blood", 488u32)? }
-        let (out4, calls4) = lint_fix_fault_run(r4, "$dir/db-single-persist", id.clone(), "$r4/lib.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.FailBefore, "")
+        let (out4, calls4) = lint_fix_fault_run(
+            r4, "$dir/db-single-persist", id, "$r4/lib.blood", .FailAfter, .FailBefore, .None,
+        )
         assert out4.code == 1u8 && calls4 == 2u64
         assert out4.text.contains("\"write_failed\"") && !out4.text.contains("nothing was changed")
         assert out4.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
@@ -1457,87 +1406,137 @@ test "K2 lint --fix accounts for post-rename write_os failure and writes past 16
         b2b_put(r5, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r5, "lib.blood", src_a)
         if std.os.target_os() < 2u8 { k2f_chmod("$r5/lib.blood", 488u32)? }
-        let (out5, calls5) = lint_fix_fault_run(r5, "$dir/db-single-transient", id, "$r5/lib.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.Pass, "")
+        let (out5, calls5) = lint_fix_fault_run(
+            r5, "$dir/db-single-transient", id, "$r5/lib.blood", .FailAfter, .Pass, .None,
+        )
         assert out5.code == 1u8 && calls5 == 2u64
         assert out5.text.contains("\"write_failed\"") && out5.text.contains("cannot write lib.blood; nothing was changed")
         assert b2b_read(r5, "lib.blood") == src_a
         if std.os.target_os() < 2u8 { assert k2f_perm("$r5/lib.blood")? == 488u16 }
 
-        // 5. `lint_fix_write` writes past 16 MiB and still preserves POSIX mode bits.
+        // 5. `commit_file_edits_hooked`, `read_checkout_snapshot`, and `k2_replace_regular_file`
+        //    all handle files past 16 MiB and preserve POSIX mode bits.
         let exact_16m = "a"
         for _ in 0..24 { exact_16m = "${exact_16m}${exact_16m}" }
         let over_16m = "${exact_16m}a"
+        let want_len = exact_16m.len() + 1
+        let disk = blood.drive_core.system_disk()
         b2b_put(dir, "big.blood", "keep\n")
-        if std.os.target_os() < 2u8 { k2f_chmod("$dir/big.blood", 488u32)? }
-        assert lint_fix_write("$dir/big.blood", over_16m)
-        assert std.sys.Fs.stat("$dir/big.blood")?.len == exact_16m.len() + 1u64
-        if std.os.target_os() < 2u8 { assert k2f_perm("$dir/big.blood")? == 488u16 }
+        if std.os.target_os() < 2 { k2f_chmod("$dir/big.blood", 488)? }
+        let .Ready { snap: big_snap0 } = read_checkout_snapshot(mut disk, dir, "big.blood") else {
+            assert false
+            return
+        }
+        let big_out = provide { NoFileReplaceHook } {
+            commit_file_edits_hooked(mut disk, dir, [
+                FileEditPlan {
+                    path: "big.blood",
+                    base: big_snap0.text,
+                    next: over_16m.clone(),
+                    identity: big_snap0.identity,
+                },
+            ], ".blood-lint")
+        }
+        assert big_out is .Applied { committed } && committed.len() == 1
+        assert read_checkout_snapshot(mut disk, dir, "big.blood") is .Ready { snap: big_snap1 }
+            && big_snap1.text.len() == want_len
+        if std.os.target_os() < 2 { assert k2f_perm("$dir/big.blood")? == 488 }
+        b2b_put(dir, "big-fallback.blood", "keep\n")
+        if std.os.target_os() < 2 { k2f_chmod("$dir/big-fallback.blood", 488)? }
+        assert k2_replace_regular_file("$dir/big-fallback.blood", over_16m)
+        assert std.sys.Fs.stat("$dir/big-fallback.blood")?.len == want_len
+        if std.os.target_os() < 2 { assert k2f_perm("$dir/big-fallback.blood")? == 488 }
     }
 }
 
-test "K2 lint --fix rollback treats post-rename write_os failure holding base bytes as restored" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, LintFixFaultStore } {
+test "K2 lint --fix rollback treats post-rename publish failure holding base bytes as restored" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, ReplaceFaultStore } {
         let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-rollback-post-rename")?
         defer { std.os.remove_all(dir) ?? () }
         let root = "$dir/app"
         let base_a = "namespace app;\nstruct A { x: u64 }\n"
         let fixed_a = "namespace app;\n@derive(Copy)\nstruct A { x: u64 }\n"
         let ext_a = "namespace app;\n// concurrent\nstruct A { x: u64 }\n"
-        let plan = LintFixPlan {
-            edits: [],
-            overrides: [Qv2Override { path: "a.blood", text: fixed_a.clone() }],
-            bases: [Qv2Override { path: "a.blood", text: base_a.clone() }],
-            unmarked: []
-        }
+        let base_b = "namespace app;\nstruct B { x: u64 }\n"
+        let fixed_b = "namespace app;\n@derive(Copy)\nstruct B { x: u64 }\n"
+        let pair: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
+            FileEditPlan { path: "b.blood", base: base_b.clone(), next: fixed_b },
+        ]
         let disk = blood.drive_core.system_disk()
 
-        // 1. `write_os` fails after renaming `base_a` into place: rollback verifies the plain file
-        //    holds `base_a`, omits `a.blood` from `lost`, and preserves the original abort kind.
-        b2b_put(root, "a.blood", fixed_a)
-        if std.os.target_os() < 2u8 { k2f_chmod("$root/a.blood", 384u32)? }
-        LintFixFaultGate.arm("$root/a.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.Pass, "")
-        let r_after = provide { LintFixFaultFs } {
-            lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.NotAFile { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        }
-        assert LintFixFaultGate.calls() == 1u64
-        assert r_after.code == 1u8 && r_after.text.contains("\"not_a_file\"")
+        // 1. Rollback fails after renaming `base_a` into place: verifies the plain file holds
+        //    `base_a` (and matching inode on POSIX), omits `a.blood` from `unrestored`, and
+        //    preserves the original abort kind.
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailAfter, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_after = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_after.code == 1 && r_after.text.contains("\"not_a_file\"")
         assert r_after.text.contains("b.blood is not a regular file; nothing was changed")
         assert !r_after.text.contains("could not restore") && !r_after.text.contains("a.blood")
         assert b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/a.blood")? == 384u16 }
+        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
 
-        // 2. `write_os` fails before writing (still `fixed_a`) or after an external overwrite
-        //    (`ext_a`): rollback still reports `a.blood` unrestored and leaves the disk bytes alone.
-        b2b_put(root, "a.blood", fixed_a)
-        LintFixFaultGate.arm("$root/a.blood", LintFixWriteMode.FailBefore, LintFixWriteMode.Pass, "")
-        let r_before = provide { LintFixFaultFs } {
-            lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.NotAFile { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        }
-        assert LintFixFaultGate.calls() == 1u64
-        assert r_before.code == 1u8 && r_before.text.contains("\"write_failed\"")
+        // 2. Rollback fails before writing (still `fixed_a`) or after an external overwrite
+        //    (`ext_a`): reports `a.blood` unrestored and leaves the disk bytes alone.
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailBefore, .None)
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_before = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_before.code == 1 && r_before.text.contains("\"write_failed\"")
         assert r_before.text.contains("could not restore a.blood") && b2b_read(root, "a.blood") == fixed_a
 
-        LintFixFaultGate.arm("$root/a.blood", LintFixWriteMode.FailAfterOverwrite, LintFixWriteMode.Pass, ext_a)
-        let r_ext = provide { LintFixFaultFs } {
-            lint_fix_rollback(mut disk, root, plan, ["a.blood"], LintFixAbort.NotAFile { path: "b.blood" }, blood.diag.RenderFormat.Json)
-        }
-        assert LintFixFaultGate.calls() == 1u64
-        assert r_ext.code == 1u8 && r_ext.text.contains("\"write_failed\"")
+        b2b_put(root, "a.blood", base_a)
+        b2b_put(root, "b.blood", base_b)
+        ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailAfter, .Some(ext_a.clone()))
+        ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
+        let r_ext = commit_expect_abort(mut disk, root, pair.view_of())
+        assert ReplaceFaultGate.calls() == 2
+        assert r_ext.code == 1 && r_ext.text.contains("\"write_failed\"")
         assert r_ext.text.contains("could not restore a.blood") && b2b_read(root, "a.blood") == ext_a
 
-        // 3. End-to-end: post-rename `write_os` failure on both commit and rollback of `lib.blood`
-        //    still reports a clean rollback once `lib.blood` holds `src_lib`.
+        // 3. End-to-end: post-rename failure on both commit and rollback of `lib.blood` still
+        //    reports a clean rollback once `lib.blood` holds `src_lib`.
         let r_e2e = "$dir/app-e2e"
         let src_lib = "namespace app;\n\nstruct A {\n    x: u64\n    y: u64\n}\n\npub fn pick_a(v: A) -> A { v }\n"
         b2b_put(r_e2e, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r_e2e, "lib.blood", src_lib)
-        if std.os.target_os() < 2u8 { k2f_chmod("$r_e2e/lib.blood", 488u32)? }
+        if std.os.target_os() < 2 { k2f_chmod("$r_e2e/lib.blood", 488)? }
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 49 }, "")?
-        let (out_e2e, calls_e2e) = lint_fix_fault_run(r_e2e, "$dir/db-e2e", id, "$r_e2e/lib.blood", LintFixWriteMode.FailAfter, LintFixWriteMode.FailAfter, "")
-        assert out_e2e.code == 1u8 && calls_e2e == 2u64
+        let (out_e2e, calls_e2e) = lint_fix_fault_run(
+            r_e2e, "$dir/db-e2e", id, "$r_e2e/lib.blood", .FailAfter, .FailAfter, .None,
+        )
+        assert out_e2e.code == 1 && calls_e2e == 2
         assert out_e2e.text.contains("\"write_failed\"") && out_e2e.text.contains("cannot write lib.blood; nothing was changed")
         assert !out_e2e.text.contains("could not restore") && b2b_read(r_e2e, "lib.blood") == src_lib
-        if std.os.target_os() < 2u8 { assert k2f_perm("$r_e2e/lib.blood")? == 488u16 }
+        if std.os.target_os() < 2 { assert k2f_perm("$r_e2e/lib.blood")? == 488 }
+
+        // 4. End-to-end: an atomic same-byte inode swap between planning and commit is caught via
+        //    the `std.sys.FileId` captured in the planning snapshot and rolls back earlier files.
+        if std.os.target_os() < 2 {
+            let r_swap = "$dir/app-inode-swap"
+            let src_sb = "namespace app;\n\nstruct B {\n    x: u64\n    y: u64\n}\n\npub fn pick_b(v: B) -> B { v }\n"
+            b2b_put(r_swap, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+            b2b_put(r_swap, "a.blood", src_lib)
+            b2b_put(r_swap, "b.blood", src_sb)
+            let b_inode_before = file_inode("$r_swap/b.blood")?
+            ReplaceFaultGate.arm("", .Pass, .Pass, .None)
+            ReplaceFaultGate.arm_before("$r_swap/a.blood", [
+                .SwapFile { path: "$r_swap/b.blood", text: src_sb.clone() },
+            ])
+            let (out_swap, _) = lint_fix_exec_hooked(r_swap, "$dir/db-inode-swap", id)
+            assert out_swap.code == 1 && out_swap.text.contains("\"stale\"")
+            assert out_swap.text.contains("b.blood changed under the fix; nothing was changed")
+            assert b2b_read(r_swap, "a.blood") == src_lib
+            assert b2b_read(r_swap, "b.blood") == src_sb
+            assert file_inode("$r_swap/b.blood")? != b_inode_before
+        }
     }
 }
 

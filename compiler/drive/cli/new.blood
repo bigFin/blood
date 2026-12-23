@@ -621,30 +621,12 @@ priv fn new_errno_error(full: str, code: i32) -> NewError {
     }
 }
 
-/// Unlink `leaf` under `dir_fd` only when an `AT_SYMLINK_NOFOLLOW` stat immediately prior reports a regular file matching `expected`. Holding an open descriptor prevents inode recycling until `unlink_at`, though POSIX offers no atomic identity-conditional `unlinkat`, so concurrent renamers sharing the target directory must serialize.
-priv fn new_unlink_if_same(dir_fd: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool needs { std.os.Libc } {
-    let Option.Some(want) = expected else { return false }
-    let same: bool = try {
-        let st = std.sys.stat_meta(dir_fd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)
-        st.kind is std.sys.FileKind.File && st.file_id() == Option.Some(want)
-    } catch {
-        std.os.Errno { .. } => false
-    }
-    if !same { return false }
-    try {
-        dir_fd.unlink_at(leaf, 0)?
-        true
-    } catch {
-        std.os.Errno { .. } => false
-    }
-}
-
 priv fn new_rollback_ids(dir_fd: std.os.DirFd, move ids: Vec<NewPinnedId>) -> Vec<str> needs { std.os.Libc } {
     let removed: Vec<str> = []
     ids.reverse()
     for entry in move ids {
         let NewPinnedId { leaf, file_id } = move entry
-        if new_unlink_if_same(dir_fd, leaf, file_id) {
+        if checkout_unlink_if_same(dir_fd, leaf, file_id) {
             removed.push(move leaf)
         }
     }
@@ -657,7 +639,7 @@ priv fn new_rollback_pinned(dir_fd: std.os.DirFd, move pinned: Vec<NewPinnedFile
     pinned.reverse()
     for entry in move pinned {
         let NewPinnedFile { leaf, file_id, fd } = move entry
-        if new_unlink_if_same(dir_fd, leaf, file_id) {
+        if checkout_unlink_if_same(dir_fd, leaf, file_id) {
             removed.push(move leaf)
         }
         std.os.close_quiet(move fd)
@@ -673,7 +655,7 @@ priv fn new_close_pinned(dir_fd: std.os.DirFd, move pinned: Vec<NewPinnedFile>) 
     for entry in move pinned {
         let NewPinnedFile { leaf, file_id, fd } = move entry
         if first_close_err is Option.Some(_) {
-            let _ = new_unlink_if_same(dir_fd, leaf, file_id)
+            let _ = checkout_unlink_if_same(dir_fd, leaf, file_id)
             std.os.close_quiet(move fd)
         } else {
             let close_err: Option<i32> = try {
