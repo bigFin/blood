@@ -99,6 +99,7 @@ pub struct DirectEmitEnv {
     rt_by_name: Map<str, UnitId> = Map.new(), rt_index: Map<str, u64> = Map.new(),
     rt_type_deps: Vec<Vec<u64>> = [], label_by_id: Map<UnitId, str> = Map.new(),
     nominal_label_by_id: Map<LayoutId, str> = Map.new(),
+    no_preempt: Set<UnitId> = Set.new(),
     /// Optional closed structural hashes derived from `nominal_by_id` once it is finalized
     /// ([[direct_env_build_nominal_hashes]]). Missing entries fall back per unit.
     nominal_hash_by_id: Map<LayoutId, compiler.LayoutHash> = Map.new(),
@@ -111,7 +112,7 @@ pub struct DirectEmitEnv {
 /// The env a constant's unit input reads: only its nominal layouts.
 pub fn DirectEmitEnv.of_nominals(nominals: Map<LayoutId, NominalLayout>) -> DirectEmitEnv { DirectEmitEnv { nominal_by_id: nominals.clone() } }
 
-pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {} }
+pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}, preempt: bool = false }
 
 pub struct DirectUnitInputDefs { input: compiler.UnitInput, folded: Vec<DefRef> }
 

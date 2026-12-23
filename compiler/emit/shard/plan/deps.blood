@@ -16,6 +16,7 @@ pub struct ShardDepIndex {
     const_dig: Map<blood.link.UnitId, blood.Hash>, const_noms: Map<blood.link.UnitId, Vec<blood.link.LayoutId>>,
     nom_dig: Map<blood.link.LayoutId, blood.Hash>, nom_edges: Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>,
     noms: NomClosure = NomClosure {},
+    no_preempt: Set<blood.link.UnitId> = Set.new(),
 }
 
 /// Immutable `O(m + E)` nominal graph indexed in ascending digest order.
@@ -185,7 +186,7 @@ priv fn emit_build_nom_closure(nom_dig: Map<blood.link.LayoutId, blood.Hash>, no
 /// One non-runtime callee's `b2.shard.callee.v2` digest beside the nominals its ABI and failure
 /// set name, reusing caller scratch `cb` and the compile-time BLAKE3 context CV. v2 packs the
 /// proved effect summary (`CalleeAbi.memory` / `CalleeAbi.willreturn`) in the frozen callee entry.
-priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<blood.link.UnitId, str>, mut cb: Vec<u8>) -> (blood.Hash, Vec<blood.link.LayoutId>) {
+priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<blood.link.UnitId, str>, excluded: bool, mut cb: Vec<u8>) -> (blood.Hash, Vec<blood.link.LayoutId>) {
     let ns: Vec<blood.link.LayoutId> = match ce.failure {
         Option.None => ce.abi.defs.clone()
         Option.Some(fs) => {
@@ -200,12 +201,13 @@ priv fn emit_callee_dep_digest_into(ce: FrozenCalleeEntry, label_by_id: Map<bloo
     cb.clear()
     bind.Pack.pack(ce, mut cb.items)
     if label_by_id.get_view(ce.id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut cb.items) }
+    if excluded { cb.push(1u8) }
     (emit_digest_cv(EMIT_CALLEE_DEP_CV, cb.view_of()), ns)
 }
 
 priv fn emit_callee_dep_digest_ref(ce: FrozenCalleeEntry, label_by_id: Map<blood.link.UnitId, str>) -> (blood.Hash, Vec<blood.link.LayoutId>) {
     let cb: Vec<u8> = Vec.with_capacity_u8(256u64)
-    emit_callee_dep_digest_into(ce, label_by_id, mut cb)
+    emit_callee_dep_digest_into(ce, label_by_id, false, mut cb)
 }
 
 /// One const entry's `b2.shard.constref.v2` digest beside the nominals its slice names, reusing
@@ -243,12 +245,15 @@ priv fn emit_shared_rt_of(table: EmitFrozenTable, label_by_id: Map<blood.link.Un
     (blood.digest("b2.emit.shared-rt.v1", rt_buf.view_of()), noms)
 }
 
-priv fn emit_callee_dep_range(table: EmitFrozenTable, label_by_id: Map<blood.link.UnitId, str>, cands: Vec<u64>, span: ChunkSpan) -> Vec<(blood.Hash, Vec<blood.link.LayoutId>)> {
+priv fn emit_callee_dep_range(table: EmitFrozenTable, label_by_id: Map<blood.link.UnitId, str>, no_preempt: Set<blood.link.UnitId>, cands: Vec<u64>, span: ChunkSpan) -> Vec<(blood.Hash, Vec<blood.link.LayoutId>)> {
     let lo = span.start.to_u64()
     let hi = span.end.to_u64()
     let out: Vec<(blood.Hash, Vec<blood.link.LayoutId>)> = Vec.with_capacity(if hi > lo { hi - lo } else { 0u64 })
     let cb: Vec<u8> = if hi > lo { Vec.with_capacity_u8(256u64) } else { [] }
-    for pos in lo..hi { out.push(emit_callee_dep_digest_into(table.callees[cands[pos]], label_by_id, mut cb)) }
+    for pos in lo..hi {
+        let ce = table.callees[cands[pos]]
+        out.push(emit_callee_dep_digest_into(ce, label_by_id, no_preempt.contains(ce.id), mut cb))
+    }
     out
 }
 
@@ -280,14 +285,14 @@ priv fn emit_const_dep_digests(consts: Vec<FrozenConstEntry>, workers: u64) -> V
 
 /// `emit_callee_dep_digest_ref` of each `table.callees[cands[k]]`, in `cands` order: across `PoolTasks`
 /// in at most `workers` contiguous spans once there are enough, so the result never depends on them.
-priv fn emit_callee_dep_digests(table: EmitFrozenTable, label_by_id: Map<blood.link.UnitId, str>, cands: Vec<u64>, workers: u64) -> Vec<(blood.Hash, Vec<blood.link.LayoutId>)> {
+priv fn emit_callee_dep_digests(table: EmitFrozenTable, label_by_id: Map<blood.link.UnitId, str>, no_preempt: Set<blood.link.UnitId>, cands: Vec<u64>, workers: u64) -> Vec<(blood.Hash, Vec<blood.link.LayoutId>)> {
     let n = cands.len()
     let w_n = emit_buf_worker_count(n, workers)
-    if w_n <= 1u64 { return emit_callee_dep_range(table, label_by_id, cands, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }) }
+    if w_n <= 1u64 { return emit_callee_dep_range(table, label_by_id, no_preempt, cands, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }) }
     let spans = partition_chunks(n, w_n)
     let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(blood.Hash, Vec<blood.link.LayoutId>)> {
-            emit_callee_dep_range(table, label_by_id, cands, span)
+            emit_callee_dep_range(table, label_by_id, no_preempt, cands, span)
         })
     }
     let out: Vec<(blood.Hash, Vec<blood.link.LayoutId>)> = Vec.with_capacity(n)
@@ -352,7 +357,10 @@ priv fn emit_shard_dep_index_impl(table: EmitFrozenTable, move label_by_id: Map<
     }
     let callee_dig = Map.with_capacity<blood.link.UnitId, blood.Hash>(cands.len())
     let callee_noms = Map.with_capacity<blood.link.UnitId, Vec<blood.link.LayoutId>>(cands.len())
-    let digs = emit_callee_dep_digests(table, label_by_id, cands, workers); let di: u64 = 0u64
+    let no_preempt = Set.with_capacity<blood.link.UnitId>(table.no_preempt.len() + if table.no_preempt.len() > 0u64 { rt_callee_ids.len() } else { 0u64 })
+    for u in table.no_preempt { let _ = no_preempt.insert(u) }
+    if table.no_preempt.len() > 0u64 { for u in rt_callee_ids.items_view() { let _ = no_preempt.insert(u) } }
+    let digs = emit_callee_dep_digests(table, label_by_id, no_preempt, cands, workers); let di: u64 = 0u64
     for (dig, ns) in move digs {
         if di >= cands.len() { break }; let id = table.callees[cands[di]].id; di += 1u64
         callee_dig.insert(id, dig)
@@ -370,7 +378,7 @@ priv fn emit_shard_dep_index_impl(table: EmitFrozenTable, move label_by_id: Map<
     for (nlh, nlbl) in table.nominal_labels { if nlbl.len > 0 { nom_lbl.insert(nlh, nlbl.clone()) } }
     let (nom_dig, nom_edges) = emit_nom_index(table.nominals, nom_lbl, workers, table.nominals.len())
     let (shared_rt, noms) = emit_shared_rt_of(table, label_by_id, rt_nom_roots, nom_dig, nom_edges)
-    ShardDepIndex { shared_rt, rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms }
+    ShardDepIndex { shared_rt, rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms, no_preempt }
 }
 
 priv fn emit_nom_stamp_label_into(dig: blood.Hash, lbl: str, mut nb: Vec<u8>) -> blood.Hash {
@@ -482,23 +490,24 @@ priv fn emit_digest_cv(cv: [u32; 8], bytes: [u8]) -> blood.Hash {
 priv fn emit_refs_cache() -> NomDigestCache { NomDigestCache { base: std.hash.Blake3.derive_key_from_cv(EMIT_UNIT_REFS_CV) } }
 
 /// The one definition of `CachedFnRow.uhash` (`b2.shard.member.v1`), reusing caller scratch `mbuf`.
-priv fn emit_member_stamp_ref_into(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_digest: blood.Hash, mut mbuf: Vec<u8>) -> blood.Hash {
+priv fn emit_member_stamp_ref_into(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_digest: blood.Hash, excluded: bool, mut mbuf: Vec<u8>) -> blood.Hash {
     mbuf.clear()
     bind.Pack.pack(unit_hash, mut mbuf.items)
     if label_by_id.get_view(id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut mbuf.items) }
     bind.Pack.pack(refs_digest, mut mbuf.items)
+    if excluded { mbuf.push(1u8) }
     emit_digest_cv(EMIT_MEMBER_STAMP_CV, mbuf.view_of())
 }
 
 /// The one definition of `CachedFnRow.uhash` (`b2.shard.member.v1`).
 priv fn emit_member_stamp_ref(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_digest: blood.Hash) -> blood.Hash {
     let mbuf: Vec<u8> = Vec.with_capacity_u8(128u64)
-    emit_member_stamp_ref_into(label_by_id, id, unit_hash, refs_digest, mut mbuf)
+    emit_member_stamp_ref_into(label_by_id, id, unit_hash, refs_digest, false, mut mbuf)
 }
 
 fn emit_row_stamp(dep: ShardDepIndex, id: blood.link.UnitId, unit_hash: blood.Hash, refs: Vec<Option<blood.link.DefRef>>, mut nc: NomDigestCache) -> blood.Hash {
     let rdig = emit_unit_refs_digest_with(refs, dep, mut nc)
-    emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rdig, mut nc.ck)
+    emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rdig, dep.no_preempt.contains(id), mut nc.ck)
 }
 
 priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map<blood.link.UnitId, (blood.Hash, blood.Hash)>, dirty: Set<blood.link.UnitId>, record: bool, span: ChunkSpan) -> (Vec<blood.Hash>, Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>, bool) {
@@ -522,7 +531,7 @@ priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map
                 _ => { missed = true; emit_unit_refs_digest_with(fu.refs, dep, mut nc) }
             }
         }
-        out.push(emit_member_stamp_ref_into(dep.label_by_id, fu.id, fu.unit.hash, rdig, mut nc.ck))
+        out.push(emit_member_stamp_ref_into(dep.label_by_id, fu.id, fu.unit.hash, rdig, dep.no_preempt.contains(fu.id), mut nc.ck))
         if record { rows.push((fu.id, rh, rdig)) }
     }
     (out, rows, missed)

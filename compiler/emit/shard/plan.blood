@@ -853,7 +853,7 @@ priv fn emit_finish_direct_input_core(move prog: blood.query.ClosedBundle, const
             let sv: Option<CachedEntryUnit> = match ek { Option.Some(want_k) => Option.Some(CachedEntryUnit { key: want_k, unit: eu.clone() }), Option.None => Option<CachedEntryUnit>.None }; (eu, sv)
         }
     }
-    let table = emit_build_frozen_table(prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(), move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows, move labels, apple_objc, flags.step_cone, drain_cache, mut cache)?
+    let table = emit_build_frozen_table(prog, move consts, const_by_hash, simd_isa, move target_attrs, emitter.clone(), move rt_bindings, move rt_callees, move rt_failures, move nominals, move nom_label_rows, move labels, apple_objc, flags.step_cone, flags.signal_cone, drain_cache, mut cache)?
     let const_units = Map.new<u8, Vec<EmittedUnit>>()
     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }
     let plan_roots = prog.roots(); let plan_target = prog.target.clone()

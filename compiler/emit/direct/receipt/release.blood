@@ -207,7 +207,7 @@ priv fn emit_release_drop_slots(mut bulk: Vec<EmitReleaseSlot>) needs { std.task
 }
 
 priv fn emit_release_dep_index(move dep: ShardDepIndex, width: u64, mut bulk: Vec<EmitReleaseSlot>) needs { std.tasks.Tasks } {
-    let ShardDepIndex { rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms, .. } = move dep
+    let ShardDepIndex { rt_callee_ids, label_by_id, callee_dig, callee_noms, const_dig, const_noms, nom_dig, nom_edges, noms, no_preempt, .. } = move dep
     let lbl_chunk = emit_release_chunk(label_by_id.len(), width)
     if lbl_chunk != 0u64 {
         let lbl_all: [str] = label_by_id.values_view_mut()
@@ -219,6 +219,7 @@ priv fn emit_release_dep_index(move dep: ShardDepIndex, width: u64, mut bulk: Ve
     emit_release_map_vecs<blood.link.UnitId, blood.link.LayoutId>(mut const_noms, width)
     emit_release_map_vecs<blood.link.LayoutId, blood.link.LayoutId>(mut nom_edges, width)
     if rt_callee_ids.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdSet(move rt_callee_ids)) }
+    if no_preempt.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdSet(move no_preempt)) }
     if label_by_id.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdStrs(move label_by_id)) }
     if callee_dig.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdHashes(move callee_dig)) }
     if callee_noms.len() != 0u64 { bulk.push(EmitReleaseSlot.UnitIdLayoutVecs(move callee_noms)) }

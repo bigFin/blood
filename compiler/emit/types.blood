@@ -94,6 +94,8 @@ priv struct EmitFlags {
     /// for caller ABI verification before `prune_target_blocks`, but omitted from shards, leaves,
     /// and native/LLVM lowering.
     priv target_dead_units: Set<blood.link.UnitId> = Set.new()
+    /// Closed-bundle units reachable from any `@c_fn(..., signal_safe: true)` callback.
+    priv signal_cone: Set<blood.link.UnitId> = Set.new()
 }
 
 /// Target-pruned reachability facts for one scanned unit on the build's target OS.

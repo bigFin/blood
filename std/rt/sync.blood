@@ -97,6 +97,9 @@ priv shareable extern service PoolSysWin { @c_symbol("blood_rt_pool_entry_win") 
 priv shareable extern service PoolHookSys { @c_symbol("blood_rt_pool_hook") fn hook() -> std.ffi.CFn<u64>; }
 
 @target(os = "linux", os = "macos", os = "windows")
+priv shareable extern service PreemptPollSys { @c_symbol("blood_rt_preempt_poll") fn poll() -> std.ffi.CFn<u64>; }
+
+@target(os = "linux", os = "macos", os = "windows")
 priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64, page: u64, a: u64, b: u64, c: u64) -> u64; }
 
 priv const POOL_HOOK_ENTER: u64 = 1u64;
@@ -108,7 +111,10 @@ priv const POOL_HOOK_EXIT: u64 = 2u64;
 @overflow(trap)
 priv fn pool_hook_addr() -> u64 {
     if std.os.target_os() == 3u8 { 0u64 } else {
-        if false { let _ = pool_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64); () }
+        if false { let _ = pool_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64); pool_preempt_poll() }
+        // Keep an explicit relocation to `blood_rt_preempt_poll` so any binary mapping a pool page
+        // (`PoolTasks` or `OffPoolTasks`) pulls the strong hook alongside `pool_hook_entry`.
+        let _ = std.u64.black_box(std.ffi.CFn.raw(provide { PreemptPollSys } { PreemptPollSys.poll() }));
         std.ffi.CFn.raw(provide { PoolHookSys } { PoolHookSys.hook() })
     }
 }

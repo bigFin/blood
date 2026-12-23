@@ -36,6 +36,9 @@ pub struct EmitFrozenTable {
     apple_objc: bool = false
     simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic
     target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}
+    /// Unit ids excluded from cooperative preemption safepoints (`std.rt`, `std.sync`, `std.hot`,
+    /// `$$own`, runtime callees, anonymous units, signal-safe cones, and lifted closures).
+    no_preempt: Vec<blood.link.UnitId> = []
 }
 
 /// Build deterministic `(UnitId, label)` pairs for every named unit in `prog.units`, resolving

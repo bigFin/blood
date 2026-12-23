@@ -146,7 +146,7 @@ pub struct UnitStructDef { def: u32, hash: LayoutHash, fields: Vec<BirField>, fi
 @derive(bind.Pack)
 pub struct UnitEnumDef { def: u32, hash: Option<LayoutHash>, group: Vec<u32>, variants: Vec<BirVariantDef>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false, label: str = "" }
 @derive(bind.Pack)
-pub struct UnitLeaf { sym: str, function: BirFunction, source: Option<UnitSource> = Option<UnitSource>.None, decl_attrs: str = "" }
+pub struct UnitLeaf { sym: str, function: BirFunction, source: Option<UnitSource> = Option<UnitSource>.None, decl_attrs: str = "", pub preempt: bool = false }
 /// Host-direct `BirOp.QuoteDef` ref mapping a unit-local def slot to its quoted lineage.
 @derive(bind.Pack, Copy)
 pub struct UnitQuote { pub def: u32, pub lin: BirLineage }
@@ -202,6 +202,9 @@ pub struct UnitInput {
     pub nominal_hashes_verified: bool = false,
     /// Quoted-definition lineages keyed by unit-local def slot for host-direct `BirOp.QuoteDef`.
     pub quotes: Vec<UnitQuote> = [],
+    /// Whether to emit cooperative preemption safepoints on loop backedges (64-bit `RtMode.Program`,
+    /// non-runtime-internal units only; default `false` keeps hand-built unit inputs unchanged).
+    pub preempt: bool = false,
 }
 pub fn unit_locate_mode(input: UnitInput) -> LocateMode {
     match input.locate { LocateMode.Off => if input.located { LocateMode.Lines } else { LocateMode.Off }, m => m }

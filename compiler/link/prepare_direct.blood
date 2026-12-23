@@ -823,6 +823,7 @@ pub fn direct_unit_input_with_leaf_pool(
     let lk = DbTyLookup {}
     let (structs, enums) = direct_finish_nominals_with(mut b, env, mut lk)?
     let callees = db_finish_callees(b, env, id, mut lk)?
+    if opts.preempt { for ci in 0u64..callees.len() { if !callees[ci].willreturn { callees[ci].memory = compiler.FnMemory.Impure } } }
     let (runtime, consts) = db_finish_tables(b, env, mut lk)?
     db_fill_fails_types(b, f.fails, types, refs, mut unit_ty_map, mut lk)
     let uf = db_remap_unit_fn_gap(move unit_ty_map, db_def_map(b, refs), move f)?
@@ -844,10 +845,10 @@ pub fn direct_unit_input_with_leaf_pool(
                 let luf = db_remap_unit_fn_gap(move ltm, db_def_map(b, leaf_pool[ci].refs), leaf_pool[ci].function.clone())?
                 if db_leaf_matches_callee(luf, callees[cidx]) {
                     let ldecl = match env.callee_by_id.get_view(cand_id) {
-                        Option.Some(ca) => compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }),
+                        Option.Some(ca) => if opts.preempt && !ca.willreturn { "" } else { compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }) },
                         Option.None => ""
                     }
-                    leaves.push(compiler.UnitLeaf { sym: lsym, function: luf, decl_attrs: ldecl }); leaf_ids.push(cand_id)
+                    leaves.push(compiler.UnitLeaf { sym: lsym, function: luf, decl_attrs: ldecl, preempt: opts.preempt && !env.no_preempt.contains(cand_id) }); leaf_ids.push(cand_id)
                 } else {
                     fail compiler.BodyGap { reason: "attached leaf ABI mismatched callee after remap in direct unit build" }
                 }
@@ -860,7 +861,7 @@ pub fn direct_unit_input_with_leaf_pool(
     let rt_decls = db_select_rt_decls(rt_table, env, uf, eff_steps, opts.unchecked_bounds, b.layout.types, enums, leaves)?
     let self_decl = if steps is compiler.StepCount.Off {
         match env.callee_by_id.get_view(id) {
-            Option.Some(ca) => compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }),
+            Option.Some(ca) => if opts.preempt && !ca.willreturn { "" } else { compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }) },
             Option.None => ""
         }
     } else { "" }
@@ -878,6 +879,7 @@ pub fn direct_unit_input_with_leaf_pool(
         apple_objc: opts.apple_objc, simd_isa: opts.simd_isa, rt_mode: opts.rt_mode,
         target_attrs: opts.target_attrs.clone(), nominal_hashes_verified: true,
         quotes,
+        preempt: opts.preempt && !env.no_preempt.contains(id),
     }
     DirectUnitWithLeaves { defs: DirectUnitInputDefs { input, folded: b.def_list }, leaf_ids }
 }

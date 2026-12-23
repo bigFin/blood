@@ -120,10 +120,14 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     let nominal_label_by_id = Map.with_capacity<blood.link.LayoutId, str>(table.nominal_labels.len())
     for pair in move table.nominal_labels { let (lh, lbl) = move pair; nominal_label_by_id.insert(lh, move lbl) }
     let nominal_hash_by_id = blood.link.direct_env_build_nominal_hashes(nominal_by_id)
-    let env = blood.link.DirectEmitEnv { callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name, rt_index, rt_type_deps, label_by_id, nominal_label_by_id, nominal_hash_by_id, switch_arm_inline_ids }
+    let no_preempt = Set.with_capacity<blood.link.UnitId>(table.no_preempt.len() + rt_callee_ids.len())
+    for u in move table.no_preempt { let _ = no_preempt.insert(u) }
+    for u in rt_callee_ids.items_view() { let _ = no_preempt.insert(u) }
+    let env = blood.link.DirectEmitEnv { callee_by_id, failure_by_id, nominal_by_id, const_by_id, rt_by_name: env_rt_by_name, rt_index, rt_type_deps, label_by_id, nominal_label_by_id, nominal_hash_by_id, switch_arm_inline_ids, no_preempt }
     let opts = blood.link.UnitDirectOptions {
         target: target_str.clone(), located: false, unchecked_bounds,
         recoverable_handles, apple_objc, simd_isa, rt_mode: table.rt_mode, target_attrs,
+        preempt: target_supports_preempt(target_str, table.rt_mode),
     }
     let debug_labels = Map.new<blood.link.LayoutId, str>()
     for (id, name) in table.debug_labels { debug_labels.insert(id, name.clone()) }

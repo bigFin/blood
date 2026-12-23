@@ -2668,7 +2668,7 @@ test "dep digests with reused scratch buffers, precomputed CVs, and parallel con
         failure: Option.None,
     }
     let cb: Vec<u8> = Vec.filled(512u64, 0xaau8)
-    let (cd_long, cn_long) = emit_callee_dep_digest_into(ce_long, labels_map, mut cb)
+    let (cd_long, cn_long) = emit_callee_dep_digest_into(ce_long, labels_map, false, mut cb)
     let ref_cb_long = blood.codec.pack(ce_long)
     bind.Pack.pack("pkg.very.long.module.path.callee_with_failure_set_and_extra_label_bytes", mut ref_cb_long.items)
     assert cd_long.eq(blood.digest("b2.shard.callee.v2", ref_cb_long.view_of()))
@@ -2676,7 +2676,7 @@ test "dep digests with reused scratch buffers, precomputed CVs, and parallel con
     let empty_labels = Map.new<blood.link.UnitId, str>()
     assert !cd_long.eq(emit_callee_dep_digest_ref(ce_long, empty_labels).0)
 
-    let (cd_short, cn_short) = emit_callee_dep_digest_into(ce_short, labels_map, mut cb)
+    let (cd_short, cn_short) = emit_callee_dep_digest_into(ce_short, labels_map, false, mut cb)
     let ref_cb_short = blood.codec.pack(ce_short)
     assert cd_short.eq(blood.digest("b2.shard.callee.v2", ref_cb_short.view_of()))
     assert cn_short.len() == 0u64

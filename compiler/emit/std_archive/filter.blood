@@ -159,6 +159,7 @@ priv fn plan_std_archive_filter(
     let matched_nodes = Map.new<blood.query.CloseNode, u32>()
     let nc = emit_refs_cache()
     let has_sources = sources.len() > 0u64
+    let preempt_poll_id = blood.link.unit_id_name(compiler.public_symbol("std.rt.pool_preempt_poll"))
     for node in inp.fn_units.keys_view() {
         let Option.Some(fu) = inp.fn_units.get_view(node) else { continue }
         let syms = (try emit_unit_syms(fu.id, dep.label_by_id)).ok() ?? return Option.None
@@ -166,7 +167,7 @@ priv fn plan_std_archive_filter(
         let Option.Some(ai) = arch_by_sym.get_cloned(raw) else { continue }
         let au = index.units[ai]
         let stamp = std_archive_unit_stamp_with_sources(dep, fu, sources, has_sources, mut nc)
-        if fu.counted || fu.content != au.content || stamp != au.unit_stamp {
+        if fu.id == preempt_poll_id || fu.counted || fu.content != au.content || stamp != au.unit_stamp {
             let _ = blocked.push(au.member.to_u64())
             any_blocked = true
         } else {

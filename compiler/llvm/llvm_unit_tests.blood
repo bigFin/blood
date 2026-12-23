@@ -452,7 +452,7 @@ test "typed runtime declarations preserve named types and aligns and cover every
     let ty_count: u64 = 0
     for i in 0..rt_lines.len() {
         let l = rt_lines[i]
-        if l.starts_with("define ") && !l.starts_with("define private ") && !l.contains("@blood_restore_abnormal_exit") && !l.contains("@__b2_stage_ids_ptr") { def_count = def_count + 1 }
+        if l.starts_with("define ") && !l.starts_with("define private ") && !l.contains("@blood_restore_abnormal_exit") && !l.contains("@__b2_stage_ids_ptr") && !l.contains("@blood_rt_preempt_poll") { def_count = def_count + 1 }
         // The root, TLS and thread-id singletons each unit declares itself, at its mode (`rt_cell_global`).
         else if l.starts_with("@__blood_rt_root ") || l.starts_with("@__blood_rt_tls ") || l.starts_with("@__blood_tls_tid ") { continue }
         else if l.starts_with("@") && l.contains(" = hidden ") { glob_count = glob_count + 1 }

@@ -59,7 +59,7 @@ test "preempt_llvm: hoisted safepoint passes clang -x ir -O2 -c on 512B/256B TLS
     body.push("  %cmp = icmp ult i64 %i, %n\n  br i1 %cmp, label %latch, label %exit\nlatch:\n  %na = add i64 %acc, %i\n  %ni = add i64 %i, 1\n")
     body.push(sp_ir)
     body.push("exit:\n  ret i64 %acc\n}\n")
-    assert !body.contains("getelementptr inbounds i8, ptr %pmp_tp_")
+    assert !body.contains("getelementptr inbounds i8, ptr %")
     assert body.contains(", i64 344") && body.contains("load atomic i64, ptr %pmp_ptr_")
 
     let rc = rt_singleton(RtSingleton.Tls)
@@ -94,6 +94,74 @@ test "preempt_llvm: hoisted safepoint passes clang -x ir -O2 -c on 512B/256B TLS
                 let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
                 std.r#test.assert_msg(rout.status is std.sys.Exit.Code { code: 0 }, "preempt e2e failed")
             }
+        }
+    }
+}
+
+priv fn pmp_unit_fn(move blocks: Vec<BirBlock>) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let inst_own = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let blocks_own: Vec<BlockOwnership> = [
+        BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), inst_own.clone()) }
+        for b in blocks
+    ]
+    BirFunction {
+        counted: Option.Some(FnOwnership { slots: [], regs: [no_rc], blocks: blocks_own }),
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [], reg_types: [0u32], blocks,
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+test "preempt_wire: emit_fn_unit instruments looping units with entry_alloca, preserves acyclic/leaf memory(none), and passes clang -O2 (plain + located)" {
+    let m_leaf = empty_module()
+    m_leaf.types = [BirTypeNode.Unit]
+    m_leaf.refs = [tcallee(0xF001u64)]
+    m_leaf.functions = [BirFunctionEntry { def: 0u32, function: pmp_unit_fn([
+        quiet_block(0u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], BirTerminator.Return { value: 0u32, origin: Option.None }),
+    ]) }]
+    let m_loop = empty_module()
+    m_loop.types = [BirTypeNode.Unit]
+    m_loop.refs = [tcallee(0xF002u64)]
+    m_loop.functions = [BirFunctionEntry { def: 0u32, function: pmp_unit_fn([
+        quiet_block(0u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], BirTerminator.Jump { target: 1u32 }),
+        quiet_block(1u32, [quiet_inst(BirOp.Const { dst: 0u32, value: BirLiteral.Unit })], BirTerminator.Jump { target: 0u32 }),
+    ]) }]
+    let w_leaf = BirWire { target: "aarch64-apple-darwin", module: m_leaf.clone(), library: Option<AbiPlan>.None, entry_abi: EntryAbi.Program, arena_capacity_bytes: 0u64, unchecked_bounds: false }
+    let w_loop = BirWire { target: "aarch64-apple-darwin", module: m_loop, library: Option<AbiPlan>.None, entry_abi: EntryAbi.Program, arena_capacity_bytes: 0u64, unchecked_bounds: false }
+    let u_leaf = ir_probe_unit(w_leaf, [])?
+    let u_loop = ir_probe_unit(w_loop, [])?
+    let leaf_off = emit_fn_unit(u_leaf)?
+    let leaf_on = emit_fn_unit(UnitInput { preempt: true, ..u_leaf.clone() })?
+    assert leaf_off == leaf_on && !leaf_on.contains("@blood_rt_preempt_poll") && leaf_on.contains("memory(none)")
+    let e_ae = Emit { flags: unit_flags(), out: "", md: module_metadata_at(0u64), traps: trap_table(), glue: [], memo: emit_memo(m_leaf), bounds: BoundsPolicy.Checked }
+    let lf = m_leaf.functions[0].function.clone()
+    let lown = match move lf.counted { Option.Some(o) => o, Option.None => fail BodyGap { reason: "missing own" } }
+    lf.counted = Option.None
+    let labi = for_function(m_leaf, mut e_ae.memo.abi, lf)
+    let lrun = FnEmit {
+        ctx: FnCtx { f: move lf, target: LlvmTarget.Aarch64MacOs, abi: labi, ownership: move lown, strings: static_strings() },
+        key: SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }, steps: StepCount.Off,
+        ops: body_ops(m_leaf.functions[0].function), scan: check_scan(), loop_hint: LoopHint.Normal,
+        linkage: IrLinkage.AvailableExternally, preempt: true,
+    }
+    let ldef = emit_function(mut e_ae, mut lrun, m_leaf)?
+    assert ldef.attrs.contains("memory(none)") && !ldef.body.contains("@blood_rt_preempt_poll")
+
+    let loop_off = emit_fn_unit(u_loop)?
+    let loop_on = emit_fn_unit(UnitInput { preempt: true, ..u_loop.clone() })?
+    assert !loop_off.contains("@blood_rt_preempt_poll")
+    assert loop_on.contains("@blood_rt_preempt_poll") && loop_on.contains("@blood_preempt_zero")
+    assert loop_on.contains("load atomic i64, ptr %pmp_ptr_") && loop_on.contains(", %entry_alloca ]")
+    assert !loop_on.contains("memory(none)")
+    let loop_loc = emit_fn_unit(UnitInput { preempt: true, locate: LocateMode.Lines, source: Option.Some(UnitSource { file: "spin.blood", name: "spin", line: 1u32 }), ..u_loop.clone() })?
+    let loop_wasm = emit_fn_unit(UnitInput { target: "wasm32-unknown-unknown", preempt: true, rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Unknown), ..u_loop })?
+    assert !loop_wasm.contains("@blood_rt_preempt_poll")
+    provide { std.os.Libc } {
+        let cc: str = ir_judge_cc()
+        if cc.len() > 0u64 {
+            ir_judge(cc, "preempt_unit_on", loop_on)?
+            ir_judge(cc, "preempt_unit_loc", loop_loc)?
         }
     }
 }

@@ -570,6 +570,9 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
     if !target_is_windows(target) {
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT}() #0 {\nret void\n}\n")
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}() #0 {\nret void\n}\n")
+        if target_ptr_width(target) is PtrWidth.B64 {
+            out.push("define weak ${link}void @${RT_HOOK_PREEMPT_POLL}() cold noinline #0 {\nret void\n}\n")
+        }
         out.push(DEFINE_STAGE_IDS_PTR)
         return
     }
@@ -584,6 +587,11 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
         RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC,
         "__b2_stage_ids_ptr",
     ]
+    if target_ptr_width(target) is PtrWidth.B64 {
+        ensure_rt_decl(mut out, "@blood_rt_preempt_poll", PREEMPT_DECL_POLL)
+        out.push("define void @__blood_default_blood_rt_preempt_poll() cold noinline #0 {\nret void\n}\n")
+        hooks.push(RT_HOOK_PREEMPT_POLL.clone())
+    }
     if mode is TrapBodyMode.Library { hooks.push(RT_HOOK_SCOPE_UNWIND.clone()) }
     ensure_coff_alternatenames(mut out, hooks)
 }

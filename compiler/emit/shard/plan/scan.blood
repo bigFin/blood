@@ -446,10 +446,32 @@ priv struct UncachedScanRow {
     priv local_frame: bool
     priv local_may_alloc: bool
     priv has_heap_budget: bool
+    priv signal_safe: bool
     priv wops: u64
     priv inline_class: ScanInlineClass
     priv calls: Vec<(blood.link.UnitId, u64)>
     priv leaf: Option<LeafCandSummary>
+}
+
+priv fn emit_signal_cone(edges: Map<blood.link.UnitId, blood.link.UnitEdges>, move roots: Vec<blood.link.UnitId>) -> Set<blood.link.UnitId> {
+    if roots.len() == 0u64 { return Set.new<blood.link.UnitId>() }
+    let cone = Set.with_capacity<blood.link.UnitId>(roots.len() * 2u64)
+    let vals = edges.values_view()
+    let indirect_expanded = false
+    let todo = move roots
+    loop {
+        let cur = todo.pop() ?? break
+        if !cone.insert(cur) { continue }
+        if edges.get_view(cur) is Option.Some(ue) {
+            for ce in ue.callees { if !cone.contains(ce) { todo.push(ce) } }
+            for mf in ue.make_fn_targets { if !cone.contains(mf) { todo.push(mf) } }
+            if !indirect_expanded && ue.indirect_calls is blood.link.IndirectCallUse.CallsClosures {
+                indirect_expanded = true
+                for i in 0u64..vals.len { for t in vals[i].make_fn_targets { if !cone.contains(t) { todo.push(t) } } }
+            }
+        }
+    }
+    cone
 }
 
 /// Decode every unit exactly once and read all it says: arena and process use, its call edges
@@ -498,6 +520,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             local_frame: local.frame,
             local_may_alloc: alloc_facts.local_may_alloc,
             has_heap_budget: alloc_facts.has_heap_budget,
+            signal_safe: dec.function.signal_safe,
             wops: rw,
             inline_class: ric,
             calls: rcalls,
@@ -511,6 +534,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let local_frame = Map.new<blood.link.UnitId, bool>()
     let local_alloc = Map.new<blood.link.UnitId, bool>()
     let heap_budget_units = Set.new<blood.link.UnitId>()
+    let signal_roots: Vec<blood.link.UnitId> = []
     let arena = ArenaUse.Absent; let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
     let leaves: Vec<LeafCandSummary> = []
@@ -529,6 +553,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         let prev_alloc = local_alloc.get_cloned(uid) ?? false
         local_alloc.insert(uid, row.local_may_alloc || prev_alloc)
         if row.has_heap_budget { let _ = heap_budget_units.insert(uid) }
+        if row.signal_safe { signal_roots.push(uid) }
         if collect_leaves {
             wops.insert(uid, row.wops)
             emit_record_inline_class(mut inline_class, uid, row.inline_class)
@@ -539,10 +564,11 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         i += 1u64
     }
     let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
+    let signal_cone = emit_signal_cone(edges, move signal_roots)
     (EmitFlags {
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
-        alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+        alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead, signal_cone,
     }, leaves, ReleaseShardHints { wops, calls, inline_class })
 }
 
@@ -728,17 +754,99 @@ priv fn emit_collect_nominals(mut prog: blood.query.ClosedBundle, nominal_labels
     (nominals, nom_label_rows)
 }
 
-priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, step_cone: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
+priv fn symbol_is_preempt_excluded_base(sym: compiler.SymbolName) -> bool {
+    match sym {
+        compiler.SymbolName.Public { qualified, .. } =>
+            qualified.starts_with("std.rt.")
+                || qualified.starts_with("std.sync.")
+                || qualified == "std.hot"
+                || qualified.starts_with("std.hot.")
+        compiler.SymbolName.Private { file, .. } =>
+            file == "$$own"
+                || file.starts_with("std/rt/")
+                || file.starts_with("std/sync/")
+                || file == "std/hot.blood"
+                || file.starts_with("std/hot/")
+        compiler.SymbolName.Lifted { .. } | compiler.SymbolName.Entry { .. } => false
+    }
+}
+
+priv fn bundle_preempt_excluded(prog: blood.query.ClosedBundle, rt_callees: Vec<blood.link.CalleeAbi>, signal_cone: Set<blood.link.UnitId>) -> Vec<blood.link.UnitId> {
+    let seen_uid = Set.new<blood.link.UnitId>()
+    let seen_hash = Set.new<compiler.SymbolHash>()
+    let out: Vec<blood.link.UnitId> = []
+    for rc in rt_callees {
+        if seen_uid.insert(rc.id) { out.push(rc.id) }
+        if rc.id is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+    }
+    for su in signal_cone.items_view() {
+        if seen_uid.insert(su) { out.push(su) }
+        if su is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+    }
+    for i in 0u64..prog.units.len() {
+        let uid = prog.units[i].id
+        match prog.units[i].unit.symbol {
+            Option.None => {
+                if seen_uid.insert(uid) { out.push(uid) }
+            }
+            Option.Some(sym_name) => {
+                if symbol_is_preempt_excluded_base(sym_name) {
+                    if seen_uid.insert(uid) { out.push(uid) }
+                    if uid is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+                    match sym_name {
+                        compiler.SymbolName.Public { qualified, inst: Option.Some(_) } => {
+                            let _ = seen_hash.insert(compiler.symbol_hash(compiler.public_symbol(qualified)))
+                        }
+                        compiler.SymbolName.Private { file, name, inst: Option.Some(_) } => {
+                            let _ = seen_hash.insert(compiler.symbol_hash(compiler.private_symbol(file, name)))
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    // Propagate exclusion to closures lifted from any excluded parent (fixed point over nesting).
+    loop {
+        let grew = false
+        for i in 0u64..prog.units.len() {
+            let uid = prog.units[i].id
+            if seen_uid.contains(uid) { continue }
+            if prog.units[i].unit.symbol is Option.Some(compiler.SymbolName.Lifted { parent, .. }) && seen_hash.contains(parent) {
+                let _ = seen_uid.insert(uid)
+                out.push(uid)
+                if uid is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+    out
+}
+
+priv fn target_supports_preempt(triple: str, rt_mode: compiler.RtMode) -> bool {
+    if !(rt_mode is compiler.RtMode.Program) { return false }
+    match compiler.target_from_triple(triple) {
+        Option.Some(t) => compiler.target_ptr_width(t) is compiler.PtrWidth.B64
+        Option.None => false
+    }
+}
+
+priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, step_cone: Set<blood.link.UnitId>, signal_cone: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
     let rt_by_name: Vec<FrozenRtNameEntry> = Vec.with_capacity(prog.rt_by_name.len())
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
+    let preempt_on = target_supports_preempt(prog.target, prog.rt_mode)
+    let no_preempt: Vec<blood.link.UnitId> = if preempt_on { bundle_preempt_excluded(prog, rt_callees, signal_cone) } else { [] }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len()); let has_step = step_cone.len() > 0u64
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }
         let abi = rc.abi
         if has_step && step_cone.contains(uid) { abi.memory = compiler.FnMemory.Impure; abi.willreturn = false }
+        if preempt_on && !abi.willreturn { abi.memory = compiler.FnMemory.Impure }
         callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline })
     }
     if has_step { for rc in mut rt_callees { if step_cone.contains(rc.id) { rc.memory = compiler.FnMemory.Impure; rc.willreturn = false } } }
-    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs }
+    if preempt_on { for rc in mut rt_callees { if !rc.willreturn { rc.memory = compiler.FnMemory.Impure } } }
+    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs, no_preempt }
 }

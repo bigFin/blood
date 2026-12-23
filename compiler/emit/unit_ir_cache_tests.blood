@@ -1748,9 +1748,9 @@ test "emit_scan_file rejects hard-linked and unlinked inodes for snapshot matchi
     }
 }
 
-test "scan-table v18 round-trips ScanInlineClass and emit_record_inline_class keeps Plain absent" {
-    assert emit_scan_file_path("/tmp/objs", false).ends_with("scan-table.v18")
-    assert emit_scan_file_path("/tmp/objs", true).ends_with("scan-table.v18.release")
+test "scan-table v19 round-trips ScanInlineClass and emit_record_inline_class keeps Plain absent" {
+    assert emit_scan_file_path("/tmp/objs", false).ends_with("scan-table.v19")
+    assert emit_scan_file_path("/tmp/objs", true).ends_with("scan-table.v19.release")
     let classes: Vec<ScanInlineClass> = [ScanInlineClass.Plain, ScanInlineClass.Always, ScanInlineClass.Never, ScanInlineClass.Cold]
     let rows: Vec<CachedUnitScan> = [
         CachedUnitScan { inline_class: classes[i], ..uic_scan_row(990_000u64 + i, i, false) }
@@ -1839,7 +1839,7 @@ priv fn uic_edge(uid: blood.link.UnitId, cs: Vec<blood.link.UnitId>) -> blood.li
     blood.link.UnitEdges { id: uid, step_budget: blood.link.UnitStepBudget.None, callees: cs.clone(), indirect_calls: blood.link.IndirectCallUse.None, make_fn_targets: [] }
 }
 
-test "scan-table v17 separates os_tag keys, round-trips TargetReachScan, and prunes only target-dead units" {
+test "scan-table v19 separates os_tag keys, round-trips TargetReachScan, and prunes only target-dead units" {
     let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 9920u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
     let rt_bytes = blood.codec.pack(uic_hash(19u64))
     let em_bytes = blood.codec.pack(emitter)

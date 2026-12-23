@@ -188,8 +188,22 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
     let has_cont_req: bool = run.cont_req is Option.Some
-    let mem: str = if has_cont_req { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
-    let decl_attrs: str = if !has_cont_req && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let has_backedge: bool = for bi in 0u64..f.blocks.len() { if term_branches_back(f.blocks[bi].term, f.blocks[bi].id) { break true } } else { false }
+    let mem: str = if has_cont_req {
+        ""
+    } else {
+        let eff: FnEffect = fn_effect_summary(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps)
+        if run.preempt && !eff.willreturn {
+            ""
+        } else {
+            let out_m: str = render_memory_attrs(eff.memory)
+            if !(run.linkage is IrLinkage.AvailableExternally) && !(eff.memory is FnMemory.Impure) && eff.willreturn {
+                out_m.push("willreturn mustprogress ")
+            }
+            out_m
+        }
+    }
+    let decl_attrs: str = if !has_cont_req && (steps is StepCount.Off) && (!run.preempt || run.decl_attrs.contains("willreturn")) { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
@@ -288,6 +302,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
+    if run.preempt && !has_cont_req && (has_backedge || tre.active) && preempt_fn_eligible(c.target, c.rt_mode, f, run.state, run.unit_name, false) {
+        let (pp, _done) = preempt_emit_entry(mut e.out, mut run.state, c, "entry_alloca")?
+        run.preempt_ptr = pp
+    }
     fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots)
     let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
         dwarf_variables(mut e, m, c, run.state.frame.slots, homes.slots, src, sp)
@@ -521,6 +539,12 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
             }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
+                if run.preempt_ptr.len() > 0u64 {
+                    let pn: u64 = fresh_tmp(mut run.state)
+                    let pgo: str = "pmp_go_$pn"
+                    let _ = preempt_emit_safepoint(mut e.out, mut run.state, run.preempt_ptr, pgo)?
+                    e.out.push(pgo); e.out.push(":\n")
+                }
                 emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
                 break true
@@ -685,10 +709,26 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
         if jt.active && jt.edge_start[b] < jt.edge_end[b] {
             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
-            if term_branches_back(term, id) { run.state.looped = true }
+            if term_branches_back(term, id) {
+                run.state.looped = true
+                if run.preempt_ptr.len() > 0u64 {
+                    let pn: u64 = fresh_tmp(mut run.state)
+                    let pgo: str = "pmp_go_$pn"
+                    let _ = preempt_emit_safepoint(mut e.out, mut run.state, run.preempt_ptr, pgo)?
+                    e.out.push(pgo); e.out.push(":\n")
+                }
+            }
             push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, term, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, Option<u64>.Some(b))?
         } else {
-            if term_branches_back(run.ctx.f.blocks[b].term, id) { run.state.looped = true }
+            if term_branches_back(run.ctx.f.blocks[b].term, id) {
+                run.state.looped = true
+                if run.preempt_ptr.len() > 0u64 {
+                    let pn: u64 = fresh_tmp(mut run.state)
+                    let pgo: str = "pmp_go_$pn"
+                    let _ = preempt_emit_safepoint(mut e.out, mut run.state, run.preempt_ptr, pgo)?
+                    e.out.push(pgo); e.out.push(":\n")
+                }
+            }
             let pred: str = if run.ctx.f.blocks[b].term is BirTerminator.Return { if cont_cur_pred.len() > 0u64 { cont_cur_pred.clone() } else { let p: str = "bb_"; p.push_u64(id.to_u64()); p } } else { "" }
             if has_loop_pre {
                 push_term_with_idioms(mut e.out, mut run.state, mut e.memo, TermEmitCtx { c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b), pred, targets: TermTarget.LoopGuards { from_bb: id, idioms: run.flow.loop_idioms, cow_hoists: run.flow.cow_hoists }, block: Option<u64>.Some(b) }, run.ctx.f.blocks[b].term, mut ret, mut cm)?

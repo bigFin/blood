@@ -297,8 +297,8 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
 }
 
 test "Windows COFF !llvm.linker.options alternatename merges without duplicates and ignores comments or strings" {
-    let want_prog = "!llvm.linker.options = !{!0, !1, !2}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n"
-    let want_lib = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n"
+    let want_prog = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:blood_rt_preempt_poll=__blood_default_blood_rt_preempt_poll\"}\n"
+    let want_lib = "!llvm.linker.options = !{!0, !1, !2, !3, !4}\n!0 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!2 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!3 = !{!\"/alternatename:blood_rt_preempt_poll=__blood_default_blood_rt_preempt_poll\"}\n!4 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n"
 
     // Program-mode weak stubs followed by export-frame scope unwind merges !3 instead of dropping it.
     let prog_then_exp: str = ""
@@ -317,7 +317,7 @@ test "Windows COFF !llvm.linker.options alternatename merges without duplicates 
     let want_scope_only = "!llvm.linker.options = !{!0}\n!0 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n"
     assert exp_then_lib.contains(want_scope_only)
     push_among_handler_for(mut exp_then_lib, "hidden ", true, 8u64, LlvmTarget.Aarch64Windows)
-    let want_rev = "!llvm.linker.options = !{!0, !1, !2, !3}\n!0 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!2 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!3 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n"
+    let want_rev = "!llvm.linker.options = !{!0, !1, !2, !3, !4}\n!0 = !{!\"/alternatename:blood_rt_scope_unwind=__blood_default_blood_rt_scope_unwind\"}\n!1 = !{!\"/alternatename:blood_restore_abnormal_exit=__blood_default_blood_restore_abnormal_exit\"}\n!2 = !{!\"/alternatename:blood_restore_abnormal_exit_async=__blood_default_blood_restore_abnormal_exit_async\"}\n!3 = !{!\"/alternatename:__b2_stage_ids_ptr=__blood_default___b2_stage_ids_ptr\"}\n!4 = !{!\"/alternatename:blood_rt_preempt_poll=__blood_default_blood_rt_preempt_poll\"}\n"
     assert exp_then_lib.contains(want_rev)
     assert std.text.count(exp_then_lib, "!llvm.linker.options =") == 1u64
 

@@ -749,6 +749,12 @@ pub struct FnEmit {
     cont_req: Option<ContSplitRequest> = Option<ContSplitRequest>.None
     /// Cell-bound continuation plan populated by `prepare_function` when `cont_req` is `Some`.
     cont_plan: Option<ContEmitPlan> = Option<ContEmitPlan>.None
+    /// Emit cooperative preemption safepoints on loop backedges when eligible (default `false`).
+    preempt: bool = false
+    /// Canonical `fn_<hex>` unit name for `unit_name_is_step_uncounted` filtering.
+    unit_name: str = ""
+    /// Hoisted `ST_PREEMPT` flag pointer populated by `prepare_function` when safepoints are active.
+    preempt_ptr: str = ""
 }
 
 /// Maximum direct call sites in the owning shard for forcing a small `Internal` `buf<T>` leaf

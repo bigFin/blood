@@ -72,6 +72,7 @@ priv fn emit_scan_decode_one(
         local_frame: local.frame,
         local_may_alloc: alloc_facts.local_may_alloc,
         has_heap_budget: alloc_facts.has_heap_budget,
+        signal_safe: dec.function.signal_safe,
         process: dec.process is blood.link.ProcessUse.Used,
         edges,
         resolved,
@@ -340,6 +341,7 @@ priv fn emit_scan_merge(
     let local_frame = Map.with_capacity<blood.link.UnitId, bool>(n)
     let local_alloc = Map.with_capacity<blood.link.UnitId, bool>(n)
     let heap_budget_units = Set.new<blood.link.UnitId>()
+    let signal_roots: Vec<blood.link.UnitId> = []
     let arena = ArenaUse.Absent
     let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
@@ -356,7 +358,7 @@ priv fn emit_scan_merge(
         let cu = prog.units[i]
         let CachedUnitScan {
             key: _, uses_arena: ua, arena_pre_adopt: apa, local_arena: la, local_frame: lf,
-            local_may_alloc: lma, has_heap_budget: hhb,
+            local_may_alloc: lma, has_heap_budget: hhb, signal_safe: ss,
             process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
             marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: _,
         } = move row
@@ -392,6 +394,7 @@ priv fn emit_scan_merge(
             let _ = local_alloc.ensure(cu.id, false)
         }
         if hhb { let _ = heap_budget_units.insert(cu.id) }
+        if ss { signal_roots.push(cu.id) }
         if rp { proc = blood.link.ProcessUse.Used }
         if collect_leaves {
             wops.insert(cu.id, rw)
@@ -411,6 +414,7 @@ priv fn emit_scan_merge(
     }
     if i < n { fail EmitFault.BodyGap { item: "#${prog.units[i].content.a}", reason: "missing scan row" } }
     let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
+    let signal_cone = emit_signal_cone(edges, move signal_roots)
     // For duplicate UnitIds, only the final edges row retained in `edges` supplies `make_fns`.
     let make_fns: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = if collect_leaves {
         let mf = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
@@ -433,7 +437,7 @@ priv fn emit_scan_merge(
         flags: EmitFlags {
             arena, process: proc, arena_pre_adopt,
             step_cone: cones.step_cone, arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
-            alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+            alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead, signal_cone,
         },
         leaves, hints: ReleaseShardHints { wops, calls, sites, has_sites: collect_leaves, make_fns, inline_class }, all_refs, hits, misses: n_misses,
     }

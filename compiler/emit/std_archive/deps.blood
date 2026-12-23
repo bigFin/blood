@@ -246,7 +246,7 @@ priv fn std_archive_record_ir_ref(
     sym_to_members: Map<str, Vec<u32>>,
     mut adj: Set<u32>,
 ) {
-    if sym.len == 0u64 || sym.starts_with("llvm.") || local_defs.contains(sym) { return }
+    if sym.len == 0u64 || sym.starts_with("llvm.") || sym == "blood_rt_preempt_poll" || local_defs.contains(sym) { return }
     if sym_to_members.get_view(sym) is Option.Some(providers) {
         for target in providers.view_of() {
             if target != self_u { let _ = adj.insert(target) }
