@@ -8,6 +8,7 @@ priv fn assert_err_eq(got: Result<bool, Error>, expected: Error) {
     }
 }
 
+// Keep parser fixtures independent of thrift_write.blood so a writer bug cannot mask a decoder bug.
 priv fn push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
     let v: u64 = v_in
     loop {

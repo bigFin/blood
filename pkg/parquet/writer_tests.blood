@@ -1,0 +1,466 @@
+/// Drain behavior, page layout, footer statistics, and positioned reads of writer output.
+namespace parquet
+
+priv fn writer_fixture_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("measure", .Float64, true),
+        arrow.Field.new("flag", .Boolean, true),
+        arrow.Field.new("text", .Utf8, true),
+        arrow.Field.new("raw", .Binary, true),
+    ])
+}
+
+priv fn writer_fixture_batch(group: u64) -> arrow.RecordBatch fails { arrow.Error } {
+    let id = arrow.Int64Builder.new()
+    let measure = arrow.Float64Builder.new()
+    let flag = arrow.BooleanBuilder.new()
+    let text = arrow.StringBuilder.new()
+    let raw = arrow.BinaryBuilder.with_capacity(13, 26)
+    // Include a padding row so the writer sees sliced, non-zero Arrow offsets.
+    for i in 0u64..14 {
+        id.append(group.to_i64() * 100 + i.to_i64() - 7)
+        if group == 1 || (group == 0 && i % 4 == 0) {
+            measure.append_null()
+            flag.append_null()
+            text.append_null()
+            raw.append_null()
+        } else {
+            let value: f64 = if group == 2 || i == 3 { std.f64.from_bits(0x7ff8_0000_0000_002a) }
+                else if i % 2 == 0 { std.f64.from_bits(0x8000_0000_0000_0000) } else { 0.0 }
+            measure.append(value)
+            flag.append(i % 3 == 0)
+            if i % 2 == 0 {
+                text.append("é🦀")?
+                raw.append([255, i.to_u8()])?
+            } else {
+                text.append(if i == 1 { "" } else { "a" })?
+                raw.append([0, 255])?
+            }
+        }
+    }
+    let batch = arrow.RecordBatch.new(writer_fixture_schema(), [
+        id.finish(), measure.finish(), flag.finish(),
+        text.finish(), raw.finish(),
+    ])?
+    batch.into_slice(1, 13)?
+}
+
+priv fn write_fixture_file(codec: Writer.Codec, empty: bool) -> std.bytes.Bytes fails { Error, arrow.Error } {
+    let out = std.bytes.Bytes.new()
+    let file = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_fixture_schema(), Writer.Options {
+        codec, max_page_bytes: 74, max_rows_per_page: 13,
+    }, mut out)?
+    file.push_bytes(out.view_of())
+    out.clear()
+    let blank = arrow.RecordBatch.new_empty(move writer_fixture_schema())?
+    w.write_row_group(blank, mut out)?
+    assert out.is_empty()
+    if !empty {
+        for group in 0u64..3 {
+            w.write_row_group(writer_fixture_batch(group)?, mut out)?
+            file.push_bytes(out.view_of())
+            out.clear()
+        }
+    }
+    w.finish(mut out)?
+    file.push_bytes(out.view_of())
+    file
+}
+
+priv fn writer_fixture_footer(file: [u8]) -> ByteRange fails { Error } {
+    footer_range(file.len(), file[file.len() - 8..file.len()])?
+}
+
+priv fn read_written_group(file: [u8], meta: FileMetaData, group: u64, columns: [u64]) -> arrow.RecordBatch fails { Error } {
+    let plan = plan_row_group(meta, writer_fixture_footer(file)?, group, columns)?
+    let r = RowGroupReader.new(move plan, ScanLimits {})?
+    while r.next_range() is .Some(next) {
+        r.push_range(next, file[next.offset..next.offset + next.length])?
+    }
+    r.finish()?
+}
+
+priv fn assert_written_column(actual: arrow.Array, expected: arrow.Array) {
+    assert actual.data_type() == expected.data_type()
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual.is_valid(i) == expected.is_valid(i) }
+    match actual {
+        .Primitive(a) => {
+            assert (if expected is .Primitive(b) {
+                let av = a.raw_values()
+                let bv = b.raw_values()
+                (for i in 0..a.len() {
+                    if a.is_valid(i) && !std.slice.eq(av[i * 8..i * 8 + 8], bv[i * 8..i * 8 + 8]) { break false }
+                } else { true })
+            } else { false })
+        },
+        .Boolean(a) => {
+            assert (if expected is .Boolean(b) {
+                (for i in 0..a.len() {
+                    if a.is_valid(i) && a.value(i) != b.value(i) { break false }
+                } else { true })
+            } else { false })
+        },
+        .Binary(a) => {
+            assert (if expected is .Binary(b) {
+                (for i in 0..a.len() {
+                    if a.is_valid(i) && !std.slice.eq(a.bytes_at(i), b.bytes_at(i)) { break false }
+                } else { true })
+            } else { false })
+        },
+        _ => assert false,
+    }
+}
+
+priv fn assert_chunk_pages(file: [u8], cm: ColumnMetaData, max_page_bytes: u64) -> u64 fails { Error } {
+    let offset = cm.data_page_offset.to_u64()
+    let end = offset + cm.total_compressed_size.to_u64()
+    let at = offset
+    let uncompressed: i64 = 0
+    let rows: i32 = 0
+    let pages: u64 = 0
+    while at < end {
+        let start = at
+        let (h, body) = parse_page_header(file[0..end], at)?
+        let .Some(v1) = h.data_v1 else { fail .InvalidPage }
+        assert v1.encoding == .Plain
+        assert v1.def_level_encoding == .Rle
+        assert h.uncompressed_page_size > 0 && h.uncompressed_page_size.to_u64() <= max_page_bytes
+        rows += v1.num_values
+        uncompressed += (body - start).to_i64() + h.uncompressed_page_size.to_i64()
+        at = body + h.compressed_page_size.to_u64()
+        pages += 1
+    }
+    assert at == end
+    assert uncompressed == cm.total_uncompressed_size
+    assert rows.to_i64() == cm.num_values
+    pages
+}
+
+priv fn verify_writer_fixture(codec: Writer.Codec) fails { Error, arrow.Error } {
+    let file = write_fixture_file(codec, false)?
+    let bytes = file.view_of()
+    let footer = writer_fixture_footer(bytes)?
+    let meta = read_footer(bytes[0..4], bytes[footer.offset..footer.offset + footer.length], footer)?
+    assert meta.version == 1
+    assert meta.num_rows == 39 && meta.row_groups.len() == 3 && meta.leaves.len() == 5
+    assert meta.schema[4].logical_type == .String && meta.schema[4].converted_type == .Some(0)
+    let offset: u64 = 4
+    let projection: [u64; 5] = [4, 1, 2, 0, 3]
+    for group in 0u64..3 {
+        let rg = meta.row_groups[group]
+        assert rg.num_rows == 13 && rg.file_offset == .Some(offset.to_i64())
+        let group_start = offset
+        let group_uncompressed: i64 = 0
+        for column in 0u64..5 {
+            let .Some(cm) = rg.columns[column].meta_data else { fail .InvalidPage }
+            assert meta.leaves[column].has_type_defined_order
+            assert cm.data_page_offset.to_u64() == offset
+            assert cm.codec == write_codec(codec)
+            assert cm.num_values == 13
+            let pages = assert_chunk_pages(bytes, cm, 74)?
+            if column == 0 { assert pages == 2 }
+            if column == 2 { assert pages == 1 }
+            offset += cm.total_compressed_size.to_u64()
+            group_uncompressed += cm.total_uncompressed_size
+        }
+        assert rg.total_byte_size == group_uncompressed
+        assert rg.total_compressed_size == .Some((offset - group_start).to_i64())
+        let got = read_written_group(bytes, meta, group, projection)?
+        let expected = writer_fixture_batch(group)?
+        assert got.num_rows() == 13
+        for i in 0u64..5 {
+            assert got.schema().fields[i] == expected.schema().fields[projection[i]]
+            assert_written_column(got.column(i), expected.column(projection[i]))
+        }
+    }
+    assert offset == footer.offset
+}
+
+test "writer emits drainable multi-page groups readable as positioned Arrow batches for both codecs" {
+    verify_writer_fixture(.Uncompressed)?
+    verify_writer_fixture(.Snappy)?
+}
+
+priv fn written_stats(meta: FileMetaData, group: u64, column: u64) -> Statistics fails { Error } {
+    let .Some(cm) = meta.row_groups[group].columns[column].meta_data else { fail .InvalidPage }
+    let .Some(st) = cm.statistics else { fail .InvalidPage }
+    st.clone()
+}
+
+test "writer emits type-ordered chunk statistics and omits all-null and all-NaN bounds" {
+    let file = write_fixture_file(.Uncompressed, false)?
+    let meta = read_metadata_slice(file.view_of())?
+    let ints = written_stats(meta, 0, 0)?
+    assert ints.null_count == .Some(0)
+    assert std.bytes.load_u64_le(ints.min_value, 0).to_i64() == -6
+    assert std.bytes.load_u64_le(ints.max_value, 0).to_i64() == 6
+    let zeros = written_stats(meta, 0, 1)?
+    assert zeros.null_count == .Some(3)
+    assert std.bytes.load_u64_le(zeros.min_value, 0) == std.f64.SIGN
+    assert std.bytes.load_u64_le(zeros.max_value, 0) == 0
+    let flags = written_stats(meta, 0, 2)?
+    assert std.slice.eq(flags.min_value, [0]) && std.slice.eq(flags.max_value, [1])
+    let text = written_stats(meta, 0, 3)?
+    assert text.has_min_value && text.min_value.is_empty()
+    let raw = written_stats(meta, 0, 4)?
+    assert std.slice.eq(raw.min_value, [0, 255]) && std.slice.eq(raw.max_value, [255, 10])
+    for column in 1u64..5 {
+        let nulls = written_stats(meta, 1, column)?
+        assert nulls.null_count == .Some(13)
+        assert !nulls.has_min_value && !nulls.has_max_value
+    }
+    let nans = written_stats(meta, 2, 1)?
+    assert nans.null_count == .Some(0)
+    assert !nans.has_min_value && !nans.has_max_value
+}
+
+test "writer finishes schema-only files with correct Arrow annotations and no row groups" {
+    let codecs: [Writer.Codec; 2] = [.Uncompressed, .Snappy]
+    for codec in codecs {
+        let file = write_fixture_file(codec, true)?
+        let footer = writer_fixture_footer(file.view_of())?
+        let meta = read_metadata_slice(file.view_of())?
+        assert footer.offset == 4 && meta.num_rows == 0 && meta.row_groups.is_empty()
+        assert meta.leaves.len() == 5 && meta.leaves[0].repetition == .Required
+        assert meta.leaves[3].annotation == .String && meta.leaves[4].annotation == .Absent
+    }
+}
+
+priv fn writer_binary_schema() -> arrow.Schema {
+    arrow.Schema.new([arrow.Field.new("raw", .Binary, true)])
+}
+
+priv fn writer_binary_batch(value: [u8]) -> arrow.RecordBatch fails { arrow.Error } {
+    let b = arrow.BinaryBuilder.with_capacity(1, value.len())
+    b.append(value)?
+    arrow.RecordBatch.new(move writer_binary_schema(), [b.finish()])?
+}
+
+priv fn write_all_null_fixture(codec: Writer.Codec) -> std.bytes.Bytes fails { Error, arrow.Error } {
+    let schema = writer_fixture_schema()
+    schema.fields[0].nullable = true
+    let ids = arrow.Int64Builder.new()
+    let measure = arrow.Float64Builder.new()
+    let flag = arrow.BooleanBuilder.new()
+    let text = arrow.StringBuilder.new()
+    let raw = arrow.BinaryBuilder.with_capacity(129, 0)
+    for _ in 0u64..129 {
+        ids.append_null()
+        measure.append_null()
+        flag.append_null()
+        text.append_null()
+        raw.append_null()
+    }
+    let batch = arrow.RecordBatch.new(schema.clone(), [ids.finish(), measure.finish(), flag.finish(), text.finish(), raw.finish()])?
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move schema, Writer.Options { codec, max_page_bytes: 7, max_rows_per_page: 129 }, mut out)?
+    w.write_row_group(batch, mut out)?
+    w.finish(mut out)?
+    out
+}
+
+test "writer encodes an all-null group as one RLE run per page with a multi-byte run header" {
+    let codecs: [Writer.Codec; 2] = [.Uncompressed, .Snappy]
+    for codec in codecs {
+        let file = write_all_null_fixture(codec)?
+        let meta = read_metadata_slice(file.view_of())?
+        let got = read_written_group(file.view_of(), meta, 0, [0, 1, 2, 3, 4])?
+        assert got.num_rows() == 129
+        for i in 0u64..5 {
+            assert got.column(i).null_count() == 129
+            let .Some(cm) = meta.row_groups[0].columns[i].meta_data else { fail Error.InvalidPage }
+            assert assert_chunk_pages(file.view_of(), cm, 7)? == 1
+            let st = written_stats(meta, 0, i)?
+            assert st.null_count == .Some(129) && !st.has_min_value && !st.has_max_value
+        }
+    }
+}
+
+test "writer limits binary statistics without limiting binary data" {
+    let boundary: [u8; 4096] = [0x80; 4096]
+    let oversized: [u8; 4097] = [0xff; 4097]
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_binary_schema(), Writer.Options { codec: .Snappy }, mut out)?
+    w.write_row_group(writer_binary_batch(boundary)?, mut out)?
+    w.write_row_group(writer_binary_batch(oversized)?, mut out)?
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    let exact = written_stats(meta, 0, 0)?
+    assert exact.has_min_value && std.slice.eq(exact.min_value, boundary)
+    assert exact.has_max_value && std.slice.eq(exact.max_value, boundary)
+    let omitted = written_stats(meta, 1, 0)?
+    assert omitted.null_count == .Some(0)
+    assert !omitted.has_min_value && !omitted.has_max_value
+    let got = read_written_group(out.view_of(), meta, 1, [0])?
+    assert_written_column(got.column(0), writer_binary_batch(oversized)?.column(0))
+}
+
+test "writer rejects incompatible batches and oversized values without appending output and can retry" {
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_binary_schema(), Writer.Options { max_page_bytes: 12 }, mut out)?
+    let wrong = arrow.RecordBatch.new_empty(move writer_fixture_schema())?
+    assert (try w.write_row_group(wrong, mut out)) is .Err(Error.UnsupportedSchema { .. })
+    let oversized = writer_binary_batch([1, 2, 3])?
+    assert (try w.write_row_group(oversized, mut out)) is .Err(Error.SizeLimit)
+    assert std.slice.eq(out.view_of(), [80, 65, 82, 49])
+    w.write_row_group(writer_binary_batch([0, 255])?, mut out)?
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    assert meta.num_rows == 1 && meta.row_groups.len() == 1
+    let got = read_written_group(out.view_of(), meta, 0, [0])?
+    assert_written_column(got.column(0), writer_binary_batch([0, 255])?.column(0))
+}
+
+test "writer rejects a staged buffer overflow after earlier columns without leaking partial output" {
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_fixture_schema(), Writer.Options {
+        max_page_bytes: 74, max_buffered_bytes: 275,
+    }, mut out)?
+    let many = writer_fixture_batch(0)?
+    assert (try w.write_row_group(many, mut out)) is .Err(Error.SizeLimit)
+    assert out.len() == 4
+    let one = many.slice(0, 1)?
+    w.write_row_group(one, mut out)?
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    assert meta.num_rows == 1 && meta.row_groups.len() == 1
+    let got = read_written_group(out.view_of(), meta, 0, [0, 1, 2, 3, 4])?
+    for i in 0u64..5 { assert_written_column(got.column(i), one.column(i)) }
+}
+
+test "writer enforces an exact footer budget and can finish after rejecting another group" {
+    let batch = writer_binary_batch([1, 2])?
+    let full = std.bytes.Bytes.new()
+    let exemplar = Writer.new(move writer_binary_schema(), Writer.Options {}, mut full)?
+    exemplar.write_row_group(batch, mut full)?
+    exemplar.finish(mut full)?
+    let limit = writer_fixture_footer(full.view_of())?.length
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_binary_schema(), Writer.Options { max_footer_bytes: limit }, mut out)?
+    w.write_row_group(batch, mut out)?
+    let before = out.len()
+    assert (try w.write_row_group(batch, mut out)) is .Err(Error.SizeLimit)
+    assert out.len() == before
+    w.finish(mut out)?
+    assert std.slice.eq(out.view_of(), full.view_of())
+}
+
+test "writer compact footer handles extended lists for columns and row groups" {
+    let fields: Vec<arrow.Field> = []
+    let columns: Vec<arrow.Array> = []
+    for i in 0u64..15 {
+        fields.push(arrow.Field.new("column_$i", .Int64, false))
+        let value = arrow.Int64Builder.new()
+        value.append(i.to_i64())
+        columns.push(value.finish())
+    }
+    let schema = arrow.Schema.new(move fields)
+    let batch = arrow.RecordBatch.new(schema.clone(), move columns)?
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move schema, Writer.Options {}, mut out)?
+    for _ in 0u64..15 { w.write_row_group(batch, mut out)? }
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    assert meta.num_rows == 15 && meta.row_groups.len() == 15 && meta.leaves.len() == 15
+    let got = read_written_group(out.view_of(), meta, 14, [14, 0])?
+    assert_written_column(got.column(0), batch.column(14))
+    assert_written_column(got.column(1), batch.column(0))
+}
+
+test "writer rejects unsupported schemas and options before appending magic" {
+    let out = std.bytes.Bytes.new()
+    let unsupported = arrow.Schema.new([arrow.Field.new("d", .Int32, true)])
+    assert (try Writer.new(move unsupported, Writer.Options {}, mut out)) is .Err(Error.UnsupportedSchema { .. })
+    let duplicate = arrow.Schema.new([arrow.Field.new("x", .Int64, true), arrow.Field.new("x", .Boolean, true)])
+    assert (try Writer.new(move duplicate, Writer.Options {}, mut out)) is .Err(Error.UnsupportedSchema { .. })
+    assert (try Writer.new(move writer_binary_schema(), Writer.Options { max_rows_per_page: 0 }, mut out)) is .Err(Error.SizeLimit)
+    assert (try Writer.new(move writer_binary_schema(), Writer.Options { max_footer_bytes: 1 }, mut out)) is .Err(Error.SizeLimit)
+    assert out.is_empty()
+}
+
+test "compact writer uses explicit field IDs when deltas cannot be encoded" {
+    let bytes = std.bytes.Bytes.new()
+    let last: i16 = 0
+    put_int(mut bytes, 20, mut last, CT_I64, std.i64.MIN)
+    put_int(mut bytes, 1, mut last, CT_I32, -1)
+    put_stop(mut bytes)
+    assert std.slice.eq(bytes.view_of(), [6, 40, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 5, 2, 1, 0])
+}
+
+test "writer splits pages on row count and records offsets relative to magic after an unrelated buffer prefix" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("prefix")
+    let w = Writer.new(move writer_fixture_schema(), Writer.Options { max_rows_per_page: 5, max_page_bytes: 74 }, mut out)?
+    let batch = writer_fixture_batch(0)?
+    w.write_row_group(batch, mut out)?
+    w.finish(mut out)?
+    let bytes = out.view_of()[6..out.len()]
+    let meta = read_metadata_slice(bytes)?
+    for i in 0u64..5 {
+        let .Some(cm) = meta.row_groups[0].columns[i].meta_data else { fail Error.InvalidPage }
+        assert assert_chunk_pages(bytes, cm, 74)? == 3
+        if i == 0 { assert cm.data_page_offset == 4 }
+    }
+    let got = read_written_group(bytes, meta, 0, [2])?
+    assert_written_column(got.column(0), batch.column(2))
+}
+
+test "writer normalizes both float bounds even when the chunk has only one sign of zero" {
+    let schema = arrow.Schema.new([arrow.Field.new("zero", .Float64, false)])
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move schema.clone(), Writer.Options {}, mut out)?
+    let zeros: [u64; 2] = [0, std.f64.SIGN]
+    for bits in zeros {
+        let b = arrow.Float64Builder.new()
+        b.append(std.f64.from_bits(bits))
+        let batch = arrow.RecordBatch.new(move schema.clone(), [b.finish()])?
+        w.write_row_group(batch, mut out)?
+    }
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    for i in 0u64..2 {
+        let st = written_stats(meta, i, 0)?
+        assert std.bytes.load_u64_le(st.min_value, 0) == std.f64.SIGN
+        assert std.bytes.load_u64_le(st.max_value, 0) == 0
+    }
+}
+
+test "writer charges raw Snappy scratch against the buffer limit before committing a group" {
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move writer_binary_schema(), Writer.Options { codec: .Snappy, max_buffered_bytes: 110 }, mut out)?
+    let value: [u8; 32] = [0; 32]
+    assert (try w.write_row_group(writer_binary_batch(value)?, mut out)) is .Err(Error.SizeLimit)
+    assert out.len() == 4
+    let small = writer_binary_batch([0, 255])?
+    w.write_row_group(small, mut out)?
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out.view_of())?
+    assert meta.num_rows == 1 && meta.row_groups.len() == 1
+    let got = read_written_group(out.view_of(), meta, 0, [0])?
+    assert_written_column(got.column(0), small.column(0))
+}
+
+test "writer records NaN counts separately from nulls and Float64 bounds" {
+    let expected: [i64; 3] = [1, 0, 13]
+    for i in 0u64..3 {
+        let batch = writer_fixture_batch(i)?
+        let stats = CompactOutput { bytes: std.bytes.Bytes.new(), limit: 100, last: 0 }
+        write_chunk_statistics(batch.schema().fields[1], batch.column(1), mut stats)?
+        let data = stats.bytes.view_of()
+        let cur = ThriftCursor.new(0, data.len())
+        let last: i16 = 0
+        loop {
+            let field = thrift_read_field_header(data, mut cur, mut last)?
+            assert field.wire_type != CT_STOP
+            if field.field_id == 9 {
+                assert field.wire_type == CT_I64
+                assert thrift_read_i64(data, mut cur)? == expected[i]
+                break
+            }
+            thrift_skip_field(data, mut cur, field.wire_type, 0)?
+        }
+    }
+}

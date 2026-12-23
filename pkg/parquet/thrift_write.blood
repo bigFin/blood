@@ -1,0 +1,119 @@
+/// Private wire primitives for writing Thrift TCompactProtocol.
+namespace parquet
+
+priv fn put_varint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    loop {
+        let byte: u8 = (v & 0x7f).to_u8()
+        v >>= 7
+        if v == 0 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80)
+    }
+}
+
+@overflow(wrap)
+priv fn zigzag_signed(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)).to_u64()
+}
+
+priv fn put_field(mut b: std.bytes.Bytes, fid: i16, mut last_id: i16, wt: u8) {
+    let delta: i32 = fid.to_i32() - last_id.to_i32()
+    if delta > 0 && delta <= 15 {
+        b.push_byte((delta.to_u8() << 4) | wt)
+    } else {
+        b.push_byte(wt)
+        put_varint(mut b, zigzag_signed(fid.to_i64()))
+    }
+    last_id = fid
+}
+
+priv fn put_list(mut b: std.bytes.Bytes, elem_wt: u8, count: u64) {
+    if count < 15 {
+        b.push_byte((count.to_u8() << 4) | elem_wt)
+    } else {
+        b.push_byte(0xf0 | elem_wt)
+        put_varint(mut b, count)
+    }
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put_varint(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn put_binary(mut b: std.bytes.Bytes, xs: [u8]) {
+    put_varint(mut b, xs.len())
+    b.push_bytes(xs)
+}
+
+priv fn uvarint_size(v: u64) -> u64 {
+    if v == 0 { return 1 }
+    (64 - v.leading_zeros() + 6) / 7
+}
+
+priv fn put_stop(mut out: std.bytes.Bytes) {
+    out.push_byte(CT_STOP)
+}
+
+priv fn list_header_size(count: u64) -> u64 {
+    if count < 15 { 1 } else { 1 + uvarint_size(count) }
+}
+
+priv fn put_int(mut out: std.bytes.Bytes, id: i16, mut last: i16, tag: u8, value: i64) {
+    put_field(mut out, id, mut last, tag)
+    put_varint(mut out, zigzag_signed(value))
+}
+
+/// Keeps encoded footer fragments inside the remaining wire-byte budget.
+priv struct CompactOutput {
+    priv bytes: std.bytes.Bytes,
+    priv limit: u64,
+    priv last: i16,
+}
+
+priv fn compact_room(out: CompactOutput, size: u64) fails { Error } {
+    if size > out.limit - out.bytes.len() { fail .SizeLimit }
+}
+
+priv fn compact_field(mut out: CompactOutput, id: i16, tag: u8) fails { Error } {
+    let delta = id.to_i32() - out.last.to_i32()
+    compact_room(out, if delta > 0 && delta <= 15 { 1 } else { 1 + uvarint_size(zigzag_signed(id.to_i64())) })?
+    put_field(mut out.bytes, id, mut out.last, tag)
+}
+
+priv fn compact_value(mut out: CompactOutput, value: i64) fails { Error } {
+    let bits = zigzag_signed(value)
+    compact_room(out, uvarint_size(bits))?
+    put_varint(mut out.bytes, bits)
+}
+
+priv fn compact_int(mut out: CompactOutput, id: i16, tag: u8, value: i64) fails { Error } {
+    compact_field(mut out, id, tag)?
+    compact_value(mut out, value)?
+}
+
+priv fn compact_list(mut out: CompactOutput, id: i16, tag: u8, count: u64) fails { Error } {
+    compact_field(mut out, id, CT_LIST)?
+    compact_room(out, list_header_size(count))?
+    put_list(mut out.bytes, tag, count)
+}
+
+priv fn compact_text(mut out: CompactOutput, name: str) fails { Error } {
+    compact_room(out, name.len())?
+    compact_room(out, name.len() + uvarint_size(name.len()))?
+    put_text(mut out.bytes, name)
+}
+
+priv fn compact_binary(mut out: CompactOutput, id: i16, data: [u8]) fails { Error } {
+    compact_field(mut out, id, CT_BINARY)?
+    compact_room(out, data.len() + uvarint_size(data.len()))?
+    put_binary(mut out.bytes, data)
+}
+
+priv fn compact_stop(mut out: CompactOutput) fails { Error } {
+    compact_room(out, 1)?
+    put_stop(mut out.bytes)
+}

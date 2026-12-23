@@ -1,6 +1,6 @@
 # parquet
 
-Pure-Blood, byte-slice Apache Parquet columnar reader (`namespace parquet`) with Thrift
+Pure-Blood Apache Parquet reader and drainable writer (`namespace parquet`) with Thrift
 TCompactProtocol metadata decoding, row-group statistics pruning, and bounded allocation guards.
 
 **Status:** early (alpha) · `caps: []` (no host I/O) · zero `unsafe` · zero FFI · promoted from
@@ -74,6 +74,47 @@ Arrow value, offset, and validity bytes across the batch. Each expanded dictiona
 value counts against the Arrow output budget. These are logical limits, not a cap
 on allocator or codec overhead. Metadata parsing uses its own footer limits.
 
+## Drainable writes from Arrow
+
+Give the writer an Arrow schema and append one matching RecordBatch per row group. The writer emits
+V1 PLAIN pages, either uncompressed or with raw Snappy blocks. It supports flat required and optional
+`Int64`, `Float64`, `Boolean`, `Utf8`, and `Binary` fields. It preserves field names, types, and nullability, but
+not custom Arrow metadata. A matching zero-row batch is a no-op; finish immediately to write a
+schema-only file. At least one named column is required, and column names must be distinct.
+
+The caller owns the output buffer and the I/O. Drain the bytes written by each successful call to the
+same sink in order, then clear or replace the buffer. Offsets are measured from the leading `PAR1`, not
+from the current length of the output buffer.
+
+```blood
+let out = std.bytes.Bytes.new()
+let writer = parquet.Writer.new(move schema, parquet.Writer.Options { codec: .Snappy }, mut out)?
+// Send out.view_of() to the sink, then out.clear().
+writer.write_row_group(batch, mut out)?
+// Send out.view_of() to the sink, then out.clear().
+writer.finish(mut out)?
+// Send the final footer and trailer from out.view_of().
+```
+
+Pages split at either the row limit or the uncompressed body limit (including definition levels).
+If a large Snappy page would exceed the package’s hard compressed-page limit, the writer retries
+with a smaller page.
+A single row that cannot fit in a page fails with `SizeLimit`. `max_buffered_bytes` bounds logical
+staged row-group data and page buffers, including Snappy's worst-case temporary and output bytes;
+`max_footer_bytes` separately bounds the encoded footer. These budgets don't count the caller's batch
+and output, allocator overhead or retained capacity, or the codec's fixed-size tables. A failed group
+write leaves the writer and output unchanged. If a group exceeds the data budget, pass smaller batches;
+if it exhausts the footer budget, finish the current file before starting the next one.
+
+The footer includes type-ordered chunk statistics. Float bounds omit NaNs and normalize zero bounds
+to negative zero for the minimum and positive zero for the maximum. Byte-array bounds compare unsigned
+bytes and omit length prefixes. Both bounds are omitted for all-null or all-NaN chunks, or when either
+byte-array bound is longer than 4096 bytes. Null counts and separate float NaN counts are still written.
+
+DuckDB 1.5.5 does not use the separate NaN counts for pruning. If float columns may contain NaN,
+use `read_parquet(path, can_have_nan = true)` with that version to avoid dropping matching rows.
+DuckDB 2.0.1 reads the NaN counts and does not need this option.
+
 ## Modules
 
 - `thrift.blood` — `Error`, exact two's-complement `I128`, allocation bounds (`MAX_THRIFT_DEPTH`, `MAX_FOOTER_BYTES`, `MAX_PAGE_BYTES`, `MAX_RG_ROWS`, `MAX_PAGE_VALUES`, `MAX_LIST_LEN`), and TCompactProtocol cursor/decoder.
@@ -81,13 +122,15 @@ on allocator or codec overhead. Metadata parsing uses its own footer limits.
 - `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader/range.blood` and `reader/materialize.blood` — positioned scans and flat Arrow buffers.
+- `writer.blood` and `writer/` — drainable Arrow writer, V1 pages, chunk statistics, and footer.
+- `thrift_write.blood` — TCompactProtocol encoding primitives.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
 
 ## Supported vs Missing
 
 | Area | Supported | Missing |
 |---|---|---|
-| Direction | Read-only (byte slices and positioned ranges) | Writer; built-in file or object-store I/O |
+| Direction | Byte-slice and positioned reads; drainable flat Arrow writes | Built-in file or object-store I/O |
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |

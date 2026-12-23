@@ -1,12 +1,12 @@
-/// `parquet`: pure-Blood, zero-unsafe, read-only Apache Parquet columnar reader
+/// `parquet`: pure-Blood, zero-unsafe, Apache Parquet columnar reader and writer
 /// over byte slices (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `GZIP`). No capabilities, no FFI.
 Package {
     name: "parquet"
     src: "."
     caps: []
-    deps: [Dep { name: "arrow" }]
+    deps: [Dep { name: "arrow" }, Dep { name: "snappy" }]
     batches: [
-        Batch { name: "parquet", include: ["pkg/parquet/*.blood", "pkg/parquet/encoding/*.blood", "pkg/parquet/reader/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
+        Batch { name: "parquet", include: ["pkg/parquet/*.blood", "pkg/parquet/encoding/*.blood", "pkg/parquet/reader/*.blood", "pkg/parquet/writer/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/parquet/*_tests.blood"] }
     ]
 }
