@@ -45,8 +45,7 @@ pub fn StreamWriter.write_batch(mut w: StreamWriter, batch: RecordBatch) fails {
 /// Emit the Arrow IPC EOS marker (`0xFFFFFFFF 0x00000000`) and return the encoded stream bytes.
 pub fn StreamWriter.finish(move w: StreamWriter) -> std.bytes.Bytes {
     if !w.finished {
-        w.out.push_u32_le(IPC_CONTINUATION)
-        w.out.push_u32_le(0u32)
+        write_stream_end(mut w.out)
     }
     w.out
 }
@@ -90,14 +89,8 @@ pub fn StreamReader.with_options(src: [u8], options: IpcReadOptions) -> StreamRe
     let .Some(msg) = parse_encapsulated_message(src, 0u64, options)? else {
         fail Error.UnexpectedEof
     }
-    if msg.header_type != FB_MSG_SCHEMA {
-        fail Error.InvalidHeader
-    }
-    if msg.body_len != 0u64 {
-        fail Error.InvalidHeader
-    }
     let root: FbTable = FbTable.root(src[msg.fb_start..msg.fb_start + msg.fb_len])?
-    let .Some(st) = root.get_table(8u64)? else { fail Error.InvalidSchema }
+    let st = stream_schema_table(root, msg.header_type, msg.body_len)?
     let schema: Schema = decode_schema_fb_bounded(st, options.max_message_bytes, options.max_message_bytes)?
     StreamReader {
         schema: move schema,
@@ -205,4 +198,15 @@ pub fn read_stream_with(src: [u8], options: IpcReadOptions) -> (Schema, Vec<Reco
         batches.push(move b)
     }
     (move reader.schema, move batches)
+}
+
+priv fn write_stream_end(mut out: std.bytes.Bytes) {
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(0u32)
+}
+
+priv fn stream_schema_table(root: FbTable, header_type: u8, body_len: u64) -> FbTable from { root } fails { Error } {
+    if header_type != FB_MSG_SCHEMA || body_len != 0u64 { fail Error.InvalidHeader }
+    let .Some(schema) = root.get_table(8u64)? else { fail Error.InvalidSchema }
+    schema
 }
