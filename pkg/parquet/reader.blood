@@ -109,9 +109,8 @@ pub fn read_metadata_slice(file: [u8]) -> FileMetaData fails { Error } {
     if !has_parquet_magic(file, 0) {
         fail .InvalidMagic
     }
-    let footer_len: u64 = parse_footer_len(file[file_len - 8..file_len], file_len)?
-    let footer_start: u64 = file_len - 8 - footer_len
-    parse_file_metadata(file[footer_start..footer_start + footer_len])?
+    let footer = footer_range(file_len, file[file_len - 8..file_len])?
+    read_footer(file[0..4], file[footer.offset..footer.offset + footer.length], footer)?
 }
 
 /// Extract `(codec, num_values, start, len)` for column `col_idx` in row group `rg_idx`.
