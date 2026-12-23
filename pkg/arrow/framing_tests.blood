@@ -1,0 +1,316 @@
+namespace arrow
+
+priv fn framing_test_batch() -> RecordBatch fails { Error } {
+    let ints = Int64Builder.with_capacity(901)
+    let bools = BooleanBuilder.with_capacity(901)
+    let strings = StringBuilder.with_capacity(901, 16384)
+    for i in 0u64..901u64 {
+        if i % 7 == 0 { ints.append_null() } else { ints.append((i % 3).to_i64()) }
+        if i % 5 == 0 { bools.append_null() } else { bools.append(i % 2 == 0) }
+        if i % 11 == 0 { strings.append_null() } else { strings.append("spilled value 🌱")? }
+    }
+    let schema = Schema.new([Field.new("i", .Int64, true), Field.new("b", .Boolean, true), Field.new("s", .Utf8, true)])
+    let batch = RecordBatch.new(move schema, [ints.finish(), bools.finish(), strings.finish()])?
+    batch.into_slice(3, 874)?
+}
+
+priv fn frame_test_check_batch(actual: RecordBatch, expected: RecordBatch) needs { std.r#test.Asserts } {
+    assert actual.schema() == expected.schema()
+    assert actual.num_rows() == expected.num_rows()
+    for col in 0u64..expected.num_columns() {
+        let a = actual.column(col)
+        let e = expected.column(col)
+        for i in 0u64..e.len() {
+            assert a.is_valid(i) == e.is_valid(i)
+        }
+        match (a, e) {
+            (.Primitive(x), .Primitive(y)) => assert std.bytes.eq(x.raw_values(), y.raw_values())
+            (.Boolean(x), .Boolean(y)) => {
+                for i in 0u64..x.len() { assert x.value(i) == y.value(i) }
+            }
+            (.Binary(x), .Binary(y)) => {
+                for i in 0u64..x.len() { assert std.bytes.eq(x.bytes_at(i), y.bytes_at(i)) }
+            }
+            _ => assert false
+        }
+    }
+}
+
+priv fn frame_test_wire(batch: RecordBatch, options: IpcWriteOptions) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let enc = StreamEncoder.start(batch.schema().to_owned(), options, FramingLimits {}, mut out)?
+    enc.write_batch_into(batch, mut out)?
+    enc.finish_into(mut out)?
+    out
+}
+
+priv fn frame_test_chunks(src: [u8], batch: RecordBatch, chunks: [u64]) needs { std.r#test.Asserts } fails { Error } {
+    let dec = StreamDecoder.new(FramingLimits {})
+    let at = 0u64
+    let split = 0u64
+    let events = 0u64
+    while at < src.len() {
+        let end = std.num.min<u64>(src.len(), at + chunks[split % chunks.len()])
+        split += 1
+        let (used, event) = dec.push(src[at..end])?
+        assert used > 0
+        assert used <= end - at
+        at += used
+        match move event {
+            .NeedMore => assert at == end
+            .Schema(s) => {
+                assert events == 0
+                assert s == batch.schema()
+                events += 1
+            }
+            .Batch(b) => {
+                assert events == 1
+                frame_test_check_batch(b, batch)
+                events += 1
+            }
+            .End => {
+                assert events == 2
+                assert at == src.len()
+                events += 1
+            }
+        }
+    }
+    assert events == 3
+    dec.finish()?
+}
+
+test "bounded IPC matches the existing writer and reader for both codecs and alignments" {
+    let batch = framing_test_batch()?
+    let opts: [IpcWriteOptions; 4] = [IpcWriteOptions {}, IpcWriteOptions { alignment: 64 },
+        IpcWriteOptions { compression: .Lz4Frame }, IpcWriteOptions { compression: .Lz4Frame, alignment: 64 }]
+    for options in opts {
+        let wire = frame_test_wire(batch, options)?
+        let legacy = StreamWriter.with_options(batch.schema().to_owned(), options)?
+        legacy.write_batch(batch)?
+        let expected = legacy.finish()
+        assert std.bytes.eq(wire.view_of(), expected.view_of())
+        let reader = StreamReader.new(wire.view_of())?
+        let .Some(decoded) = reader.next_batch(wire.view_of())? else { fail Error.InvalidBatch }
+        frame_test_check_batch(decoded, batch)
+        assert reader.next_batch(wire.view_of())? is .None
+        frame_test_chunks(expected.view_of(), batch, [1])?
+        frame_test_chunks(expected.view_of(), batch, [3, 41, 2, 1021, 6, 256, 5, 99])?
+        frame_test_chunks(expected.view_of(), batch, [expected.len()])?
+    }
+}
+
+test "draining thousands of frames does not accumulate encoder or decoder buffers" {
+    let batch = RecordBatch.new(Schema.new([Field.new("n", .Int32, false)]), [Array.from_i32s([9, 21])])?
+    let limits = FramingLimits { max_frame_bytes: 512, max_metadata_bytes: 480, max_decoded_bytes: 8 }
+    let codecs: [IpcCompression; 2] = [.None, .Lz4Frame]
+    for codec in codecs {
+        let out = std.bytes.Bytes.new()
+        let enc = StreamEncoder.start(batch.schema().to_owned(), IpcWriteOptions { compression: codec }, limits, mut out)?
+        let dec = StreamDecoder.new(limits)
+        let (schema_used, schema) = dec.push(out.view_of())?
+        assert schema_used == out.len()
+        assert schema is .Schema(_)
+        assert dec.metadata.cap() == 0
+        out.clear()
+        for _ in 0u64..1500u64 {
+            enc.write_batch_into(batch, mut out)?
+            let (batch_used, event) = dec.push(out.view_of())?
+            assert batch_used == out.len()
+            assert event is .Batch(_)
+            assert dec.metadata.cap() == 0
+            assert dec.body.cap() == 0
+            assert out.cap() <= limits.max_frame_bytes
+            out.clear()
+        }
+        enc.finish_into(mut out)?
+        let (end_used, event) = dec.push(out.view_of())?
+        assert end_used == 8
+        assert event is .End
+        dec.finish()?
+    }
+}
+
+test "bounded IPC detects truncation in each phase and rejects trailing input" {
+    let batch = framing_test_batch()?
+    let wire = frame_test_wire(batch, IpcWriteOptions {})?
+    let src = wire.view_of()
+    let .Some(schema) = parse_encapsulated_message(src, 0, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    let .Some(data) = parse_encapsulated_message(src, schema.next_pos, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    let cuts: [u64; 10] = [0, 2, 6, schema.body_start - 1, schema.next_pos,
+        data.fb_start + 3, data.body_start, data.next_pos - 1, data.next_pos, src.len() - 1]
+    for cut in cuts {
+        let dec = StreamDecoder.new(FramingLimits {})
+        let at = 0u64
+        while at < cut {
+            let (used, _) = dec.push(src[at..cut])?
+            assert used > 0
+            at += used
+        }
+        assert (try dec.finish()) is .Err(.UnexpectedEof)
+    }
+    let dec = StreamDecoder.new(FramingLimits {})
+    let (schema_used, _) = dec.push(src)?
+    let (batch_used, _) = dec.push(src[schema_used..src.len()])?
+    let (_, end) = dec.push(src[schema_used + batch_used..src.len()])?
+    assert end is .End
+    assert (try dec.push([1])) is .Err(.InvalidHeader)
+    assert (try dec.finish()) is .Err(.InvalidHeader)
+}
+
+test "decoder rejects over-budget prefix, frame and aggregate decoded size" {
+    let schema = Schema.new([Field.new("a", .Int64, false), Field.new("b", .Int64, false)])
+    let values = Int64Builder.with_capacity(200)
+    for _ in 0u64..200u64 { values.append(12345) }
+    let a = values.finish()
+    let batch = RecordBatch.new(move schema, [a.clone(), move a])?
+    let raw = frame_test_wire(batch, IpcWriteOptions {})?
+    let .Some(meta) = parse_encapsulated_message(raw.view_of(), 0, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    let too_small = StreamDecoder.new(FramingLimits { max_metadata_bytes: meta.fb_len - 1 })
+    assert (try too_small.push(raw.view_of()[0..8])) is .Err(.SizeLimit)
+    assert too_small.metadata.cap() == 0
+    let dec = StreamDecoder.new(FramingLimits { max_frame_bytes: meta.next_pos + 1024 })
+    let (used, _) = dec.push(raw.view_of())?
+    let .Some(data) = parse_encapsulated_message(raw.view_of(), used, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    assert (try dec.push(raw.view_of()[used..data.body_start])) is .Err(.SizeLimit)
+    assert dec.body.cap() == 0
+    let dec = StreamDecoder.new(FramingLimits { max_decoded_bytes: 3199 })
+    let (used, _) = dec.push(raw.view_of())?
+    assert (try dec.push(raw.view_of()[used..data.body_start])) is .Err(.SizeLimit)
+    assert dec.body.cap() == 0
+
+    let packed = frame_test_wire(batch, IpcWriteOptions { compression: .Lz4Frame })?
+    let dec = StreamDecoder.new(FramingLimits { max_decoded_bytes: 3199 })
+    let (used, _) = dec.push(packed.view_of())?
+    assert (try dec.push(packed.view_of()[used..packed.len()])) is .Err(.SizeLimit)
+    assert dec.body.cap() == 0
+    let dec = StreamDecoder.new(FramingLimits { max_decoded_bytes: 3200 })
+    let (used, _) = dec.push(packed.view_of())?
+    let (_, event) = dec.push(packed.view_of()[used..packed.len()])?
+    assert event is .Batch(_)
+}
+
+test "encoder preflights schema batch scratch and padding and can retry after a rejected batch" {
+    let schema = Schema.new([Field.new("one", .Int64, false)])
+    let small = RecordBatch.new(schema.clone(), [Array.from_i64s([11])])?
+    let values = Int64Builder.with_capacity(300)
+    for _ in 0u64..300u64 { values.append(11) }
+    let large = RecordBatch.new(schema.clone(), [values.finish()])?
+    let out = std.bytes.Bytes.new()
+    assert (try StreamEncoder.start(schema.clone(), IpcWriteOptions {}, FramingLimits { max_metadata_bytes: 20 }, mut out)) is .Err(.SizeLimit)
+    assert out.cap() == 0
+    let limits = FramingLimits { max_compression_scratch_bytes: 128 }
+    let opts = IpcWriteOptions { compression: .Lz4Frame, alignment: 64 }
+    let enc = StreamEncoder.start(schema.clone(), opts, limits, mut out)?
+    let schema_end = out.len()
+    let capacity = out.cap()
+    assert (try enc.write_batch_into(large, mut out)) is .Err(.SizeLimit)
+    assert out.len() == schema_end
+    assert out.cap() == capacity
+    enc.write_batch_into(small, mut out)?
+    enc.finish_into(mut out)?
+    let (_, batches) = read_stream(out.view_of())?
+    assert batches.len() == 1
+    frame_test_check_batch(batches[0], small)
+
+    out.clear()
+    // The upper bound without body padding is 520; 64-byte padding pushes it to 576.
+    let limits = FramingLimits { max_frame_bytes: 550 }
+    let enc = StreamEncoder.start(schema.clone(), IpcWriteOptions { alignment: 64 }, limits, mut out)?
+    let vals = Int64Builder.with_capacity(33)
+    for _ in 0u64..33u64 { vals.append(3) }
+    let padding_case = RecordBatch.new(schema.clone(), [vals.finish()])?
+    assert (try enc.write_batch_into(padding_case, mut out)) is .Err(.SizeLimit)
+    let limits = FramingLimits { max_decoded_bytes: 7 }
+    let enc = StreamEncoder.start(move schema, IpcWriteOptions {}, limits, mut out)?
+    assert (try enc.write_batch_into(small, mut out)) is .Err(.SizeLimit)
+}
+
+test "bounded framing rejects dictionary schemas and unsupported compression" {
+    let schema = Schema.new([Field.new("dict", .Dictionary { key_type: .Int8, value_type: Box.new<DataType>(.Utf8), ordered: false }, true)])
+    let out = std.bytes.Bytes.new()
+    assert (try StreamEncoder.start(schema.clone(), IpcWriteOptions {}, FramingLimits {}, mut out)) is .Err(.UnsupportedDictionary)
+    assert out.len() == 0
+    let old = StreamWriter.new(move schema)?
+    let wire = old.finish()
+    let dec = StreamDecoder.new(FramingLimits {})
+    assert (try dec.push(wire.view_of())) is .Err(.UnsupportedDictionary)
+    let batch = framing_test_batch()?
+    let opts = IpcWriteOptions { compression: .Zstd }
+    assert (try StreamEncoder.start(batch.schema().to_owned(), opts, FramingLimits {}, mut out)) is .Err(.UnsupportedCompression)
+    let old = StreamWriter.with_options(batch.schema().to_owned(), opts)?
+    old.write_batch(batch)?
+    let wire = old.finish()
+    let dec = StreamDecoder.new(FramingLimits {})
+    let (at, _) = dec.push(wire.view_of())?
+    assert (try dec.push(wire.view_of()[at..wire.len()])) is .Err(.UnsupportedCompression)
+}
+
+test "zero body batches and legacy four byte stream prefixes produce discrete events" {
+    let schema = Schema.new([])
+    let batch = RecordBatch.with_row_count(move schema, [], 250)?
+    let wire = frame_test_wire(batch, IpcWriteOptions { compression: .Lz4Frame })?
+    let legacy = std.bytes.Bytes.new()
+    let src = wire.view_of()
+    let pos = 0u64
+    while parse_encapsulated_message(src, pos, IpcReadOptions {})? is .Some(msg) {
+        legacy.push_bytes(src[pos + 4..msg.next_pos])
+        pos = msg.next_pos
+    }
+    legacy.push_u32_le(0)
+    frame_test_chunks(legacy.view_of(), batch, [1, 3, 21, 7])?
+}
+@budget(max_heap_allocs: 0)
+priv fn reject_prefix_without_allocating(mut dec: StreamDecoder, bytes: [u8]) -> bool {
+    (try dec.push(bytes)) is .Err(.SizeLimit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reject_batch_without_allocating(mut enc: StreamEncoder, batch: RecordBatch, mut out: std.bytes.Bytes) -> bool {
+    (try enc.write_batch_into(batch, mut out)) is .Err(.SizeLimit)
+}
+
+test "framing size checks reject untrusted lengths without allocating on preflight" {
+    let dec = StreamDecoder.new(FramingLimits { max_metadata_bytes: 1024 })
+    assert reject_prefix_without_allocating(mut dec, [255, 255, 255, 255, 255, 255, 255, 127])
+    let schema = Schema.new([Field.new("n", .Int64, false)])
+    let batch = RecordBatch.new(schema.clone(), [Array.from_i64s([1])])?
+    let out = std.bytes.Bytes.new()
+    let enc = StreamEncoder.start(move schema, IpcWriteOptions { compression: .Lz4Frame },
+        FramingLimits { max_compression_scratch_bytes: 0 }, mut out)?
+    assert reject_batch_without_allocating(mut enc, batch, mut out)
+}
+
+test "bounded LZ4 checks every decoded length before looking at compressed payloads" {
+    let schema = Schema.new([Field.new("first", .Int64, false), Field.new("second", .Int64, false)])
+    let vals = Int64Builder.with_capacity(128)
+    for _ in 0u64..128u64 { vals.append(11) }
+    let a = vals.finish()
+    let batch = RecordBatch.new(move schema, [a.clone(), move a])?
+    let wire = frame_test_wire(batch, IpcWriteOptions { compression: .Lz4Frame })?
+    let .Some(schema_msg) = parse_encapsulated_message(wire.view_of(), 0, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    let .Some(data) = parse_encapsulated_message(wire.view_of(), schema_msg.next_pos, IpcReadOptions {})? else { fail Error.InvalidHeader }
+    let root = FbTable.root(wire.view_of()[data.fb_start..data.body_start])?
+    let .Some(rb) = root.get_table(8)? else { fail Error.InvalidBatch }
+    let .Some((bufs, n)) = rb.get_struct_vec(8, 16)? else { fail Error.InvalidBatch }
+    let index = 1u64
+    let (first, _) = read_ipc_buffer_desc(bufs, n, mut index, data.body_len)?
+    index = 3
+    let (second, _) = read_ipc_buffer_desc(bufs, n, mut index, data.body_len)?
+    assert std.bytes.load_i64_le(wire.view_of(), data.body_start + first) == 1024
+    wire.set(data.body_start + first + 8, 0)
+    let dec = StreamDecoder.new(FramingLimits { max_decoded_bytes: 2048 })
+    let (used, _) = dec.push(wire.view_of())?
+    assert (try dec.push(wire.view_of()[used..wire.len()])) is .Err(.CompressionFailed)
+    wire.put_u64_le(data.body_start + second, 1025)
+    let dec = StreamDecoder.new(FramingLimits { max_decoded_bytes: 2048 })
+    let (used, _) = dec.push(wire.view_of())?
+    assert (try dec.push(wire.view_of()[used..wire.len()])) is .Err(.SizeLimit)
+}
+@budget(max_heap_allocs: 0)
+priv fn reject_impossible_lz4_size() -> bool {
+    (try decompress_ipc_lz4([0x04, 0x22, 0x4d, 0x18], 1048576)) is .Err(.CompressionFailed)
+}
+
+test "impossible LZ4 expansion fails before reserving the declared buffer" {
+    assert reject_impossible_lz4_size()
+}

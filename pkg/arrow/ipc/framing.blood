@@ -1,0 +1,383 @@
+/// Drainable Arrow IPC for flat schemas, with one frame of working storage.
+namespace arrow
+
+@derive(Copy, Eq, Show)
+pub struct FramingLimits {
+    /// FlatBuffer metadata including its padding, excluding the continuation/length prefix.
+    pub max_metadata_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    /// Whole wire frame including prefix and all padding (even for EOS).
+    pub max_frame_bytes: u64 = 335_544_320u64
+    /// Total normalized or decoded buffer sizes and column timezone strings per batch.
+    pub max_decoded_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+    /// Encoder LZ4 temporary frame, block work buffers and hash table. Unused by the decoder.
+    pub max_compression_scratch_bytes: u64 = 268_697_600u64
+}
+
+pub struct StreamEncoder {
+    priv schema: Schema
+    priv options: IpcWriteOptions
+    priv limits: FramingLimits
+}
+
+priv fn check_flat_type(dt: DataType) fails { Error } {
+    if dt is .Dictionary { .. } { fail Error.UnsupportedDictionary }
+    if dt is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } {
+        fail Error.UnsupportedType
+    }
+}
+
+priv fn framing_alignment(options: IpcWriteOptions) -> u64 {
+    if options.alignment == 64 { 64 } else { 8 }
+}
+
+priv fn check_frame_size(limits: FramingLimits, prefix: u64, metadata: u64, body: u64) -> u64 fails { Error } {
+    if metadata > limits.max_metadata_bytes || metadata > std.i32.MAX.to_u64() {
+        fail Error.SizeLimit
+    }
+    let total = checked_add_u64(checked_add_u64(prefix, metadata)?, body)?
+    if total > limits.max_frame_bytes || total > std.i64.MAX.to_u64() { fail Error.SizeLimit }
+    total
+}
+
+priv fn check_write_frame(limits: FramingLimits, metadata: u64, body: u64, align: u64) -> u64 fails { Error } {
+    let header = align_up(checked_add_u64(8, metadata)?, align)?
+    check_frame_size(limits, 8, header - 8, body)?
+}
+
+// Conservative FlatBuffer bounds: count scalar/table/vtable bytes, vector slots, string length
+// words and terminators, and worst-case alignment before each. Check the bound before invoking
+// the builder, which writes backwards and would otherwise be able to grow before we checked it.
+priv fn charge_metadata_entries(entries: [MetadataEntry], mut budget: u64, mut nodes: u64) fails { Error } {
+    charge_ipc_budget(mut nodes, entries.len())?
+    for entry in entries {
+        charge_ipc_budget(mut budget, 48)?
+        charge_ipc_budget(mut budget, entry.key.len())?
+        charge_ipc_budget(mut budget, entry.value.len())?
+    }
+}
+
+priv fn schema_metadata_bound(schema: Schema, limit: u64) -> u64 fails { Error } {
+    let remaining = std.num.min<u64>(limit, std.i32.MAX.to_u64())
+    let initial = remaining
+    let nodes = MAX_SCHEMA_NODES
+    charge_ipc_budget(mut nodes, schema.fields.len())?
+    charge_ipc_budget(mut remaining, 192)?
+    charge_metadata_entries(schema.metadata.view_of(), mut remaining, mut nodes)?
+    for field in schema.fields {
+        check_flat_type(field.data_type)?
+        charge_ipc_budget(mut remaining, 128)?
+        charge_ipc_budget(mut remaining, field.name.len())?
+        charge_ipc_budget(mut remaining, timezone_bytes(field.data_type))?
+        charge_metadata_entries(field.metadata.view_of(), mut remaining, mut nodes)?
+    }
+    initial - remaining
+}
+
+// Keep capacity within the already checked upper bound instead of doubling past it.
+priv fn reserve_frame(mut out: std.bytes.Bytes, frame: u64) fails { Error } {
+    let needed = checked_add_u64(out.len(), frame)?
+    if needed > std.i64.MAX.to_u64() { fail Error.SizeLimit }
+    if needed <= out.cap() { return }
+    let exact = std.bytes.Bytes.with_capacity(needed)
+    exact.push_bytes(out.view_of())
+    out = move exact
+}
+
+/// Append a schema frame. The caller may drain or clear `out` after every successful call.
+pub fn StreamEncoder.start(move schema: Schema, options: IpcWriteOptions, limits: FramingLimits,
+    mut out: std.bytes.Bytes
+) -> StreamEncoder fails { Error } {
+    if options.compression is .Zstd { fail Error.UnsupportedCompression }
+    // Ensure even a schema-only stream can end successfully under these limits.
+    let _ = check_frame_size(limits, 8, 0, 0)?
+    let meta = schema_metadata_bound(schema, limits.max_metadata_bytes)?
+    let wire = check_write_frame(limits, meta, 0, framing_alignment(options))?
+    schema.validate()?
+    reserve_frame(mut out, wire)?
+    let _ = write_schema_message_sized(mut out, schema, options, meta + 8)?
+    StreamEncoder { schema: move schema, options, limits }
+}
+
+@derive(Copy)
+priv struct BatchFrameBound {
+    priv metadata: u64
+    priv body: u64
+    priv lz4_frame: u64
+    priv descriptors: u64
+}
+
+priv fn batch_frame_bound(batch: RecordBatch, options: IpcWriteOptions, limits: FramingLimits) -> BatchFrameBound fails { Error } {
+    if batch.num_rows() > std.i64.MAX.to_u64() { fail Error.IntegerOverflow }
+    let align = framing_alignment(options)
+    let decoded = limits.max_decoded_bytes
+    let descriptors = 0u64
+    let body = 0u64
+    let largest = 0u64
+    for i in 0u64..batch.num_columns() {
+        let (count, lengths) = flat_ipc_buffer_lengths(batch.column(i))?
+        descriptors = checked_add_u64(descriptors, count * 16)?
+        charge_ipc_budget(mut decoded, timezone_bytes(batch.schema().fields[i].data_type))?
+        for j in 0u64..count {
+            let raw = lengths[j]
+            charge_ipc_budget(mut decoded, raw)?
+            largest = std.num.max<u64>(largest, raw)
+            // The current writer always falls back to 8-byte marker + raw if compression expands.
+            let wire = if options.compression is .Lz4Frame && raw != 0 { checked_add_u64(raw, 8)? } else { raw }
+            body = checked_add_u64(body, align_up(wire, align)?)?
+        }
+    }
+    let lz4_frame = if options.compression is .Lz4Frame && largest != 0 {
+        lz4_scratch_bound(largest, limits.max_compression_scratch_bytes)?
+    } else { 0u64 }
+    let nodes = checked_mul_u64(batch.num_columns(), 16)?
+    let metadata = checked_add_u64(160, checked_add_u64(nodes, descriptors)?)?
+    BatchFrameBound { metadata, body, lz4_frame, descriptors }
+}
+
+priv fn lz4_scratch_bound(largest: u64, budget: u64) -> u64 fails { Error } {
+    // Matches lz4.compress_frame_with_scratch_into's reserve with Arrow's K64/no-checksum
+    // options. Its compressor can also hold a block buffer (old + new during growth) and
+    // a hash table of 4096 u32s. Our frame staging Vec is reserved once to avoid doubling.
+    let blocks = (largest - 1) / 65536 + 1
+    let frame = checked_add_u64(checked_add_u64(largest, 23)?, checked_mul_u64(blocks, 4)?)?
+    let work = (std.num.min<u64>(largest, 65536) - 1) * 2
+    let hash = if largest >= 32 { 16384u64 } else { 0u64 }
+    if checked_add_u64(frame, work + hash)? > budget { fail Error.SizeLimit }
+    frame
+}
+
+/// Append one record batch frame. Rejected batches leave `out` unchanged on budget/type errors.
+pub fn StreamEncoder.write_batch_into(mut enc: StreamEncoder, batch: RecordBatch, mut out: std.bytes.Bytes) fails { Error } {
+    if batch.schema() != enc.schema { fail Error.TypeMismatch }
+    let bound = batch_frame_bound(batch, enc.options, enc.limits)?
+    let wire = check_write_frame(enc.limits, bound.metadata, bound.body, framing_alignment(enc.options))?
+    reserve_frame(mut out, wire)?
+    let scratch = IpcCompressScratch.new()
+    scratch.tmp = Vec.with_capacity_u8(bound.lz4_frame)
+    let _ = write_record_batch_message_sized(mut out, batch, enc.options, bound.metadata + 8, bound.body, bound.descriptors, mut scratch)?
+}
+
+/// Append the explicit Arrow end marker and consume the encoder.
+pub fn StreamEncoder.finish_into(move enc: StreamEncoder, mut out: std.bytes.Bytes) fails { Error } {
+    reserve_frame(mut out, 8)?
+    write_stream_end(mut out)
+}
+
+pub enum StreamEvent {
+    NeedMore
+    Schema(Schema)
+    Batch(RecordBatch)
+    End
+}
+
+@derive(Copy)
+priv enum FrameStage {
+    Prefix
+    Metadata
+    Body
+    End
+    Failed
+}
+
+pub struct StreamDecoder {
+    priv limits: FramingLimits
+    priv stage: FrameStage
+    priv schema: Option<Schema>
+    priv prefix: [u8; 8]
+    priv prefix_len: u64
+    priv metadata_len: u64
+    priv body_len: u64
+    priv metadata: std.bytes.Bytes
+    priv body: std.bytes.Bytes
+}
+
+pub fn StreamDecoder.new(limits: FramingLimits) -> StreamDecoder {
+    StreamDecoder { limits, stage: .Prefix, schema: .None, prefix: [0; 8], prefix_len: 0,
+        metadata_len: 0, body_len: 0, metadata: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+}
+
+// Never reserve the advertised length solely on receipt of a prefix. Grow with actual input,
+// and clamp the capacity to the checked stage length (no geometric overshoot).
+priv fn stage_bytes(mut dst: std.bytes.Bytes, src: [u8], length: u64) -> u64 {
+    let n = std.num.min<u64>(src.len(), length - dst.len())
+    let needed = dst.len() + n
+    if needed > dst.cap() {
+        let grow = dst.cap() + std.num.min<u64>(dst.cap(), length - dst.cap())
+        let next = std.bytes.Bytes.with_capacity(std.num.max<u64>(needed, grow))
+        next.push_bytes(dst.view_of())
+        dst = move next
+    }
+    dst.push_bytes(src[0..n])
+    n
+}
+
+priv fn fill_frame_prefix(mut dec: StreamDecoder, bytes: [u8]) -> u64 {
+    let used = 0u64
+    while dec.prefix_len < 8 && used < bytes.len() {
+        dec.prefix[dec.prefix_len] = bytes[used]
+        dec.prefix_len += 1
+        used += 1
+        if dec.prefix_len == 4 && std.bytes.load_u32_le(dec.prefix, 0) != IPC_CONTINUATION { break }
+    }
+    used
+}
+
+priv fn check_wire_flat_schema(st: FbTable) fails { Error } {
+    if st.get_vec_header(6, 4)? is .Some((start, count)) {
+        if count > MAX_SCHEMA_NODES { fail Error.SizeLimit }
+        for i in 0u64..count {
+            let field = st.vec_table_at(start, count, i)?
+            if field.get_table(12)? is .Some(_) { fail Error.UnsupportedDictionary }
+            let tag = field.get_u8(8, 0)?
+            if tag == FB_TYPE_LIST || tag == FB_TYPE_LARGE_LIST || tag == FB_TYPE_FIXED_SIZE_LIST || tag == FB_TYPE_STRUCT {
+                fail Error.UnsupportedType
+            }
+            if field.get_vec_header(14, 4)? is .Some((_, children)) {
+                if children != 0 { fail Error.InvalidSchema }
+            }
+        }
+    }
+}
+
+priv fn flat_batch_buffer_count(schema: Schema) -> u64 {
+    let count = 0u64
+    for field in schema.fields {
+        match field.data_type {
+            .Null => ()
+            .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => { count += 3 }
+            _ => { count += 2 }
+        }
+    }
+    count
+}
+
+priv fn check_batch_metadata(schema: Schema, rb: FbTable, body_len: u64, limit: u64) fails { Error } {
+    let comp = decode_body_compression(rb)?
+    if comp is .Zstd { fail Error.UnsupportedCompression }
+    let rows = rb.get_i64(4, 0)?
+    if rows < 0 { fail Error.InvalidBatch }
+    let .Some((nodes, node_count)) = rb.get_struct_vec(6, 16)? else { fail Error.InvalidBatch }
+    let .Some((bufs, buf_count)) = rb.get_struct_vec(8, 16)? else { fail Error.InvalidBatch }
+    if node_count != schema.fields.len() || buf_count != flat_batch_buffer_count(schema) { fail Error.InvalidBatch }
+    let budget = limit
+    let node = 0u64
+    for field in schema.fields {
+        let (len, _) = read_field_node(nodes, node_count, mut node)?
+        if len != rows.to_u64() { fail Error.LengthMismatch }
+        charge_ipc_budget(mut budget, timezone_bytes(field.data_type))?
+    }
+    let index = 0u64
+    for _ in 0u64..buf_count {
+        let (_, len) = read_ipc_buffer_desc(bufs, buf_count, mut index, body_len)?
+        if comp is .None { charge_ipc_budget(mut budget, len)? }
+        else if len != 0 && len < 8 { fail Error.InvalidBuffer }
+    }
+    validate_non_overlapping_buffers(bufs, buf_count, body_len)?
+}
+
+priv fn check_lz4_decoded_bytes(schema: Schema, rb: FbTable, body: [u8], limit: u64) fails { Error } {
+    if !(decode_body_compression(rb)? is .Lz4Frame) { return }
+    let .Some((bufs, count)) = rb.get_struct_vec(8, 16)? else { fail Error.InvalidBatch }
+    let budget = limit
+    for field in schema.fields { charge_ipc_budget(mut budget, timezone_bytes(field.data_type))? }
+    let index = 0u64
+    for _ in 0u64..count {
+        let (off, len) = read_ipc_buffer_desc(bufs, count, mut index, body.len())?
+        if len == 0 { continue }
+        if len < 8 { fail Error.InvalidBuffer }
+        let decoded = std.bytes.load_i64_le(body, off)
+        if decoded < -1 { fail Error.InvalidBuffer }
+        charge_ipc_budget(mut budget, if decoded == -1 { len - 8 } else { decoded.to_u64() })?
+    }
+}
+
+priv fn decode_framed_batch(schema: Schema, metadata: [u8], body: [u8], limit: u64) -> RecordBatch fails { Error } {
+    let root = FbTable.root(metadata)?
+    let .Some(rb) = root.get_table(8)? else { fail Error.InvalidBatch }
+    check_lz4_decoded_bytes(schema, rb, body, limit)?
+    let scratch = IpcDecompressScratch.new()
+    scratch.direct_lz4 = true
+    let budget = limit
+    decode_record_batch_ipc_with_budget(schema, rb, body, mut scratch, [], mut budget)?
+}
+
+/// Consume up to one event. Submit the unconsumed suffix again, including after `.End`
+/// (nonempty input after EOS is an error). A decoding error invalidates this decoder.
+pub fn StreamDecoder.push(mut dec: StreamDecoder, bytes: [u8]) -> (u64, StreamEvent) fails { Error } {
+    errdefer {
+        dec.stage = .Failed
+        dec.metadata = std.bytes.Bytes.new()
+        dec.body = std.bytes.Bytes.new()
+    }
+    let used = 0u64
+    loop {
+        match dec.stage {
+            .Prefix => {
+                used += fill_frame_prefix(mut dec, bytes[used..bytes.len()])
+                if dec.prefix_len < 4 { return (used, .NeedMore) }
+                let first = std.bytes.load_u32_le(dec.prefix, 0)
+                if first == IPC_CONTINUATION && dec.prefix_len < 8 { return (used, .NeedMore) }
+                let n = if first == IPC_CONTINUATION { std.bytes.load_i32_le(dec.prefix, 4) } else { first.to_i32() }
+                if n < 0 { fail Error.InvalidHeader }
+                let _ = check_frame_size(dec.limits, dec.prefix_len, n.to_u64(), 0)?
+                if n == 0 {
+                    if dec.schema is .None { fail Error.InvalidHeader }
+                    dec.stage = .End
+                    return (used, .End)
+                }
+                dec.metadata_len = n.to_u64()
+                dec.stage = .Metadata
+            }
+            .Metadata => {
+                used += stage_bytes(mut dec.metadata, bytes[used..bytes.len()], dec.metadata_len)
+                if dec.metadata.len() != dec.metadata_len { return (used, .NeedMore) }
+                let root = FbTable.root(dec.metadata.view_of())?
+                let (tag, body_len) = ipc_message_header(root)?
+                let _ = check_frame_size(dec.limits, dec.prefix_len, dec.metadata_len, body_len)?
+                if dec.schema is .None {
+                    let table = stream_schema_table(root, tag, body_len)?
+                    check_wire_flat_schema(table)?
+                    let schema = decode_schema_fb_with_limit(table, dec.limits.max_metadata_bytes)?
+                    dec.schema = .Some(schema.clone())
+                    dec.metadata = std.bytes.Bytes.new()
+                    dec.prefix_len = 0
+                    dec.stage = .Prefix
+                    return (used, .Schema(move schema))
+                }
+                if tag == FB_MSG_DICT_BATCH { fail Error.UnsupportedDictionary }
+                if tag != FB_MSG_RECORD_BATCH { fail Error.InvalidHeader }
+                let .Some(rb) = root.get_table(8)? else { fail Error.InvalidBatch }
+                if dec.schema is .Some(schema) {
+                    check_batch_metadata(schema, rb, body_len, dec.limits.max_decoded_bytes)?
+                }
+                dec.body_len = body_len
+                dec.stage = .Body
+            }
+            .Body => {
+                used += stage_bytes(mut dec.body, bytes[used..bytes.len()], dec.body_len)
+                if dec.body.len() != dec.body_len { return (used, .NeedMore) }
+                let .Some(schema) = dec.schema else { fail Error.InvalidHeader }
+                let batch = decode_framed_batch(schema, dec.metadata.view_of(), dec.body.view_of(), dec.limits.max_decoded_bytes)?
+                dec.metadata = std.bytes.Bytes.new()
+                dec.body = std.bytes.Bytes.new()
+                dec.prefix_len = 0
+                dec.stage = .Prefix
+                return (used, .Batch(move batch))
+            }
+            .End => {
+                if !bytes.is_empty() { fail Error.InvalidHeader }
+                return (0, .End)
+            }
+            .Failed => fail Error.InvalidHeader
+        }
+    }
+}
+
+/// Verify that an explicit EOS was consumed; clean EOF without EOS is incomplete here.
+pub fn StreamDecoder.finish(move dec: StreamDecoder) fails { Error } {
+    match dec.stage {
+        .End => ()
+        .Failed => fail Error.InvalidHeader
+        .Prefix | .Metadata | .Body => fail Error.UnexpectedEof
+    }
+}

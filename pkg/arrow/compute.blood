@@ -1105,3 +1105,172 @@ pub fn total_bytes_len_view(v: BinaryView) -> u64 {
     }
     total
 }
+
+// ---------------------------------------------------------------------------
+// Gather
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TakeLimits {
+    /// Total output array buffer bytes, including validity, offsets, and dictionary copies.
+    pub max_output_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+}
+
+priv fn check_take_indices(indices: [u64], len: u64) fails { Error } {
+    for index in indices {
+        if index >= len { fail Error.OutOfBounds }
+    }
+}
+
+priv fn take_null_bytes(nulls: NullView, indices: [u64]) -> u64 {
+    if nulls.null_count() != 0 {
+        for index in indices {
+            if !nulls.is_valid(index) { return bit_ceil_bytes(indices.len()) }
+        }
+    }
+    0
+}
+
+priv fn take_nulls(nulls: NullView, indices: [u64]) -> NullBuffer {
+    if nulls.null_count() == 0 { return NullBuffer.none(indices.len()) }
+    let out = NullBuilder.with_capacity(indices.len())
+    for index in indices {
+        if nulls.is_valid(index) { out.append_valid() } else { out.append_null() }
+    }
+    out.finish()
+}
+
+priv fn take_binary_data_bytes(a: BinaryArray, indices: [u64], limit: u64) -> u64 fails { Error } {
+    let remaining = limit
+    for index in indices {
+        if a.is_valid(index) { charge_ipc_budget(mut remaining, a.bytes_at(index).len())? }
+    }
+    let n = limit - remaining
+    let max_offset: u64 = if a.is_large() { std.i64.MAX.to_u64() } else { std.i32.MAX.to_u64() }
+    if n > max_offset { fail Error.IntegerOverflow }
+    n
+}
+
+priv fn take_offset_bytes(a: BinaryArray, rows: u64) -> u64 fails { Error } {
+    checked_mul_u64(checked_add_u64(rows, 1)?, if a.is_large() { 8u64 } else { 4u64 })?
+}
+
+priv fn charge_primitive_take(p: PrimitiveArray, indices: [u64], mut remaining: u64) fails { Error } {
+    charge_ipc_budget(mut remaining, checked_mul_u64(indices.len(), p.byte_width())?)?
+    charge_ipc_budget(mut remaining, take_null_bytes(p.nulls_view(), indices))?
+    charge_ipc_budget(mut remaining, timezone_bytes(p.data_type()))?
+}
+
+priv fn dictionary_take_bytes(values: Array) -> u64 fails { Error } {
+    if values is .Binary(b) {
+        // The full logical dictionary is copied, but a sliced backing buffer is compacted.
+        let offsets = take_offset_bytes(b, b.len())?
+        let validity = if b.null_count() == 0 { 0u64 } else { bit_ceil_bytes(b.len()) }
+        return checked_add_u64(checked_add_u64(offsets, validity)?, binary_ipc_data_span(b))?
+    }
+    array_dict_bytes(values)?
+}
+
+priv fn charge_take(a: Array, indices: [u64], mut remaining: u64) fails { Error } {
+    match a {
+        .Null(_) => ()
+        .Boolean(b) => {
+            charge_ipc_budget(mut remaining, bit_ceil_bytes(indices.len()))?
+            charge_ipc_budget(mut remaining, take_null_bytes(b.nulls_view(), indices))?
+        }
+        .Primitive(p) => charge_primitive_take(p, indices, mut remaining)?
+        .FixedSizeBinary(f) => {
+            charge_ipc_budget(mut remaining, checked_mul_u64(indices.len(), f.byte_width())?)?
+            charge_ipc_budget(mut remaining, take_null_bytes(f.nulls_view(), indices))?
+        }
+        .Binary(b) => {
+            charge_ipc_budget(mut remaining, take_null_bytes(b.nulls_view(), indices))?
+            charge_ipc_budget(mut remaining, take_offset_bytes(b, indices.len())?)?
+            let n = take_binary_data_bytes(b, indices, remaining)?
+            remaining -= n
+        }
+        .Dictionary(d) => {
+            charge_primitive_take(d.keys(), indices, mut remaining)?
+            charge_ipc_budget(mut remaining, dictionary_take_bytes(d.values())?)?
+        }
+        .List(_) | .FixedSizeList(_) | .Struct(_) => fail Error.UnsupportedType
+    }
+}
+
+priv fn take_fixed_bytes(raw: [u8], width: u64, indices: [u64]) -> Buffer fails { Error } {
+    let data = std.bytes.Bytes.with_capacity(checked_mul_u64(indices.len(), width)?)
+    for index in indices {
+        let start = index * width
+        data.push_bytes(raw[start..start + width])
+    }
+    Buffer.from_bytes(move data)
+}
+
+priv fn take_primitive(p: PrimitiveArray, indices: [u64]) -> PrimitiveArray fails { Error } {
+    let data = take_fixed_bytes(p.raw_values(), p.byte_width(), indices)?
+    PrimitiveArray.from_parts(p.data_type().to_owned(), move data, take_nulls(p.nulls_view(), indices), 0, indices.len())?
+}
+
+priv fn take_binary(a: BinaryArray, indices: [u64]) -> Array fails { Error } {
+    let offsets = std.bytes.Bytes.with_capacity(take_offset_bytes(a, indices.len())?)
+    let data = std.bytes.Bytes.with_capacity(take_binary_data_bytes(a, indices, std.u64.MAX)?)
+    if a.is_large() { offsets.push_u64_le(0) } else { offsets.push_u32_le(0) }
+    for index in indices {
+        if a.is_valid(index) { data.push_bytes(a.bytes_at(index)) }
+        if a.is_large() { offsets.push_u64_le(data.len()) } else { offsets.push_u32_le(data.len().to_u32()) }
+    }
+    let kind: BinaryKind = if a.is_utf8() {
+        if a.is_large() { .LargeUtf8 } else { .Utf8 }
+    } else {
+        if a.is_large() { .LargeBinary } else { .Binary }
+    }
+    Array.Binary(binary_from_validated(kind, Buffer.from_bytes(move offsets), Buffer.from_bytes(move data),
+        take_nulls(a.nulls_view(), indices), indices.len()))
+}
+
+priv fn build_take(a: Array, indices: [u64]) -> Array fails { Error } {
+    match a {
+        .Null(_) => Array.Null(NullArray.new(indices.len()))
+        .Boolean(b) => {
+            let values = BitmapBuilder.with_capacity(indices.len())
+            for index in indices { values.append(b.value(index)) }
+            Array.Boolean(BooleanArray.from_parts(values.finish_buffer(), take_nulls(b.nulls_view(), indices), 0, indices.len())?)
+        }
+        .Primitive(p) => Array.Primitive(take_primitive(p, indices)?)
+        .FixedSizeBinary(f) => {
+            let data = take_fixed_bytes(f.raw_data(), f.byte_width(), indices)?
+            Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(f.byte_width().to_i32(), move data,
+                take_nulls(f.nulls_view(), indices), 0, indices.len())?)
+        }
+        .Binary(b) => take_binary(b, indices)?
+        .Dictionary(d) => {
+            let keys = take_primitive(d.keys(), indices)?
+            let values = d.values().slice(0, d.values().len())?
+            Array.Dictionary(DictionaryArray.from_parts(d.key_type(), d.is_ordered(), move keys, move values)?)
+        }
+        .List(_) | .FixedSizeList(_) | .Struct(_) => fail Error.UnsupportedType
+    }
+}
+
+/// Gather flat values or dictionary keys in index order, preserving duplicates and validity.
+/// Checks all indices and budgets before allocating output buffers.
+pub fn take_array(a: Array, indices: [u64], limits: TakeLimits) -> Array fails { Error } {
+    check_take_indices(indices, a.len())?
+    let remaining = limits.max_output_bytes
+    charge_take(a, indices, mut remaining)?
+    build_take(a, indices)?
+}
+
+/// Gather every column using one shared output budget and preserve the schema.
+pub fn take_batch(b: RecordBatch, indices: [u64], limits: TakeLimits) -> RecordBatch fails { Error } {
+    check_take_indices(indices, b.num_rows())?
+    let remaining = limits.max_output_bytes
+    for i in 0u64..b.num_columns() {
+        charge_take(b.column(i), indices, mut remaining)?
+    }
+    let columns: Vec<Array> = Vec.with_capacity(b.num_columns())
+    for i in 0u64..b.num_columns() {
+        columns.push(build_take(b.column(i), indices)?)
+    }
+    RecordBatch.with_row_count(b.schema().to_owned(), move columns, indices.len())?
+}
