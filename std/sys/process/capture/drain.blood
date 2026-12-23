@@ -8,6 +8,9 @@ namespace std;
 /// naming `program` once the budget is spent. `limit` bounds each captured stream: a chunk that
 /// would push it past the cap fails `EFBIG` before it is appended, so the read stops there.
 priv fn drain(mut child: std.sys.Child, program: str, limit: u64, mut out: std.Vec<u8>, mut err_text: std.Vec<u8>) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if raw_of(child.out.read) < 0 && raw_of(child.err.read) < 0 {
+        return
+    }
     let failed: std.Option<std.sys.IoError> = provide { std.sys.Poll.Live } {
         let p: std.sys.Poller = std.sys.Poll.open()?;
         let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
@@ -237,10 +240,10 @@ priv fn close_actions(mut child: std.sys.Child) needs { std.sys.ProcSys } {
 }
 
 /// Waits for a `Spawned` child and moves it to `Reaped` with how it ended: one blocking wait
-/// with no budget, and with one, `WNOHANG` turns until the child ends or the budget is spent,
+/// with no budget, and with one, [[wait_budgeted]] until the child ends or the budget is spent,
 /// then `SIGKILL` and one blocking wait. A child the host already reaped (or never started) ends
 /// `Unknown`, and a `Reaped` child keeps the exit it got.
-priv fn reap(mut child: std.sys.Child) -> std.sys.Exit needs { std.sys.ProcSys } {
+priv fn reap(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
     let phase: std.sys.ChildPhase = child.phase;
     match phase {
         std.sys.ChildPhase.Spawned { pid } => {
@@ -280,39 +283,49 @@ priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.sys.Pro
     }
 }
 
-/// Waits for `pid` within `budget`: `WNOHANG` turns while it runs and the budget holds, then
-/// `SIGKILL` through [[kill_tree]] and one blocking wait, so a child that outlived its budget
-/// still ends, and its whole group goes with it rather than a bare signal to a pid the host may
-/// have recycled. A child that closed its streams and kept running is covered here too: the
-/// budget bounds the whole run, past draining. The exit is `Unknown` when the host had no answer,
-/// and a look the host refuses `EINVAL`/`EBADF` ([[poll_exit]] answers `ECHILD` and retries
-/// `EINTR` before here) is no answer either: it reads as still running, so the deadline below
-/// still ends the wait by killing the group first instead of one blocking wait that outlives the
-/// budget.
-priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped: bool, mut timed_out: bool) -> std.sys.Exit needs { std.sys.ProcSys } {
+/// Waits for `pid` within `budget`: probes `WNOHANG` first, then waits on the kernel's
+/// child-exit notification (`kqueue` `EVFILT_PROC`/`NOTE_EXIT` on Darwin, `pidfd_open` + `poll`
+/// on Linux, with bounded exponential-backoff fallback) until the child ends or the budget runs
+/// out, then `SIGKILL` through [[kill_tree]] and one blocking wait, so a child that outlived its
+/// budget still ends, and its whole group goes with it rather than a bare signal to a pid the
+/// host may have recycled. A child that closed its streams and kept running is covered here too:
+/// the budget bounds the whole run, past draining. The exit is `Unknown` when the host had no
+/// answer, and a look the host refuses `EINVAL`/`EBADF` ([[poll_exit]] answers `ECHILD` and
+/// retries `EINTR` before here) is no answer either: it reads as still running, so the deadline
+/// below still ends the wait by killing the group first instead of one blocking wait that
+/// outlives the budget.
+priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped: bool, mut timed_out: bool) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    let waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut waiter)
     loop {
         let looked: std.Option<std.sys.Exit> = try {
             poll_exit(pid)?
         } catch {
             std.sys.IoError { kind: _, path: _ } => std.Option<std.sys.Exit>.None,
-        };
-        if looked is std.Option.Some { value } {
+        }
+        if looked is .Some(value) {
             break value
-        };
-        let now: u64 = std.rt.monotonic_ns();
-        let spent: u64 = if now > budget.started { now - budget.started } else { 0 };
+        }
+        let now: u64 = std.rt.monotonic_ns()
+        let spent: u64 = if now > budget.started { now - budget.started } else { 0u64 }
         if spent >= budget.limit_ns {
-            timed_out = true;
-            kill_tree(pid, grouped);
+            timed_out = true
+            kill_tree(pid, grouped)
             break wait_blocking(pid)
-        };
-        if !(std.os.target() is .Windows) {
-            if !(std.os.target() is .Wasm) {
-                provide { std.sys.SleepSys } {
-                    std.sys.SleepSys.usleep(std.sys.REAP_SLICE_US)
-                }
+        }
+        let rem_ns: u64 = budget.limit_ns - spent
+        if waiter is .Unopened {
+            match proc_exit_waiter_open(pid.value) {
+                .ProbeFirst { waiter: opened } => {
+                    waiter = opened
+                    continue
+                },
+                .Ready { waiter: opened } => {
+                    waiter = opened
+                },
             }
-        };
+        }
+        proc_exit_waiter_step(mut waiter, rem_ns)
         continue
     }
 }

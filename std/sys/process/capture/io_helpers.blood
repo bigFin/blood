@@ -229,7 +229,8 @@ priv fn io_wait_within_posix(
     if io_try_wait_posix(mut child)? is std.Option.Some { value } {
         return std.Option.Some { value }
     }
-    let nap_ns: u64 = IO_EXIT_POLL_INIT_NS
+    let exit_waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut exit_waiter)
     loop {
         let now: u64 = std.rt.monotonic_ns()
         let budget_rem: std.Option<u64> = poll_wait_ns_at(child.budget, now, program)?
@@ -245,10 +246,10 @@ priv fn io_wait_within_posix(
                 std.Option.Some { value: end - now }
             },
         }
-        let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, RUN_EXIT_POLL_NS)
         let out_fd: i32 = raw_of(child.out.read)
         let err_fd: i32 = raw_of(child.err.read)
         if out_fd >= 0 || err_fd >= 0 {
+            let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, RUN_EXIT_POLL_NS)
             let target_fd: i32 = if out_fd >= 0 { out_fd } else { err_fd }
             let sibling_fd: i32 = if out_fd >= 0 { err_fd } else { -1i32 }
             let step_end: u64 = pipe_deadline_from(now, step_ns)
@@ -271,9 +272,26 @@ priv fn io_wait_within_posix(
                 io_step_read_stream(mut poller, mut child.err, mut scratch, mut err_bytes, program, discard)?
             }
         } else {
-            let (sleep_ns, next_nap): (u64, u64) = io_exit_poll_step(step_ns, nap_ns)
-            nap_ns = next_nap
-            io_sleep_step(sleep_ns)
+            let step_ns: u64 = io_wait_step_ns(budget_rem, call_rem, IO_CANCEL_SLICE_NS)
+            if exit_waiter is .Unopened {
+                let child_pid: i32 = match child.phase {
+                    std.sys.ChildPhase.Spawned { pid } => pid.value,
+                    std.sys.ChildPhase.Reaped { .. } | std.sys.ChildPhase.Built => -1i32,
+                }
+                match proc_exit_waiter_open(child_pid) {
+                    .ProbeFirst { waiter: opened } => {
+                        exit_waiter = opened
+                        if io_try_wait_posix(mut child)? is .Some(value) {
+                            break .Some(value)
+                        }
+                        continue
+                    },
+                    .Ready { waiter: opened } => {
+                        exit_waiter = opened
+                    },
+                }
+            }
+            proc_exit_waiter_step(mut exit_waiter, step_ns)
         }
         if io_try_wait_posix(mut child)? is std.Option.Some { value } {
             break std.Option.Some { value }

@@ -3841,3 +3841,98 @@ test "RawCommand.env applies Some, empty, and None in run_bytes_batch and run_ra
         assert std.sys.Fs.read_text(out_path)? == "yes|UNSET"
     }
 }
+
+test "Process.run with timeout_ns wakes promptly on fast exit, handles zero timeout, and enforces expiry" {
+    if std.os.target() is .Windows | .Wasm { return }
+
+    // Unit-check waiter edge cases: invalid pid falls back cleanly, zero step is a no-op, close resets.
+    provide { std.os.Libc } {
+        let neg = proc_exit_waiter_open(-1i32)
+        assert neg is .Ready { waiter: .Fallback { .. } }
+        let zero = proc_exit_waiter_open(0i32)
+        assert zero is .Ready { waiter: .Fallback { .. } }
+        let w: ProcExitWaitState = .Fallback { nap_ns: IO_EXIT_POLL_INIT_NS }
+        proc_exit_waiter_step(mut w, 0u64)
+        assert w is .Fallback { nap_ns: 50_000u64 }
+        proc_exit_waiter_close(mut w)
+        assert w is .Unopened
+    }
+
+    provide { std.sys.SystemProcess } {
+        // 1. timeout_ns == 0 (no limit) succeeds cleanly.
+        let no_limit = std.sys.command("true")
+        no_limit.stdout = .Null
+        no_limit.stderr = .Null
+        no_limit.timeout_ns = 0u64
+        let out0 = std.sys.Process.run(no_limit)?
+        assert out0.status is std.sys.Exit.Code { code: 0u8 }
+
+        // 2. Fast-exiting child with generous timeout_ns (2 s) and Null streams enters
+        //    wait_budgeted directly and must not pay a 10 ms poll sleep (best-of-5 < 50 ms;
+        //    previously every run paid >= 10 ms in REAP_SLICE_US).
+        let best_null_ns: u64 = std.u64.MAX
+        for _ in 0..5 {
+            let cmd = std.sys.command("true")
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            cmd.timeout_ns = 2_000_000_000u64
+            let start = std.rt.monotonic_ns()
+            let out = std.sys.Process.run(cmd)?
+            let took = std.rt.monotonic_ns() - start
+            assert out.status is std.sys.Exit.Code { code: 0u8 }
+            if took < best_null_ns { best_null_ns = took }
+        }
+        assert best_null_ns < 50_000_000u64
+
+        // 3. Child that closes stdout/stderr before exiting with generous timeout_ns returns
+        //    its output promptly without waiting out a 10 ms reap slice.
+        let best_close_ns: u64 = std.u64.MAX
+        for _ in 0..5 {
+            let cmd = sh("echo hi; exec >&- 2>&-; sleep 0.002")
+            cmd.timeout_ns = 2_000_000_000u64
+            let start = std.rt.monotonic_ns()
+            let out = std.sys.Process.run(cmd)?
+            let took = std.rt.monotonic_ns() - start
+            assert out.status is std.sys.Exit.Code { code: 0u8 }
+            assert out.stdout == "hi\n"
+            if took < best_close_ns { best_close_ns = took }
+        }
+        assert best_close_ns < 50_000_000u64
+
+        // 4. Actual timeout expiry: a long-running child with Null streams (straight into
+        //    wait_budgeted) and with captured streams must both fail TimedOut promptly.
+        for use_null in [true, false] {
+            let slow = sh("sleep 10")
+            if use_null {
+                slow.stdout = .Null
+                slow.stderr = .Null
+            }
+            slow.timeout_ns = 50_000_000u64
+            let start = std.rt.monotonic_ns()
+            let timed_out: bool = try {
+                let _ = std.sys.Process.run_status(slow)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+            }
+            let elapsed = std.rt.monotonic_ns() - start
+            assert timed_out
+            assert elapsed >= 40_000_000u64
+            assert elapsed < 2_000_000_000u64
+        }
+
+        // 5. A budgeted child that exits while a grandchild keeps both captured pipes open still
+        //    returns promptly instead of waiting out the timeout for EOF.
+        let gc_cmd = sh("sleep 30 & echo $$!")
+        gc_cmd.timeout_ns = 5_000_000_000u64
+        let gc_start = std.rt.monotonic_ns()
+        let gc_out = std.sys.Process.run(gc_cmd)?
+        let gc_elapsed = std.rt.monotonic_ns() - gc_start
+        assert gc_out.status is std.sys.Exit.Code { code: 0u8 }
+        assert gc_elapsed < 2_000_000_000u64
+        let grandchild: u64 = std.num.parse_u64(gc_out.stdout.trim())?
+        assert grandchild > 1u64
+        let _ = try { provide { std.sys.ProcSys } { std.sys.ProcSys.send_signal(grandchild.to_i32(), std.sys.SIGKILL)? } } catch { std.os.Errno { .. } => 0i32 }
+        assert provide { std.os.Libc } { gone(grandchild.to_i32()) }
+    }
+}
