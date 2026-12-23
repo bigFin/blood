@@ -797,25 +797,28 @@ priv fn link_objects_staged(
     let musl: Vec<str> = if elf && target.env() is compiler.ParsedEnv.Musl {
         musl_link_args(target, plan.kind)?
     } else { [] }
-    let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is Option.Some(true)
+    let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is .Some(true)
     let lto = plan.knobs.lto
-    if elf && is_clang && plan.purpose is EmitPurpose.Release && non_lld_override && !(lto is LtoMode.Off) && !(link_elf_lld_for_with_raw(target, raw_cc, cc_prog) is LinkLld.Absent) {
-        // The compile side emitted LTO bitcode because this host has `ld.lld`; a package that
-        // then asks for `-fuse-ld=bfd` would hand GNU ld an object it cannot read, so say why.
-        fail LinkFault.Cc {
-            at: "link ${plan.out_path}",
-            exit: 1u32,
-            stderr: "Release objects are LTO bitcode: GNU ld cannot link them. Drop the -fuse-ld/--ld-path override, or set BLOOD_NO_LTO=1 and rebuild.",
-        }
-    }
     // Reuse caller-probed `lld` / `lld_tlsdesc` when supplied (e.g. `link_package` after taking a
     // shared ThinLTO partition lock) so a re-probe across a blocking `flock` wait cannot diverge.
     let lld: LinkLld = if !elf || !is_clang || non_lld_override {
-        LinkLld.Absent
+        .Absent
     } else {
         match plan.knobs.probed_lld {
-            Option.Some(p) => p.clone()
-            Option.None => link_elf_lld_for_flags_with_raw(target, raw_cc, cc_prog, inputs.ld_flags)
+            .Some(p) => p.clone()
+            .None => link_elf_lld_for_flags_with_raw(target, raw_cc, cc_prog, inputs.ld_flags)
+        }
+    }
+    if elf && is_clang && plan.purpose is .Release && !(lto is .Off) && lld is .Absent {
+        let may_diverge = non_lld_override || inputs.ld_flags.len() > 0 || plan.knobs.probed_lld is .Some(_)
+        if may_diverge && !(link_elf_lld_for_with_raw(target, raw_cc, cc_prog) is .Absent) {
+            let detail = if non_lld_override {
+                "GNU ld cannot link them. Drop the -fuse-ld/--ld-path override"
+            } else {
+                "no compatible ld.lld matches these ld_flags. Adjust ld_flags"
+            }
+            let stderr = "Release objects are LTO bitcode: $detail, or set BLOOD_NO_LTO=1 and rebuild."
+            fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1, stderr }
         }
     }
     // Only a gnu2 LTO link asks the linker it runs for its version; every other link spawns nothing
@@ -925,7 +928,9 @@ priv fn link_objects_staged(
         }
         let outcome: LinkRunOutcome = {
             // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT or Android NDK's.
-            let direct: Option<(std.sys.Command, bool)> = if !wasm && is_clang && musl.len() == 0 && !target.is_android() && !elf_has_linker_override {
+            let can_direct_cmd = !wasm && is_clang && musl.len() == 0
+                && !target.is_android() && !elf_has_linker_override
+            let direct: Option<(std.sys.Command, bool)> = if can_direct_cmd {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
                 direct_link_command(linked, eff_inputs, paths, lld, mold_spec)
             } else { Option.None }

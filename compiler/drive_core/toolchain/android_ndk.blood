@@ -208,7 +208,11 @@ pub fn android_ndk_clang() -> Option<str> needs { std.os.Libc } {
 /// match `cc_find_path_in` while backslash paths still join with `\`.
 priv fn android_ndk_sibling_path_in(dir: str, name: str, style: PathStyle) -> str {
     let leaf = if style is .Windows { "$name.exe" } else { name.clone() }
-    if style is .Windows { path_join_sep(trim_trailing_seps_for(dir, style), leaf) } else { android_ndk_join(dir, leaf, style) }
+    if style is .Windows {
+        path_join_sep(trim_trailing_seps_for(dir, style), leaf)
+    } else {
+        android_ndk_join(dir, leaf, style)
+    }
 }
 
 /// The sibling `ld.lld` (`.exe` on Windows) sitting in `cc_path`'s own directory under `style`,
@@ -242,11 +246,28 @@ priv fn android_ndk_resolve_cc_in_path_with(
     extra_win_dirs: Vec<str>,
     style: PathStyle,
 ) -> Option<str> needs { std.os.Libc } {
-    let extra = if style is PathStyle.Windows { extra_win_dirs } else { [] }
-    let Option.Some(found) = host_tool_find_in_path_with(cc_path, path_env, pathext_env, extra, style) else {
-        return Option.None
+    match android_ndk_resolve_cc_pair_in_path_with(cc_path, path_env, pathext_env, extra_win_dirs, style) {
+        .Some((_, canon)) => .Some(canon)
+        .None => .None
     }
-    android_ndk_try_canonicalize(found)
+}
+
+/// Like [[android_ndk_resolve_cc_in_path_with]], returning both the located `(found, canon)` pair
+/// so callers can inspect an uncanonicalized symlink leaf (such as `clang-21 -> clang`) alongside
+/// the canonical binary path.
+priv fn android_ndk_resolve_cc_pair_in_path_with(
+    cc_path: str,
+    path_env: str,
+    pathext_env: str,
+    extra_win_dirs: Vec<str>,
+    style: PathStyle,
+) -> Option<(str, str)> needs { std.os.Libc } {
+    let extra = if style is .Windows { extra_win_dirs } else { [] }
+    let .Some(found) = host_tool_find_in_path_with(cc_path, path_env, pathext_env, extra, style) else {
+        return .None
+    }
+    let .Some(canon) = android_ndk_try_canonicalize(found) else { return .None }
+    .Some((found, canon))
 }
 
 priv fn android_ndk_resolve_cc_in_path(cc_path: str, path_env: str, pathext_env: str, style: PathStyle) -> Option<str> needs { std.os.Libc } {

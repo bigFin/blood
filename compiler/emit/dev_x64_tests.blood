@@ -4416,7 +4416,8 @@ test "x64: x64_lld_choice prefers sibling ld.lld over older PATH ld.lld-N and ho
         let saved = dx_save_env(env_names)
         defer { dx_restore_env(env_names, saved) }
         native_test_unsetenv("COMPILER_PATH")
-        let raw_root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-sib-lld")?
+        let tmp_dir = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let raw_root = std.os.temp_dir(tmp_dir, "blood-x64-sib-lld")?
         defer { std.sys.Fs.remove_tree(raw_root) ?? () }
         let root = std.sys.Fs.resolve(raw_root) ?? raw_root.clone()
         let home = "$root/home"
@@ -4467,10 +4468,17 @@ test "x64: x64_lld_choice prefers sibling ld.lld over older PATH ld.lld-N and ho
         blood.drive_core.host_setenv("COMPILER_PATH", cp_dir)
         let (cp_flag, cp_tag, cp_path) = x64_lld_choice(clang, [])
         assert cp_flag == .Some("-fuse-ld=lld-23") && cp_tag == "lld-23" && cp_path == .Some(cp_lld23)
-        // Even an empty `COMPILER_PATH` on POSIX skips sibling auto-promotion.
+        // Empty `COMPILER_PATH` matches Clang (ignored) and keeps sibling auto-promotion.
         blood.drive_core.host_setenv("COMPILER_PATH", "")
-        let (ecp_flag, ecp_tag, _) = x64_lld_choice(clang, [])
-        assert ecp_flag == .Some("-fuse-ld=lld-23") && ecp_tag == "lld-23"
+        let (ecp_flag, ecp_tag, ecp_path) = x64_lld_choice(clang, [])
+        assert ecp_flag == .Some("--ld-path=$sib_lld") && ecp_tag == "at:$sib_lld"
+        assert ecp_path == .Some(sib_lld)
+
+        // A `-B` directory named like `-fuse-ld=bfd` is never re-parsed as a linker override.
+        let tricky_b = "$root/-fuse-ld=bfd"
+        std.sys.Fs.make_dir_all(tricky_b)?
+        let (tb_flag, tb_tag, _) = x64_lld_choice(clang, ["-B", tricky_b])
+        assert tb_flag == .Some("-fuse-ld=lld-23") && tb_tag == "lld-23"
 
         // Under `-B`, `x64_lld_choice` shares `link_elf_lld_for_flags_with_raw` so a stale sibling
         // `llvm-21/bin/ld.lld -> ld.lld-18` is vetoed rather than selected via `PATH`.

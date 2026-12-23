@@ -2313,11 +2313,110 @@ test "elf_rosetta_data_anchor_bytes encodes a valid retained x86-64 ELF64 .data 
     assert s_str.sh_type == 3u32 && s_str.sh_size == 76u64
 }
 
+test "link_objects_with fails closed for ELF Release LTO when lld resolves Absent and allows LtoMode.Off" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let names: Vec<str> = ["PATH", "COMPILER_PATH", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD"]
+        let saved = letest_save_env(names)
+        defer { letest_restore_env(names, saved) }
+        host_unsetenv("COMPILER_PATH")
+        host_setenv("BLOOD_DIRECT_LD", "0")
+        host_setenv("BLOOD_USE_MOLD", "0")
+        let dir = scratch_work_dir("elf-lto-absent-fail")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ok_bin = "$dir/ok"
+        std.os.mkdir_all(ok_bin)?
+        let stub = "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$$@\"; do\n"
+        stub.push("  if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi\n  prev=\"$$a\"\ndone\n")
+        stub.push("if [ -n \"$$out\" ]; then : > \"$$out\"; fi\nexit 0\n")
+        let cc = "$ok_bin/clang"
+        letest_write(cc, stub)?
+        letest_make_exec(cc)?
+        letest_write("$ok_bin/ld.lld", "")?
+        letest_make_exec("$ok_bin/ld.lld")?
+
+        for mode in [LtoMode.Thin, LtoMode.Full] {
+            let err_abs = try {
+                let _ = link_objects_with(
+                    LinkPlan {
+                        objects: [], out_path: "$dir/fail-abs", purpose: .Release, target: LINUX_X64,
+                        knobs: LinkKnobs { lto: mode, probed_lld: .Some(.Absent) },
+                    },
+                    LinkInputs {},
+                    cc,
+                )?
+                ""
+            } catch { LinkFault.Cc { stderr, .. } => stderr.clone(), _ => ? }
+            assert err_abs.contains("LTO bitcode") && err_abs.contains("ld.lld")
+        }
+
+        let err_bfd = try {
+            let _ = link_objects_with(
+                LinkPlan {
+                    objects: [], out_path: "$dir/fail-bfd", purpose: .Release, target: LINUX_X64,
+                    knobs: LinkKnobs { lto: .Thin },
+                },
+                LinkInputs { ld_flags: ["-fuse-ld=bfd"] },
+                cc,
+            )?
+            ""
+        } catch { LinkFault.Cc { stderr, .. } => stderr.clone(), _ => ? }
+        assert err_bfd.contains("GNU ld cannot link them")
+
+        let _ = link_objects_with(
+            LinkPlan {
+                objects: [], out_path: "$dir/ok-off-abs", purpose: .Release, target: LINUX_X64,
+                knobs: LinkKnobs { lto: .Off, probed_lld: .Some(.Absent) },
+            },
+            LinkInputs {},
+            cc,
+        )?
+        let _ = link_objects_with(
+            LinkPlan {
+                objects: [], out_path: "$dir/ok-off-bfd", purpose: .Release, target: LINUX_X64,
+                knobs: LinkKnobs { lto: .Off },
+            },
+            LinkInputs { ld_flags: ["-fuse-ld=bfd"] },
+            cc,
+        )?
+
+        // When no host fallback exists, an indirect explicit override shadowed to `.Absent` also fails closed.
+        let md_bin = "$dir/md"
+        std.os.mkdir_all(md_bin)?
+        let md_cc = "$md_bin/clang-21.1"
+        letest_write(md_cc, stub)?
+        letest_make_exec(md_cc)?
+        letest_write("$md_bin/ld.lld-21.1", "")?
+        letest_make_exec("$md_bin/ld.lld-21.1")?
+        letest_write("$md_bin/ld.lld-18", "")?
+        letest_make_exec("$md_bin/ld.lld-18")?
+        let md_fd = std.os.DirFd.open_dir(md_bin)?
+        defer { std.os.DirFd.close_quiet(move md_fd) }
+        std.os.symlinkat("ld.lld-18", md_fd, "ld.lld")?
+        host_setenv("PATH", "")
+        let ind_flags: Vec<str> = ["-fuse-ld=lld-22", "@$dir/extra.rsp"]
+        if link_elf_lld_for_flags_with_raw(LINUX_X64, md_cc, md_cc, ind_flags) is .Absent {
+            let err_ind = try {
+                let _ = link_objects_with(
+                    LinkPlan {
+                        objects: [], out_path: "$dir/fail-ind", purpose: .Release, target: LINUX_X64,
+                        knobs: LinkKnobs { lto: .Thin },
+                    },
+                    LinkInputs { ld_flags: ind_flags },
+                    md_cc,
+                )?
+                ""
+            } catch { LinkFault.Cc { stderr, .. } => stderr.clone(), _ => ? }
+            assert err_ind.contains("LTO bitcode")
+        }
+    }
+}
+
 test "link_objects_with eliminates bss-only PT_LOAD segments on Linux x86-64 across PIE, static, CDylib, hello, and ThinLTO links while preserving CET" {
     if !std.os.linux() || !(physical_host_target().arch() is compiler.TargetArch.X86_64) { return }
     provide { std.os.Libc, std.sys.Host } {
         let cc = cc_program()
-        if !link_cc_is_clang(cc) || (link_elf_lld_for(LINUX_X64, "") is LinkLld.Absent) { return }
+        if !link_cc_is_clang(cc) || (link_elf_lld_for(LINUX_X64, cc) is .Absent) { return }
         let names: Vec<str> = ["BLOOD_DIRECT_LD", "BLOOD_USE_MOLD"]
         let saved = letest_save_env(names)
         defer { letest_restore_env(names, saved) }
@@ -2343,7 +2442,7 @@ test "link_objects_with eliminates bss-only PT_LOAD segments on Linux x86-64 acr
 
         // Prove the baseline `ld.lld` hazard: linking `zero_obj` without Blood's `.data` anchor
         // emits a trailing `.bss`-only `PT_LOAD` (`p_filesz == 0 && p_memsz > 0`).
-        let lld_flag = link_lld_driver_flag(link_elf_lld_for(LINUX_X64, "")) ?? return assert false
+        let lld_flag = link_lld_driver_flag(link_elf_lld_for(LINUX_X64, cc)) ?? return assert false
         let raw_unfixed = "$dir/raw_unfixed"
         let c_raw = std.sys.command(cc)
         for a in [lld_flag.clone(), "-pie", "-nostartfiles", "-Wl,--gc-sections,-z,relro,-z,now,--build-id=none", zero_obj.clone(), "-o", raw_unfixed.clone()] {
