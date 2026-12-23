@@ -4,8 +4,9 @@ Package {
     name: "parquet"
     src: "."
     caps: []
+    deps: [Dep { name: "arrow" }]
     batches: [
-        Batch { name: "parquet", include: ["pkg/parquet/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
+        Batch { name: "parquet", include: ["pkg/parquet/*.blood", "pkg/parquet/encoding/*.blood", "pkg/parquet/reader/*.blood"], exclude: ["pkg/parquet/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/parquet/*_tests.blood"] }
     ]
 }
