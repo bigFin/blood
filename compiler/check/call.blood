@@ -449,12 +449,10 @@ pub fn type_op_call(env: Env, mut s: State, r: Request, owner: Target, member: s
         if slots.len() == 0 && owner.sig.node is blood.SigNode.Enum { variants, .. } {
             fail agg_variant_miss(env, owner.path, member, variants, at)?
         }
-        let fail_args: Vec<blood.DiagArg> = if slots.len() == 1 {
-            [blood.DiagArg.Def { slot: blood.SlotPath { slots: [slots[0]] } }, scalar_arg(s.b.g.types, self_ty)]
-        } else {
-            [blood.DiagArg.Word { text: member.clone() }, scalar_arg(s.b.g.types, self_ty)]
+        if slots.len() == 1 {
+            fail trait_miss(env, s.b.g.types, blood.SlotPath { slots: [slots[0]] }, self_ty, at)
         }
-        fail reject(at, blood.Code.TraitImpl, fail_args)
+        fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Word { text: member.clone() }, scalar_arg(s.b.g.types, self_ty)])
     }
     probe.slots[0] = found_slot
     let path = probe

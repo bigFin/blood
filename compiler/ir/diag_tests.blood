@@ -245,3 +245,33 @@ test "partial_gap_code and partial_gap_rule round-trip all 7 PartialGap variants
         }
     }
 }
+
+test "DiagArg.ImplOwner packs with trailing tag 6, round-trips all variants, and extracts via trait_impl_owner_arg" {
+    let cases: Vec<(TraitImplOwner, str)> = [
+        (TraitImplOwner.LocalType, "local_type"),
+        (TraitImplOwner.LocalTrait, "local_trait"),
+        (TraitImplOwner.Foreign, "foreign"),
+        (TraitImplOwner.TypeParam, "type_param"),
+        (TraitImplOwner.TraitSelf, "trait_self"),
+    ]
+    let out: buf<u8> = std.buf.new<u8>()
+    for (owner, name) in cases {
+        assert blood.Name.name(owner) == name
+        bind.Pack.pack(DiagArg.ImplOwner { owner }, mut out)
+    }
+    let r = bind.reader(out.view_of())?
+    for (owner, _) in cases {
+        assert out[r.at] == 6u8
+        let decoded = bind.Pack.unpack<DiagArg>(out.view_of(), mut r)?
+        assert match decoded { DiagArg.ImplOwner { owner: got } => got == owner, _ => false }
+    }
+    let d = Diag {
+        code: Code.TraitImpl,
+        site: Site.Whole,
+        args: [DiagArg.Def { slot: SlotPath { slots: [0u16] } }, DiagArg.ImplOwner { owner: TraitImplOwner.Foreign }],
+    }
+    assert trait_impl_owner_arg(d) == Option.Some(TraitImplOwner.Foreign)
+    let bare = Diag { code: Code.TraitImpl, site: Site.Whole, args: [DiagArg.Def { slot: SlotPath { slots: [0u16] } }] }
+    assert trait_impl_owner_arg(bare) is Option.None
+    assert diag_fix(d) == ""
+}

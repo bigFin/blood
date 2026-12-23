@@ -27,6 +27,122 @@ priv fn impl_head_owner(sigs: blood.Sigs, types: blood.Types, ty: blood.TyId, ow
     }
 }
 
+/// Whether `target` resolves to a signature row owned by `own_pkg`, or `None` when `target` names
+/// no row in `sigs`. A row outside `row_pkgs` fails closed as `Some(false)`.
+priv fn trait_row_local(sigs: blood.Sigs, target: blood.SlotPath, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>) -> Option<bool> {
+    let .Some(trait_row) = blood.row_at(sigs, target) else { return .None }
+    .Some(trait_row.to_u64() < row_pkgs.len() && row_pkgs[trait_row.to_u64()] == own_pkg)
+}
+
+/// Whether `ty`'s stripped head is `Self` inside a `trait` declaration (empty self-reference
+/// `SlotPath` on `SigNode.Trait`) or a `trait` default method (`env.self_param`). Blood traits
+/// declare no supertrait bounds on `Self`, and `spell_ty` spells those heads as the trait's own
+/// item name or synthetic `T<m>`, never a boundable type parameter.
+priv fn ty_head_is_trait_self(types: blood.Types, ty: blood.TyId, own: blood.Sig, self_param: Option<u32>) -> bool {
+    let root = strip_sig_view(types, ty)
+    let i = blood.Ordinal.index(root)
+    if i >= types.nodes.len() { return false }
+    match types.nodes[i] {
+        blood.TyNode.Param { index } => self_param == .Some(index)
+        blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } if !slot.forwarded && slot.slots.len() == 0 =>
+            own.node is blood.SigNode.Trait
+        _ => false
+    }
+}
+
+/// Whether `ty`'s stripped head is an explicit generic parameter, as distinct from a trait's
+/// `Self` or a checker `Infer` variable that cannot take a written trait bound.
+priv fn ty_head_is_param(types: blood.Types, ty: blood.TyId, self_param: Option<u32>) -> bool {
+    let root = strip_sig_view(types, ty)
+    let i = blood.Ordinal.index(root)
+    if i >= types.nodes.len() { return false }
+    match types.nodes[i] {
+        blood.TyNode.Param { index } => self_param != .Some(index)
+        _ => false
+    }
+}
+
+/// Like `impl_head_owner`, plus resolving an empty (self-referential) `SlotPath` inside a
+/// declaration or `impl` without loosening `check_impl_orphan`'s fail-closed check.
+priv fn trait_impl_head_owner(sigs: blood.Sigs, own: blood.Sig, types: blood.Types, ty: blood.TyId, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, std_pkg: blood.PackageId) -> ImplHeadOwner {
+    let root = strip_sig_view(types, ty)
+    let i = blood.Ordinal.index(root)
+    if i < types.nodes.len() {
+        match types.nodes[i] {
+            blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } if !slot.forwarded && slot.slots.len() == 0 => {
+                if blood.sig_is_data(own.node) { return ImplHeadOwner.Pkg { id: own_pkg } }
+                if own.node is blood.SigNode.Trait { return ImplHeadOwner.UncoveredParam }
+                if own.node is blood.SigNode.Impl { self_ty, .. } {
+                    return impl_head_owner(sigs, own.types, self_ty, own_pkg, row_pkgs, std_pkg)
+                }
+                return ImplHeadOwner.Unknown
+            }
+            _ => ()
+        }
+    }
+    impl_head_owner(sigs, types, ty, own_pkg, row_pkgs, std_pkg)
+}
+
+/// Classify a missing `(trait_, ty)` obligation against `own_pkg` using the same orphan-rule
+/// helpers as `check_impl_orphan`, so `Code.TraitImpl` hints never suggest `@derive` on a foreign
+/// type or an `impl` the orphan rule would refuse. Returns `None` when `trait_` names no row or
+/// the head is an inference variable.
+priv fn trait_impl_owner(sigs: blood.Sigs, own: blood.Sig, self_param: Option<u32>, types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, std_pkg: blood.PackageId) -> Option<blood.TraitImplOwner> {
+    if ty_head_is_trait_self(types, ty, own, self_param) { return .Some(blood.TraitImplOwner.TraitSelf) }
+    if ty_head_is_param(types, ty, self_param) { return .Some(blood.TraitImplOwner.TypeParam) }
+    let trait_local: Option<bool> = if !trait_.forwarded && trait_.slots.len() == 0 {
+        if own.node is blood.SigNode.Trait { .Some(true) } else { .None }
+    } else {
+        trait_row_local(sigs, trait_, own_pkg, row_pkgs)
+    }
+    let .Some(is_local_trait) = trait_local else { return .None }
+    match trait_impl_head_owner(sigs, own, types, ty, own_pkg, row_pkgs, std_pkg) {
+        ImplHeadOwner.UncoveredParam => .None
+        ImplHeadOwner.Pkg { id } if id == own_pkg => .Some(blood.TraitImplOwner.LocalType)
+        ImplHeadOwner.Pkg { .. } | ImplHeadOwner.Unknown =>
+            if is_local_trait { .Some(blood.TraitImplOwner.LocalTrait) } else { .Some(blood.TraitImplOwner.Foreign) }
+    }
+}
+
+/// `trait_impl_owner` for a checker `Env`. Type parameters and trait `Self` are classified even
+/// without package metadata; concrete types return `None` when `env` carries no `own_pkg` (e.g.
+/// unit-test envs or header-only checks before binding row packages).
+priv fn env_trait_impl_owner(env: Env, types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId) -> Option<blood.TraitImplOwner> {
+    if ty_head_is_trait_self(types, ty, env.own, env.self_param) { return .Some(blood.TraitImplOwner.TraitSelf) }
+    if ty_head_is_param(types, ty, env.self_param) { return .Some(blood.TraitImplOwner.TypeParam) }
+    let .Some(own_pkg) = env_own_pkg_id(env) else { return .None }
+    trait_impl_owner(env.sigs, env.own, env.self_param, types, trait_, ty, own_pkg, env.row_pkgs, blood.PackageId.of_root("std"))
+}
+
+/// Attach `DiagArg.ImplOwner` to any `Code.TraitImpl` diagnostic in `diags` that carries both a
+/// trait `Def` and a `Ty` but was emitted without package metadata (such as header-only checks).
+pub fn attach_trait_impl_owners(sigs: blood.Sigs, own: blood.Sig, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, mut diags: Vec<blood.Diag>) {
+    let std_pkg = blood.PackageId.of_root("std")
+    for i in 0..diags.len() {
+        if !(diags[i].code is blood.Code.TraitImpl) || blood.trait_impl_owner_arg(diags[i]) is Option.Some { continue }
+        let owner: Option<blood.TraitImplOwner> = {
+            let def_idx: Option<u64> = .None
+            let ty_idx: Option<u64> = .None
+            for j in 0..diags[i].args.len() {
+                match diags[i].args[j] {
+                    blood.DiagArg.Def { .. } => if def_idx is .None { def_idx = .Some(j) }
+                    blood.DiagArg.Ty { .. } => { ty_idx = .Some(j) }
+                    _ => ()
+                }
+            }
+            match (def_idx, ty_idx) {
+                (.Some(di), .Some(ti)) => match (diags[i].args[di], diags[i].args[ti]) {
+                    (blood.DiagArg.Def { slot }, blood.DiagArg.Ty { ty }) =>
+                        trait_impl_owner(sigs, own, .None, ty.types, slot, ty.root, own_pkg, row_pkgs, std_pkg)
+                    _ => .None
+                }
+                _ => .None
+            }
+        }
+        if owner is .Some(value) { diags[i].args.push(blood.DiagArg.ImplOwner { owner: value }) }
+    }
+}
+
 /// Reject an orphan `impl` unless its trait belongs to `own_pkg` or `self_ty`'s head is owned
 /// by `own_pkg`.
 ///
@@ -37,14 +153,14 @@ priv fn impl_head_owner(sigs: blood.Sigs, types: blood.Types, ty: blood.TyId, ow
 /// it skip the orphan rule would let two packages claim that one key.
 pub fn check_impl_orphan(sigs: blood.Sigs, own: blood.Sig, own_pkg: blood.PackageId, row_pkgs: Vec<blood.PackageId>, std_pkg: blood.PackageId, at: blood.Site) fails { blood.Rejected } {
     let blood.SigNode.Impl { target, self_ty, .. } = own.node else { return }
-    let .Some(trait_row) = blood.row_at(sigs, target) else {
+    let .Some(trait_local) = trait_row_local(sigs, target, own_pkg, row_pkgs) else {
         fail reject(at, blood.Code.OrphanImpl, [
             blood.DiagArg.Def { slot: target.clone() },
             blood.DiagArg.Ty { ty: blood.detach_ty(own.types, self_ty) },
             blood.DiagArg.Word { text: "impl's trait names no signature row, so its owning package is unknown" },
         ])
     }
-    if trait_row.to_u64() < row_pkgs.len() && row_pkgs[trait_row.to_u64()] == own_pkg { return }
+    if trait_local { return }
     match impl_head_owner(sigs, own.types, self_ty, own_pkg, row_pkgs, std_pkg) {
         ImplHeadOwner.Pkg { id } => if id == own_pkg { return }
         ImplHeadOwner.UncoveredParam | ImplHeadOwner.Unknown => ()

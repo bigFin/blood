@@ -1690,6 +1690,149 @@ test "drive render: trait_impl names std.Show, custom traits, static member fall
     assert diag_hint(cross_d, names) == ""
 }
 
+test "drive render: trait_impl hint respects TraitImplOwner and never suggests orphan impls" {
+    let pres = blood.Presentation {
+        name: "app.text",
+        docs: "",
+        locals: [],
+        slots: ["std.Show", "std.bytes.Bytes", "app.Local", "app.Metric", "http.Status", "sql.Error", "std.Iter", "std.Map"],
+        type_params: ["T"],
+    }
+    let names = blood.drive_core.slot_names_of(Option<blood.Presentation>.Some { value: pres })
+    let bytes_ty = blood.TyTree { types: blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [] }] }, root: blood.Ordinal.of(0) }
+    let local_ty = blood.TyTree { types: blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [2u16] }, args: [] }] }, root: blood.Ordinal.of(0) }
+    let sql_err_ty = blood.TyTree { types: blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [5u16] }, args: [] }] }, root: blood.Ordinal.of(0) }
+    let param_ty = blood.TyTree { types: blood.Types { nodes: [blood.TyNode.Param { index: 0u32 }] }, root: blood.Ordinal.of(0) }
+    let view_param_ty = blood.TyTree {
+        types: blood.Types { nodes: [blood.TyNode.Param { index: 0u32 }, blood.TyNode.View { elem: blood.Ordinal.of(0) }] },
+        root: blood.Ordinal.of(1),
+    }
+    let map_ty = blood.TyTree {
+        types: blood.Types { nodes: [
+            blood.TyNode.Named { slot: blood.SlotPath { slots: [7u16] }, args: [blood.Ordinal.of(1), blood.Ordinal.of(2)] },
+            blood.TyNode.Int { signed: false, bits: 64 },
+            blood.TyNode.Int { signed: false, bits: 64 },
+        ] },
+        root: blood.Ordinal.of(0),
+    }
+
+    // 1. Foreign derivable trait + foreign type: suggest a local wrapper struct, never @derive or direct impl.
+    let f_show_d = blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: bytes_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.Foreign }],
+    }
+    let f_show = diag_hint(f_show_d, names)
+    assert f_show.contains("local `struct`") && f_show.contains("impl std.Show")
+    assert !f_show.contains("@derive") && !f_show.contains("impl std.Show for std.bytes.Bytes")
+    let f_json = render_diag_json_inner(f_show_d, names, Option<ResolvedSpan>.None)
+    assert rt_valid_json(f_json) && f_json.contains("\"kind\":\"impl_owner\"") && f_json.contains("\"text\":\"foreign\"")
+
+    // 2. Foreign non-derivable trait + foreign type (http.Status for sql.Error).
+    let f_status = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [4u16] } }, blood.DiagArg.Ty { ty: sql_err_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.Foreign }],
+    }, names)
+    assert f_status.contains("local `struct`") && f_status.contains("impl http.Status")
+    assert !f_status.contains("@derive") && !f_status.contains("impl http.Status for sql.Error")
+
+    // 3. Local trait + foreign type: suggest impl only, never @derive even for a derivable trait name.
+    let lt_show = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: bytes_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalTrait }],
+    }, names)
+    assert lt_show == "write `impl std.Show for std.bytes.Bytes { ... }`"
+    let lt_metric = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [3u16] } }, blood.DiagArg.Ty { ty: bytes_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalTrait }],
+    }, names)
+    assert lt_metric == "write `impl app.Metric for std.bytes.Bytes { ... }`"
+
+    // 4. Local type: keep @derive + impl for derivable traits, impl only otherwise.
+    let ty_show = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: local_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalType }],
+    }, names)
+    assert ty_show == "add `@derive(std.Show)` on `app.Local`, or write `impl std.Show for app.Local { ... }`"
+    let ty_metric = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [3u16] } }, blood.DiagArg.Ty { ty: local_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalType }],
+    }, names)
+    assert ty_metric == "write `impl app.Metric for app.Local { ... }`"
+
+    // 5. Type parameter (including view-wrapped): suggest a trait bound, never @derive or impl.
+    let tp_show = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: param_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.TypeParam }],
+    }, names)
+    assert tp_show == "add a `T: std.Show` bound on the type parameter"
+    let vtp_show = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: view_param_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.TypeParam }],
+    }, names)
+    assert vtp_show == "add a `T: std.Show` bound on the type parameter"
+
+    // 6. Map iteration hint still takes precedence over Foreign for std.Iter.
+    let map_iter = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [6u16] } }, blood.DiagArg.Ty { ty: map_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.Foreign }],
+    }, names)
+    assert map_iter.contains("keys_view()")
+
+    // 7. No-Def operator fallback respects TraitImplOwner and never asks to @derive a foreign type or param.
+    let op_foreign = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Whole,
+        args: [blood.DiagArg.Ty { ty: bytes_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.Foreign }],
+    }, names)
+    assert op_foreign.contains("local `struct`") && !op_foreign.contains("@derive")
+    let op_lt = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Whole,
+        args: [blood.DiagArg.Ty { ty: bytes_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalTrait }],
+    }, names)
+    assert op_lt.contains("impl <Trait> for std.bytes.Bytes") && !op_lt.contains("@derive")
+    let op_tp = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Whole,
+        args: [blood.DiagArg.Ty { ty: param_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.TypeParam }],
+    }, names)
+    assert op_tp.contains("bound on `T`") && !op_tp.contains("@derive")
+    let op_local = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Whole,
+        args: [blood.DiagArg.Ty { ty: local_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.LocalType }],
+    }, names)
+    assert op_local.contains("@derive(Eq)")
+
+    // 8. Self inside a trait definition (where empty SlotPath spells the trait's own item name) never suggests a bound on the trait name.
+    let trait_names = blood.drive_core.slot_names_of(Option<blood.Presentation>.Some {
+        value: blood.Presentation { name: "app.Metric", docs: "", locals: [], slots: ["std.Show"], type_params: [] },
+    })
+    let self_ty = blood.TyTree { types: blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [] }, args: [] }] }, root: blood.Ordinal.of(0) }
+    let ts_show = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Text { lo: 0, hi: 2 },
+        args: [blood.DiagArg.Def { slot: blood.SlotPath { slots: [0u16] } }, blood.DiagArg.Ty { ty: self_ty.clone() }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.TraitSelf }],
+    }, trait_names)
+    assert ts_show.contains("bounds on `Self`") && ts_show.contains("`T: std.Show`")
+    assert !ts_show.contains("app.Metric") && !ts_show.contains("@derive") && !ts_show.contains("impl std.Show")
+    let op_ts = diag_hint(blood.Diag {
+        code: blood.Code.TraitImpl,
+        site: blood.Site.Whole,
+        args: [blood.DiagArg.Ty { ty: self_ty }, blood.DiagArg.ImplOwner { owner: blood.TraitImplOwner.TraitSelf }],
+    }, trait_names)
+    assert op_ts.contains("bounds on `Self`") && !op_ts.contains("app.Metric") && !op_ts.contains("@derive")
+}
+
 test "drive render: static std.time.Duration constructor calls point to std.time helpers" {
     let pres = blood.Presentation {
         name: "app.render",

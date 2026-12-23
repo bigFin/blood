@@ -58,11 +58,20 @@ pub fn sig_has_field_defaults(sig: blood.Sig) -> bool {
     false
 }
 
-pub fn check_header_only_bounds(move d: blood.Def, move sigs: blood.Sigs, own: blood.Sig, subject: blood.Hash) fails { blood.Rejected, blood.Unsupported } {
+/// Check bounds on a header-only item without reading row package metadata on the passing path.
+/// Returns the rejected diagnostics alongside `sigs` when rejected so the caller can attach
+/// package-ownership metadata only on failure.
+pub fn check_header_only_bounds(move d: blood.Def, move sigs: blood.Sigs, own: blood.Sig, subject: blood.Hash) -> Option<(Vec<blood.Diag>, blood.Sigs)> fails { blood.Unsupported } {
     let subject_kind = subject_kind_of(d.kind)
     let env = Env { d, sigs, own: own.clone(), subject: .Some(subject), subject_kind }
     let s = state_for(env)
-    check_header_bounds(env, mut s)?
+    try {
+        check_header_bounds(env, mut s)?
+        .None
+    } catch {
+        blood.Rejected { diags } => .Some((move diags, move env.sigs))
+        _ => ?
+    }
 }
 
 /// Headers require declared bounds. Leave body evidence to Access, which can infer them.
@@ -90,13 +99,13 @@ priv fn check_evidence_crossing(env: Env, s: State, from: u64) fails { blood.Rej
     for (ei, ty, q) in checks {
         bounds.clear()
         if !blood.own.collect_crossing(ctx, mut memo, ty, q, 0, mut bounds)? {
-            if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(s.b.g.types, slot, ty, at) }
+            if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(env, s.b.g.types, slot, ty, at) }
             fail missing(at, blood.Construct.Malformed)
         }
         for b in bounds {
             if (b.kind.needs_portable() && !call_param_marker(env, b.slot, .Portable, at)?) ||
                 (b.kind.needs_shareable() && !call_param_marker(env, b.slot, .Shareable, at)?) {
-                if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(s.b.g.types, slot, ty, at) }
+                if s.b.g.evidence[ei] is .Impl { slot, .. } { fail trait_miss(env, s.b.g.types, slot, ty, at) }
                 fail missing(at, blood.Construct.Malformed)
             }
         }

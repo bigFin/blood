@@ -498,6 +498,7 @@ test "header bounds read applied signatures and impl buckets without invoking me
                 assert !missing.is_clean()
                 let fault = decode_answer<blood.drive_core.Fault>(missing.result.issues[0].fault)?
                 assert fault.why is .Rejected { diags } && diags[0].code is .TraitImpl
+                    && blood.trait_impl_owner_arg(diags[0]) == .Some(blood.TraitImplOwner.LocalType)
                 assert real_check("$bound\n$header\n$implementation", request)?.is_clean()
                 let removed = real_check("$bound\n$header", request)?
                 assert !removed.is_clean()

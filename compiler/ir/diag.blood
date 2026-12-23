@@ -76,7 +76,23 @@ pub enum ServiceRefusal {
 @derive(bind.Pack, Copy)
 pub enum CaptureKind { ParallelForwarding, ParallelUnshareable, PlainFn, ClosureParam }
 
-pub enum DiagArg { Ty { ty: TyTree }, Def { slot: SlotPath }, Word { text: str }, Num { n: u64 }, Conv { b: Binder }, Refusal { refusal: ServiceRefusal } }
+/// Whether the current package may write `@derive` or `impl` for a missing `Code.TraitImpl`
+/// obligation, classified under the orphan rule (`check_impl_orphan`).
+@derive(Eq, bind.Pack, Copy, blood.Name)
+pub enum TraitImplOwner {
+    /// The `Self` head type belongs to the current package (`@derive` when derivable, or `impl`).
+    LocalType,
+    /// The trait belongs to the current package, while the `Self` head type does not (`impl` only).
+    LocalTrait,
+    /// Neither the trait nor the `Self` head type belongs to the current package (an `impl` is an `orphan_impl`).
+    Foreign,
+    /// The `Self` head is a generic type parameter (needs a trait bound rather than `@derive` or `impl`).
+    TypeParam,
+    /// The `Self` head is `Self` inside a `trait` declaration or default method (traits declare no bounds on `Self`).
+    TraitSelf,
+}
+
+pub enum DiagArg { Ty { ty: TyTree }, Def { slot: SlotPath }, Word { text: str }, Num { n: u64 }, Conv { b: Binder }, Refusal { refusal: ServiceRefusal }, ImplOwner { owner: TraitImplOwner } }
 pub struct Diag { code: Code, site: Site, args: Vec<DiagArg> }
 
 /// An R1 duplicate carries the literal display name and both paths. Intra-item
@@ -412,7 +428,7 @@ priv fn fix_extra(d: Diag) -> str {
         DiagArg.Word { text } => text.clone()
         DiagArg.Num { n } => "$n"
         DiagArg.Conv { b } => b.name()
-        DiagArg.Ty { .. } | DiagArg.Def { .. } | DiagArg.Refusal { .. } => ""
+        DiagArg.Ty { .. } | DiagArg.Def { .. } | DiagArg.Refusal { .. } | DiagArg.ImplOwner { .. } => ""
     }
 }
 
@@ -676,6 +692,14 @@ pub fn service_refusal_arg(d: Diag) -> Option<ServiceRefusal> {
         if arg is DiagArg.Refusal { refusal } { return Option<ServiceRefusal>.Some { value: refusal.clone() } }
     }
     Option<ServiceRefusal>.None
+}
+
+/// The `TraitImplOwner` a `Code.TraitImpl` diagnostic carries, when the checker recorded it.
+pub fn trait_impl_owner_arg(d: Diag) -> Option<TraitImplOwner> {
+    for arg: DiagArg in d.args {
+        if arg is DiagArg.ImplOwner { owner } { return Option<TraitImplOwner>.Some { value: owner } }
+    }
+    Option<TraitImplOwner>.None
 }
 
 priv fn layer_needs_clause(layer: str, services: str) -> str {

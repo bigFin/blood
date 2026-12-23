@@ -76,7 +76,13 @@ pub fn evidence_depth(env: Env, mut s: State, trait_: blood.SlotPath, want: Vec<
     evidence_depth_tr(env, mut s, trait_, nominal_sig_view(env, trait_, at)?, want, ty, w, at, depth)?
 }
 
-pub fn trait_miss(types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> blood.Rejected { reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: trait_.clone() }, scalar_arg(types, ty)]) }
+pub fn trait_miss(env: Env, types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> blood.Rejected {
+    let args: Vec<blood.DiagArg> = [blood.DiagArg.Def { slot: trait_.clone() }, scalar_arg(types, ty)]
+    if env_trait_impl_owner(env, types, trait_, ty) is .Some(owner) {
+        args.push(blood.DiagArg.ImplOwner { owner })
+    }
+    reject(at, blood.Code.TraitImpl, args)
+}
 
 priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: blood.Sig, want: Vec<blood.TyId>, ty: blood.TyId, w: Option<Wiring>, at: blood.Site, depth: u32) -> blood.EvidenceId fails { blood.Rejected, blood.Unsupported } {
     if want.len() == 0 {
@@ -102,7 +108,7 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
             } else {
                 // A parameter meets std.Discard unless it is a bare `<linear T>`, and std.Clone under its own std.Copy bound.
                 if want.len() == 0 && blood.discard_trait_sig(tr) { call_args_meet(env, mut s, [ty], CallTypeRule.Discardable, at)? }
-                else if !(want.len() == 0 && blood.clone_trait_sig(tr) && call_param_cloneable(env, index, at)?) { fail trait_miss(s.b.g.types, trait_, ty, at) }
+                else if !(want.len() == 0 && blood.clone_trait_sig(tr) && call_param_cloneable(env, index, at)?) { fail trait_miss(env, s.b.g.types, trait_, ty, at) }
                 blood.Evidence.Impl { slot: trait_.clone(), args: [ty], inner: [] }
             }
         }
@@ -129,7 +135,7 @@ priv fn evidence_depth_tr(env: Env, mut s: State, trait_: blood.SlotPath, tr: bl
             blood.Evidence.Impl { slot: trait_.clone(), args: [ty], inner: [] }
         }
         _ => {
-            let found = select_impl(env, mut s, trait_, ty, at)? ?? fail trait_miss(s.b.g.types, trait_, ty, at)
+            let found = select_impl(env, mut s, trait_, ty, at)? ?? fail trait_miss(env, s.b.g.types, trait_, ty, at)
             let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
             if want.len() != 0 {
                 let blood.SigNode.Impl { args, .. } = sig.node else { fail missing(at, blood.Construct.Malformed) }
@@ -214,7 +220,7 @@ pub fn iter_step(env: Env, mut s: State, cursor: u32, reach: Wiring, origin: std
     let op = ops[index]
     if op.params.len() != 1 || !(op.params[0].binder is blood.Binder.Mut) || op.fails.len() != 0 || op.symbol is Option.Some || op.variadic_from is Option.Some || op.defaults.len() != 0 { fail missing(at, blood.Construct.TraitOpForm) }
     let self_ty = known_local_ty(mut s, cursor, at)?
-    let found = select_impl(env, mut s, path, self_ty, at)? ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: path.clone() }, scalar_arg(s.b.g.types, self_ty)])
+    let found = select_impl(env, mut s, path, self_ty, at)? ?? fail trait_miss(env, s.b.g.types, path, self_ty, at)
     let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
     let blood.SigNode.Impl { args: trait_args } = sig.node else { fail missing(at, blood.Construct.Malformed) }
     if trait_args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
@@ -391,7 +397,7 @@ pub fn concrete_self(s: State, ty: blood.TyId) -> bool {
 /// The arguments a concrete `self_ty` pins for `trait_`: the one impl of it for `self_ty` names them,
 /// so `std.Iter.next(mut it)` on a `std.Range` answers `std.Iter<u64>`.
 pub fn concrete_trait_args(env: Env, mut s: State, trait_: blood.SlotPath, self_ty: blood.TyId, at: blood.Site) -> Vec<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
-    let found = select_impl(env, mut s, trait_, self_ty, at)? ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: trait_.clone() }, scalar_arg(s.b.g.types, self_ty)])
+    let found = select_impl(env, mut s, trait_, self_ty, at)? ?? fail trait_miss(env, s.b.g.types, trait_, self_ty, at)
     let sig = env.sigs.sig_view(row_of(env, found.slot, at)?)
     match sig.node {
         blood.SigNode.Impl { args } => [import_inst(env, mut s, sig.types, found.slot, a, args_subst(found.args), at)? for a in args],
@@ -419,11 +425,11 @@ pub fn trait_bound_inference(env: Env, mut s: State, t: Target, mut inf: Infer, 
     let chosen: Option<u32> = .None
     for i in 0..bounds.len() {
         if same_path(env, bounds[i].target, t.path, at)? {
-            if chosen is Option.Some { fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: t.path.clone() }, scalar_arg(s.b.g.types, self_ty)]) }
+            if chosen is Option.Some { fail trait_miss(env, s.b.g.types, t.path, self_ty, at) }
             chosen = Option.Some(i.to_u32())
         }
     }
-    let index = chosen ?? fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Def { slot: t.path.clone() }, scalar_arg(s.b.g.types, self_ty)])
+    let index = chosen ?? fail trait_miss(env, s.b.g.types, t.path, self_ty, at)
     let want: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, a, at)? for a in bounds[index.to_u64()].args]
     trait_args_pin(env, mut s, mut inf, want, at)?
     let eid: blood.EvidenceId = blood.Ordinal.of(s.b.g.evidence.len())
