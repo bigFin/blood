@@ -1029,8 +1029,8 @@ pub fn KvDb.scan(db: KvDb, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> n
     merge_scan_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64)?
 }
 
-/// Merged live range scan in half-open `[from, to)` at `snap` (`.None` is unbounded). A snapshot
-/// from another handle fails with `Error.Usage` without consuming it.
+/// Merged range scan in half-open `[from, to)` at `snap` (`.None` is unbounded). A snapshot
+/// from another or closed handle fails with `Error.Usage` without consuming it.
 pub fn KvDb.scan_at(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     let snap_seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
@@ -1046,27 +1046,51 @@ pub fn KvDb.scan_prefix(db: KvDb, prefix: [u8]) -> Vec<Entry> needs { std.sys.Fs
 /// Streams every live entry starting with `prefix` into `each` as borrowed `(key, value)` views:
 /// no `Vec<Entry>` and no per-row allocation. Returns `ScanStats` (`rows` and total `key + value` `bytes`).
 pub fn KvDb.scan_prefix_each(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_prefix_each_seq(prefix, db.manifest.next_seq - 1u64, each)?
+}
+
+/// Streams entries starting with `prefix` at `snap`, like [[KvDb.scan_prefix_each]].
+/// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
+/// without consuming the snapshot.
+pub fn KvDb.scan_prefix_at_each(db: KvDb, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
+    db.scan_prefix_each_seq(prefix, seq, each)?
+}
+
+@inline(always) priv fn KvDb.scan_prefix_each_seq(db: KvDb, prefix: [u8], seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
         let bytes: u64 = 0u64
-        let rows: u64 = merge_prefix_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, mut bytes, each)?
+        let rows: u64 = merge_prefix_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), prefix, seq, mut bytes, each)?
         return ScanStats { rows, bytes }
     }
-    let (rows, bytes) = merge_prefix_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), prefix, db.manifest.next_seq - 1u64, each)?
+    let (rows, bytes) = merge_prefix_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), prefix, seq, each)?
     ScanStats { rows, bytes }
 }
 
 /// Streams every live entry in half-open `[from, to)` (`.None` is unbounded) into `each` as borrowed `(key, value)` views.
 /// Returns `ScanStats` (`rows` and total `key + value` `bytes`).
 pub fn KvDb.scan_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_each_seq(from, to, db.manifest.next_seq - 1u64, each)?
+}
+
+/// Streams entries in half-open `[from, to)` at `snap`, like [[KvDb.scan_each]].
+/// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
+/// without consuming the snapshot.
+pub fn KvDb.scan_at_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
+    db.scan_each_seq(from, to, seq, each)?
+}
+
+@inline(always) priv fn KvDb.scan_each_seq(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
         let bytes: u64 = 0u64
-        let rows: u64 = merge_scan_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, mut bytes, each)?
+        let rows: u64 = merge_scan_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, seq, mut bytes, each)?
         return ScanStats { rows, bytes }
     }
-    let (rows, bytes) = merge_scan_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
+    let (rows, bytes) = merge_scan_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), lo, hi, bounds, seq, each)?
     ScanStats { rows, bytes }
 }
 
@@ -1076,7 +1100,19 @@ pub fn KvDb.scan_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8
 /// defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats` counting every row
 /// passed to `each`, including the final row where `each` returned `false`.
 pub fn KvDb.scan_prefix_each_while(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
-    let (rows, bytes) = merge_prefix_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64, each)?
+    db.scan_prefix_each_while_seq(prefix, db.manifest.next_seq - 1u64, each)?
+}
+
+/// Streams entries starting with `prefix` at `snap`, like [[KvDb.scan_prefix_each_while]].
+/// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
+/// without consuming the snapshot.
+pub fn KvDb.scan_prefix_at_each_while(db: KvDb, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
+    db.scan_prefix_each_while_seq(prefix, seq, each)?
+}
+
+priv fn KvDb.scan_prefix_each_while_seq(db: KvDb, prefix: [u8], seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    let (rows, bytes) = merge_prefix_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, seq, each)?
     ScanStats { rows, bytes }
 }
 
@@ -1086,10 +1122,22 @@ pub fn KvDb.scan_prefix_each_while(db: KvDb, prefix: [u8], each: |[u8], [u8]| ->
 /// returns `false` defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats`
 /// counting every row passed to `each`, including the final row where `each` returned `false`.
 pub fn KvDb.scan_each_while(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_each_while_seq(from, to, db.manifest.next_seq - 1u64, each)?
+}
+
+/// Streams entries in half-open `[from, to)` at `snap`, like [[KvDb.scan_each_while]].
+/// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
+/// without consuming the snapshot.
+pub fn KvDb.scan_at_each_while(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
+    db.scan_each_while_seq(from, to, seq, each)?
+}
+
+priv fn KvDb.scan_each_while_seq(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
-    let (rows, bytes) = merge_scan_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, db.manifest.next_seq - 1u64, each)?
+    let (rows, bytes) = merge_scan_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, seq, each)?
     ScanStats { rows, bytes }
 }
 
