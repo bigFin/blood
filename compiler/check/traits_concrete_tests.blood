@@ -664,107 +664,174 @@ test "trait coherence: syntactic unification detects overlaps, disjoint params, 
     assert coh_code(try check_impl_overlap(sigs, opt_t, Option.Some(blood.DefSubject.Definition { hi: 3, lo: 9 }), blood.Site.Whole)) == "overlapping_impl"
 }
 
-priv fn tc_miss_owner(env: Env, types: blood.Types, trait_slot: u16, ty: blood.TyId) -> Option<blood.TraitImplOwner> {
-    let rej = trait_miss(env, types, blood.SlotPath { slots: [trait_slot] }, ty, blood.Site.Whole)
-    blood.trait_impl_owner_arg(rej.diags[0])
+priv fn tc_miss_diag(env: Env, types: blood.Types, trait_slot: u16, ty: u64) -> blood.Diag {
+    let slot = blood.SlotPath { slots: [trait_slot] }
+    trait_miss(env, types, slot, blood.Ordinal.of(ty), .Whole).diags[0].clone()
 }
 
-test "trait_miss attaches TraitImplOwner matching the orphan rule across packages, wrappers, and params" {
+priv fn tc_miss_owner(
+    env: Env,
+    types: blood.Types,
+    trait_slot: u16,
+    ty: u64,
+) -> Option<blood.TraitImplOwner> {
+    blood.trait_impl_owner_arg(tc_miss_diag(env, types, trait_slot, ty))
+}
+
+test "trait_miss attaches TraitImplOwner matching the orphan rule" {
     let pkg_std = blood.PackageId.of_root("std")
     let pkg_app = blood.PackageId.of_root("app")
     let pkg_other = blood.PackageId.of_root("other")
     // Rows: 0=std.Show (std), 1=std.bytes.Bytes (std), 2=std.Vec<T> (std),
-    //       3=app.Local (app), 4=app.Metric (app), 5=app.Spoof (other; same display namespace).
+    //       3=app.Local (app), 4=app.Metric (app), 5=app.Spoof (other; same display namespace),
+    //       6=std.Iter<T> (std, generic).
     let sigs = blood.Sigs.empty()
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(101), blood.DefSubject.Definition { hi: 9, lo: 1 }, coh_trait_sig(500u64, 0u64), [])
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(102), blood.DefSubject.Definition { hi: 9, lo: 2 }, coh_struct_sig(501u64, 0u64), [])
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(103), blood.DefSubject.Definition { hi: 9, lo: 3 }, coh_struct_sig(502u64, 1u64), [])
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(104), blood.DefSubject.Definition { hi: 9, lo: 4 }, coh_struct_sig(503u64, 0u64), [])
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(105), blood.DefSubject.Definition { hi: 9, lo: 5 }, coh_trait_sig(504u64, 0u64), [])
-    let _ = blood.Sigs.push_row(mut sigs, fx_hash(106), blood.DefSubject.Definition { hi: 9, lo: 6 }, coh_struct_sig(505u64, 0u64), [])
-    sigs.slot = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
-    sigs.names = ["std.Show", "std.bytes.Bytes", "std.Vec", "app.Local", "app.Metric", "app.Spoof"]
-    let row_pkgs: Vec<blood.PackageId> = [pkg_std, pkg_std, pkg_std, pkg_app, pkg_app, pkg_other]
+    let rows: Vec<(u64, u64, blood.Sig)> = [
+        (101, 1, coh_trait_sig(500, 0)),
+        (102, 2, coh_struct_sig(501, 0)),
+        (103, 3, coh_struct_sig(502, 1)),
+        (104, 4, coh_struct_sig(503, 0)),
+        (105, 5, coh_trait_sig(504, 0)),
+        (106, 6, coh_struct_sig(505, 0)),
+        (107, 7, coh_trait_sig(506, 1)),
+    ]
+    for (h, lo, sig) in rows {
+        let _ = blood.Sigs.push_row(mut sigs, fx_hash(h), .Definition { hi: 9, lo }, sig, [])
+    }
+    sigs.slot = [0, 1, 2, 3, 4, 5, 6]
+    sigs.names = [
+        "std.Show", "std.bytes.Bytes", "std.Vec", "app.Local", "app.Metric", "app.Spoof",
+        "std.Iter",
+    ]
+    let row_pkgs: Vec<blood.PackageId> = [
+        pkg_std, pkg_std, pkg_std, pkg_app, pkg_app, pkg_other, pkg_std,
+    ]
 
-    // Types: 0=Bytes, 1=Local, 2=Vec<Local>, 3=view Local, 4=u64, 5=Param(0), 6=view Param(0), 7=Infer(0), 8=Self([]), 9=Spoof
+    // Types: 0=Bytes, 1=Local, 2=Vec<Local>, 3=view Local, 4=u64, 5=Param(0), 6=view Param(0),
+    //        7=Infer(0), 8=Self([]), 9=Spoof
     let types = blood.Types {
         nodes: [
-            blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [] },
-            blood.TyNode.Named { slot: blood.SlotPath { slots: [3u16] }, args: [] },
-            blood.TyNode.Named { slot: blood.SlotPath { slots: [2u16] }, args: [blood.Ordinal.of(1)] },
-            blood.TyNode.View { elem: blood.Ordinal.of(1) },
-            blood.TyNode.Int { signed: false, bits: 64u8 },
-            blood.TyNode.Param { index: 0u32 },
-            blood.TyNode.View { elem: blood.Ordinal.of(5) },
-            blood.TyNode.Infer { var: blood.Ordinal.of(0) },
-            blood.TyNode.Named { slot: blood.SlotPath { slots: [] }, args: [] },
-            blood.TyNode.Named { slot: blood.SlotPath { slots: [5u16] }, args: [] },
+            .Named { slot: blood.SlotPath { slots: [1] }, args: [] },
+            .Named { slot: blood.SlotPath { slots: [3] }, args: [] },
+            .Named { slot: blood.SlotPath { slots: [2] }, args: [blood.Ordinal.of(1)] },
+            .View { elem: blood.Ordinal.of(1) },
+            .Int { signed: false, bits: 64 },
+            .Param { index: 0 },
+            .View { elem: blood.Ordinal.of(5) },
+            .Infer { var: blood.Ordinal.of(0) },
+            .Named { slot: blood.SlotPath { slots: [] }, args: [] },
+            .Named { slot: blood.SlotPath { slots: [5] }, args: [] },
         ],
     }
 
-    let env = fx_env([std.meta.ExprNode.Unit], coh_struct_sig(503u64, 0u64))
-    env.own = coh_struct_sig(503u64, 0u64)
+    let env = fx_env([std.meta.ExprNode.Unit], coh_struct_sig(503, 0))
+    env.own = coh_struct_sig(503, 0)
     env.sigs = sigs.clone()
     env.own_pkg = .Some(pkg_app)
     env.row_pkgs = row_pkgs.clone()
 
     // Foreign trait (std.Show) vs foreign/std/local heads.
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(0)) == .Some(blood.TraitImplOwner.Foreign)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(2)) == .Some(blood.TraitImplOwner.Foreign)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(4)) == .Some(blood.TraitImplOwner.Foreign)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(9)) == .Some(blood.TraitImplOwner.Foreign)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(1)) == .Some(blood.TraitImplOwner.LocalType)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(3)) == .Some(blood.TraitImplOwner.LocalType)
+    assert tc_miss_owner(env, types, 0, 0) == .Some(.Foreign)
+    assert !blood.trait_impl_is_generic(tc_miss_diag(env, types, 0, 0))
+    assert tc_miss_owner(env, types, 0, 2) == .Some(.Foreign)
+    assert tc_miss_owner(env, types, 0, 4) == .Some(.Foreign)
+    assert tc_miss_owner(env, types, 0, 9) == .Some(.Foreign)
+    assert tc_miss_owner(env, types, 0, 1) == .Some(.LocalType)
+    assert tc_miss_owner(env, types, 0, 3) == .Some(.LocalType)
     // Local trait (app.Metric) vs foreign/std/local heads.
-    assert tc_miss_owner(env, types, 4u16, blood.Ordinal.of(0)) == .Some(blood.TraitImplOwner.LocalTrait)
-    assert tc_miss_owner(env, types, 4u16, blood.Ordinal.of(4)) == .Some(blood.TraitImplOwner.LocalTrait)
-    assert tc_miss_owner(env, types, 4u16, blood.Ordinal.of(9)) == .Some(blood.TraitImplOwner.LocalTrait)
-    assert tc_miss_owner(env, types, 4u16, blood.Ordinal.of(1)) == .Some(blood.TraitImplOwner.LocalType)
+    assert tc_miss_owner(env, types, 4, 0) == .Some(.LocalTrait)
+    assert tc_miss_owner(env, types, 4, 4) == .Some(.LocalTrait)
+    assert tc_miss_owner(env, types, 4, 9) == .Some(.LocalTrait)
+    assert tc_miss_owner(env, types, 4, 1) == .Some(.LocalType)
     // Params (including view-wrapped) are TypeParam; Infer stays None.
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(5)) == .Some(blood.TraitImplOwner.TypeParam)
-    assert tc_miss_owner(env, types, 4u16, blood.Ordinal.of(6)) == .Some(blood.TraitImplOwner.TypeParam)
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(7)) is Option.None
-    // Empty self-reference path & self_param: local struct -> LocalType; trait Self -> TraitSelf; impl for Bytes -> Foreign.
-    assert tc_miss_owner(env, types, 0u16, blood.Ordinal.of(8)) == .Some(blood.TraitImplOwner.LocalType)
-    let trait_env = env_child_own(env.clone(), coh_trait_sig(504u64, 0u64), SubjectKind.Type)
-    assert tc_miss_owner(trait_env, types, 0u16, blood.Ordinal.of(8)) == .Some(blood.TraitImplOwner.TraitSelf)
+    assert tc_miss_owner(env, types, 0, 5) == .Some(.TypeParam)
+    assert tc_miss_owner(env, types, 4, 6) == .Some(.TypeParam)
+    assert tc_miss_owner(env, types, 0, 7) is .None
+    // Empty self-ref & self_param: struct -> LocalType; trait -> TraitSelf; impl -> Foreign.
+    assert tc_miss_owner(env, types, 0, 8) == .Some(.LocalType)
+    let trait_env = env_child_own(env.clone(), coh_trait_sig(504, 0), SubjectKind.Type)
+    assert tc_miss_owner(trait_env, types, 0, 8) == .Some(.TraitSelf)
     let trait_op_env = env.clone()
-    trait_op_env.self_param = .Some(0u32)
-    assert tc_miss_owner(trait_op_env, types, 0u16, blood.Ordinal.of(5)) == .Some(blood.TraitImplOwner.TraitSelf)
-    assert tc_miss_owner(trait_op_env, types, 0u16, blood.Ordinal.of(6)) == .Some(blood.TraitImplOwner.TraitSelf)
-    let imp_bytes = coh_impl_sig([blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [] }], 4u16, 0u64, [], 0u64)
+    trait_op_env.self_param = .Some(0)
+    assert tc_miss_owner(trait_op_env, types, 0, 5) == .Some(.TraitSelf)
+    assert tc_miss_owner(trait_op_env, types, 0, 6) == .Some(.TraitSelf)
+    let bytes_ref: blood.TyNode = .Named { slot: blood.SlotPath { slots: [1] }, args: [] }
+    let imp_bytes = coh_impl_sig([bytes_ref], 4, 0, [], 0)
     let impl_env = env_child_own(env.clone(), imp_bytes, SubjectKind.Type)
-    assert tc_miss_owner(impl_env, types, 0u16, blood.Ordinal.of(8)) == .Some(blood.TraitImplOwner.Foreign)
+    assert tc_miss_owner(impl_env, types, 0, 8) == .Some(.Foreign)
+
+    // Generic trait (std.Iter<T>) sets the generic flag across concrete, param, and self-refs.
+    let gen_bytes = tc_miss_diag(env, types, 6, 0)
+    assert blood.trait_impl_owner_arg(gen_bytes) == .Some(.Foreign)
+        && blood.trait_impl_is_generic(gen_bytes)
+    let gen_param = tc_miss_diag(env, types, 6, 5)
+    assert blood.trait_impl_owner_arg(gen_param) == .Some(.TypeParam)
+        && blood.trait_impl_is_generic(gen_param)
+    let gen_trait_env = env_child_own(env.clone(), coh_trait_sig(506, 1), SubjectKind.Type)
+    let gen_self = trait_miss(
+        gen_trait_env, types, blood.SlotPath { slots: [] }, blood.Ordinal.of(8), .Whole,
+    ).diags[0]
+    assert blood.trait_impl_owner_arg(gen_self) == .Some(.TraitSelf)
+        && blood.trait_impl_is_generic(gen_self)
+
+    // Multi-hop and unresolvable trait SlotPaths resolve edges or fail closed without OOB.
+    let hop_env = env.clone()
+    hop_env.sigs.edges[3] = [.Some(6), .None]
+    let hop_gen = trait_miss(
+        hop_env, types, blood.SlotPath { slots: [3, 0] }, blood.Ordinal.of(0), .Whole,
+    ).diags[0]
+    assert blood.trait_impl_owner_arg(hop_gen) == .Some(.Foreign)
+        && blood.trait_impl_is_generic(hop_gen)
+    let hop_miss = trait_miss(
+        hop_env, types, blood.SlotPath { slots: [3, 1] }, blood.Ordinal.of(5), .Whole,
+    ).diags[0]
+    assert blood.trait_impl_owner_arg(hop_miss) == .Some(.TypeParam)
+        && !blood.trait_impl_is_generic(hop_miss)
+    let oob_miss = trait_miss(
+        hop_env, types, blood.SlotPath { slots: [99] }, blood.Ordinal.of(5), .Whole,
+    ).diags[0]
+    assert blood.trait_impl_owner_arg(oob_miss) == .Some(.TypeParam)
+        && !blood.trait_impl_is_generic(oob_miss)
 
     // Inside std itself, primitives and Bytes belong to the current package.
     let std_env = env.clone()
     std_env.own_pkg = .Some(pkg_std)
-    assert tc_miss_owner(std_env, types, 0u16, blood.Ordinal.of(0)) == .Some(blood.TraitImplOwner.LocalType)
-    assert tc_miss_owner(std_env, types, 0u16, blood.Ordinal.of(4)) == .Some(blood.TraitImplOwner.LocalType)
-    assert tc_miss_owner(std_env, types, 0u16, blood.Ordinal.of(1)) == .Some(blood.TraitImplOwner.LocalTrait)
+    assert tc_miss_owner(std_env, types, 0, 0) == .Some(.LocalType)
+    assert tc_miss_owner(std_env, types, 0, 4) == .Some(.LocalType)
+    assert tc_miss_owner(std_env, types, 0, 1) == .Some(.LocalTrait)
 
-    // Without own_pkg (header-only/synthetic env), concrete misses stay unscoped until attached, while params stay TypeParam.
+    // Without own_pkg (header-only/synthetic env), concrete misses wait; params stay TypeParam.
     let bare_env = env.clone()
     bare_env.own_pkg = .None
     bare_env.row_pkgs = []
-    let bare_rej = trait_miss(bare_env, types, blood.SlotPath { slots: [0u16] }, blood.Ordinal.of(0), blood.Site.Whole)
-    assert blood.trait_impl_owner_arg(bare_rej.diags[0]) is Option.None
-    assert tc_miss_owner(bare_env, types, 0u16, blood.Ordinal.of(5)) == .Some(blood.TraitImplOwner.TypeParam)
-    let diags = bare_rej.diags
+    let bare_diag = tc_miss_diag(bare_env, types, 6, 0)
+    assert blood.trait_impl_owner_arg(bare_diag) is .None && !blood.trait_impl_is_generic(bare_diag)
+    let bare_param = tc_miss_diag(bare_env, types, 6, 5)
+    assert blood.trait_impl_owner_arg(bare_param) == .Some(.TypeParam)
+        && blood.trait_impl_is_generic(bare_param)
+    let diags: Vec<blood.Diag> = [bare_diag]
     attach_trait_impl_owners(sigs, env.own, pkg_app, row_pkgs, mut diags)
-    assert blood.trait_impl_owner_arg(diags[0]) == .Some(blood.TraitImplOwner.Foreign)
+    assert blood.trait_impl_owner_arg(diags[0]) == .Some(.Foreign)
+        && blood.trait_impl_is_generic(diags[0])
     let n_args = diags[0].args.len()
     attach_trait_impl_owners(sigs, env.own, pkg_std, row_pkgs, mut diags)
-    assert diags[0].args.len() == n_args && blood.trait_impl_owner_arg(diags[0]) == .Some(blood.TraitImplOwner.Foreign)
+    assert diags[0].args.len() == n_args && blood.trait_impl_owner_arg(diags[0]) == .Some(.Foreign)
 
-    // Concrete generic trait call (concrete_trait_args) also threads ownership through trait_miss.
+    // Concrete generic trait call (concrete_trait_args) also threads ownership and generic flag.
     let call_env = tc_env()
     call_env.own_pkg = .Some(pkg_app)
     call_env.row_pkgs = [pkg_std, pkg_std, pkg_std]
     let call_s = fx_state(call_env)
-    let call_owner = try { let _ = tc_call(call_env, mut call_s, blood.TyNode.Bool)?; Option<blood.TraitImplOwner>.None } catch {
-        blood.Rejected { diags: cd } => blood.trait_impl_owner_arg(cd[0]),
+    let call_diag: Option<blood.Diag> = try {
+        let _ = tc_call(call_env, mut call_s, .Bool)?
+        .None
+    } catch {
+        blood.Rejected { diags: cd } => .Some(cd[0].clone()),
         _ => ?,
     }
-    assert call_owner == .Some(blood.TraitImplOwner.Foreign)
+    assert match call_diag {
+        .Some(d) => blood.trait_impl_owner_arg(d) == .Some(.Foreign)
+            && blood.trait_impl_is_generic(d)
+        .None => false
+    }
 }

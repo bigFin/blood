@@ -246,32 +246,71 @@ test "partial_gap_code and partial_gap_rule round-trip all 7 PartialGap variants
     }
 }
 
-test "DiagArg.ImplOwner packs with trailing tag 6, round-trips all variants, and extracts via trait_impl_owner_arg" {
-    let cases: Vec<(TraitImplOwner, str)> = [
-        (TraitImplOwner.LocalType, "local_type"),
-        (TraitImplOwner.LocalTrait, "local_trait"),
-        (TraitImplOwner.Foreign, "foreign"),
-        (TraitImplOwner.TypeParam, "type_param"),
-        (TraitImplOwner.TraitSelf, "trait_self"),
+priv fn diag_unpack_malformed<T: bind.Pack>(bytes: [u8]) -> bool {
+    try {
+        let r = bind.reader(bytes)?
+        let _ = bind.Pack.unpack<T>(bytes, mut r)?
+        false
+    } catch { std.Malformed { .. } => true, bind.TooLarge { .. } => false }
+}
+
+test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
+    let cases: Vec<(TraitImplOwner, u8, str)> = [
+        (.LocalType, 0, "local_type"),
+        (.LocalTrait, 1, "local_trait"),
+        (.Foreign, 2, "foreign"),
+        (.TypeParam, 3, "type_param"),
+        (.TraitSelf, 4, "trait_self"),
     ]
     let out: buf<u8> = std.buf.new<u8>()
-    for (owner, name) in cases {
+    for (owner, _, name) in cases {
         assert blood.Name.name(owner) == name
-        bind.Pack.pack(DiagArg.ImplOwner { owner }, mut out)
+        bind.Pack.pack(DiagArg.ImplOwner { owner, generic: false }, mut out)
     }
+    let gen_at = out.len()
+    bind.Pack.pack(DiagArg.ImplOwner { owner: .TypeParam, generic: true }, mut out)
     let r = bind.reader(out.view_of())?
-    for (owner, _) in cases {
-        assert out[r.at] == 6u8
+    for (owner, tag, _) in cases {
+        assert out[r.at] == 6 && out[r.at + 1] == tag && out[r.at + 2] == 0
         let decoded = bind.Pack.unpack<DiagArg>(out.view_of(), mut r)?
-        assert match decoded { DiagArg.ImplOwner { owner: got } => got == owner, _ => false }
+        assert match decoded {
+            .ImplOwner { owner: got, generic } => got == owner && !generic
+            _ => false
+        }
     }
+    assert r.at == gen_at && out[r.at] == 6 && out[r.at + 1] == 3 && out[r.at + 2] == 1
+    let gen_decoded = bind.Pack.unpack<DiagArg>(out.view_of(), mut r)?
+    assert match gen_decoded {
+        .ImplOwner { owner, generic } => owner == .TypeParam && generic
+        _ => false
+    }
+    let bad_owner: Vec<u8> = [5]
+    assert diag_unpack_malformed<TraitImplOwner>(bad_owner.view_of())
+    let bad_args: Vec<Vec<u8>> = [[6], [6, 0], [6, 5], [6, 0, 2], [7]]
+    for bad in bad_args { assert diag_unpack_malformed<DiagArg>(bad.view_of()) }
     let d = Diag {
-        code: Code.TraitImpl,
-        site: Site.Whole,
-        args: [DiagArg.Def { slot: SlotPath { slots: [0u16] } }, DiagArg.ImplOwner { owner: TraitImplOwner.Foreign }],
+        code: .TraitImpl,
+        site: .Whole,
+        args: [
+            .Def { slot: SlotPath { slots: [0] } },
+            .ImplOwner { owner: .Foreign, generic: false },
+        ],
     }
-    assert trait_impl_owner_arg(d) == Option.Some(TraitImplOwner.Foreign)
-    let bare = Diag { code: Code.TraitImpl, site: Site.Whole, args: [DiagArg.Def { slot: SlotPath { slots: [0u16] } }] }
-    assert trait_impl_owner_arg(bare) is Option.None
+    assert trait_impl_owner_arg(d) == .Some(.Foreign) && !trait_impl_is_generic(d)
+    let dg = Diag {
+        code: .TraitImpl,
+        site: .Whole,
+        args: [
+            .Def { slot: SlotPath { slots: [0] } },
+            .ImplOwner { owner: .TypeParam, generic: true },
+        ],
+    }
+    assert trait_impl_owner_arg(dg) == .Some(.TypeParam) && trait_impl_is_generic(dg)
+    let bare = Diag {
+        code: .TraitImpl,
+        site: .Whole,
+        args: [.Def { slot: SlotPath { slots: [0] } }],
+    }
+    assert trait_impl_owner_arg(bare) is .None && !trait_impl_is_generic(bare)
     assert diag_fix(d) == ""
 }

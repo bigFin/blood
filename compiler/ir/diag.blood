@@ -84,15 +84,26 @@ pub enum TraitImplOwner {
     LocalType,
     /// The trait belongs to the current package, while the `Self` head type does not (`impl` only).
     LocalTrait,
-    /// Neither the trait nor the `Self` head type belongs to the current package (an `impl` is an `orphan_impl`).
+    /// Neither the trait nor the `Self` head type belongs to the current package (an `impl` is
+    /// an `orphan_impl`).
     Foreign,
-    /// The `Self` head is a generic type parameter (needs a trait bound rather than `@derive` or `impl`).
+    /// The `Self` head is a generic type parameter (needs a trait bound rather than `@derive` or
+    /// `impl`).
     TypeParam,
-    /// The `Self` head is `Self` inside a `trait` declaration or default method (traits declare no bounds on `Self`).
+    /// The `Self` head is `Self` inside a `trait` declaration or default method (traits declare no
+    /// bounds on `Self`).
     TraitSelf,
 }
 
-pub enum DiagArg { Ty { ty: TyTree }, Def { slot: SlotPath }, Word { text: str }, Num { n: u64 }, Conv { b: Binder }, Refusal { refusal: ServiceRefusal }, ImplOwner { owner: TraitImplOwner } }
+pub enum DiagArg {
+    Ty { ty: TyTree },
+    Def { slot: SlotPath },
+    Word { text: str },
+    Num { n: u64 },
+    Conv { b: Binder },
+    Refusal { refusal: ServiceRefusal },
+    ImplOwner { owner: TraitImplOwner, generic: bool },
+}
 pub struct Diag { code: Code, site: Site, args: Vec<DiagArg> }
 
 /// An R1 duplicate carries the literal display name and both paths. Intra-item
@@ -428,7 +439,10 @@ priv fn fix_extra(d: Diag) -> str {
         DiagArg.Word { text } => text.clone()
         DiagArg.Num { n } => "$n"
         DiagArg.Conv { b } => b.name()
-        DiagArg.Ty { .. } | DiagArg.Def { .. } | DiagArg.Refusal { .. } | DiagArg.ImplOwner { .. } => ""
+        DiagArg.Ty { .. }
+        | DiagArg.Def { .. }
+        | DiagArg.Refusal { .. }
+        | DiagArg.ImplOwner { .. } => ""
     }
 }
 
@@ -697,9 +711,17 @@ pub fn service_refusal_arg(d: Diag) -> Option<ServiceRefusal> {
 /// The `TraitImplOwner` a `Code.TraitImpl` diagnostic carries, when the checker recorded it.
 pub fn trait_impl_owner_arg(d: Diag) -> Option<TraitImplOwner> {
     for arg: DiagArg in d.args {
-        if arg is DiagArg.ImplOwner { owner } { return Option<TraitImplOwner>.Some { value: owner } }
+        if arg is .ImplOwner { owner, .. } { return .Some(owner) }
     }
-    Option<TraitImplOwner>.None
+    .None
+}
+
+/// Whether the `DiagArg.ImplOwner` on a `Code.TraitImpl` diagnostic names a generic trait.
+pub fn trait_impl_is_generic(d: Diag) -> bool {
+    for arg: DiagArg in d.args {
+        if arg is .ImplOwner { generic, .. } { return generic }
+    }
+    false
 }
 
 priv fn layer_needs_clause(layer: str, services: str) -> str {

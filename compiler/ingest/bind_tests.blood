@@ -339,7 +339,8 @@ priv fn bt_diag_arg_eq(a: blood.DiagArg, b: blood.DiagArg) -> bool {
         (blood.DiagArg.Conv { b: x }, blood.DiagArg.Conv { b: y }) => x == y,
         (blood.DiagArg.Ty { ty: x }, blood.DiagArg.Ty { ty: y }) => bt_pack_bytes<blood.TyTree>(x) == bt_pack_bytes<blood.TyTree>(y),
         (blood.DiagArg.Refusal { refusal: x }, blood.DiagArg.Refusal { refusal: y }) => bt_pack_bytes<blood.ServiceRefusal>(x) == bt_pack_bytes<blood.ServiceRefusal>(y),
-        (blood.DiagArg.ImplOwner { owner: x }, blood.DiagArg.ImplOwner { owner: y }) => x == y,
+        (blood.DiagArg.ImplOwner { owner: x, generic: gx },
+            blood.DiagArg.ImplOwner { owner: y, generic: gy }) => x == y && gx == gy,
         _ => false,
     }
 }

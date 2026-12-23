@@ -57,5 +57,24 @@ test "two bounds on the same trait are refused, not silently picked" {
     let p = ty(mut s, blood.TyNode.Param { index: 0 }, blood.Site.Whole)?
     let _ = new_local(mut s, p, blood.Binder.View)
     let _ = new_local(mut s, p, blood.Binder.View)
-    assert try { dup_call(env, mut s)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.TraitImpl, _ => ? }
+    assert try { dup_call(env, mut s)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is .TraitImpl
+            && blood.trait_impl_owner_arg(diags[0]) is .None,
+        _ => ?,
+    }
+}
+
+/// Zero bounds on a generic trait: refused via trait_miss with TypeParam and generic = true.
+test "a generic trait call with no bound attaches generic TypeParam owner" {
+    let env = dup_env([])
+    let s = fx_state(env)
+    let p = ty(mut s, blood.TyNode.Param { index: 0 }, blood.Site.Whole)?
+    let _ = new_local(mut s, p, blood.Binder.View)
+    let _ = new_local(mut s, p, blood.Binder.View)
+    assert try { dup_call(env, mut s)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is .TraitImpl
+            && blood.trait_impl_owner_arg(diags[0]) == .Some(.TypeParam)
+            && blood.trait_impl_is_generic(diags[0]),
+        _ => ?,
+    }
 }

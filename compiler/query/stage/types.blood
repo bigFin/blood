@@ -437,28 +437,40 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
 
 priv fn qt_has_unscoped_trait_impl(diags: Vec<blood.Diag>) -> bool {
     for d in diags {
-        if d.code is blood.Code.TraitImpl && blood.trait_impl_owner_arg(d) is Option.None { return true }
+        if d.code is .TraitImpl && blood.trait_impl_owner_arg(d) is .None { return true }
     }
     false
 }
 
-priv fn qt_types_header<R: blood_core.Reads + FrontReads>(mut ctx: R, member: QtHome, w: QtClosure, move draft: blood.Draft, move env: blood.Sigs) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+priv fn qt_types_header<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    member: QtHome,
+    w: QtClosure,
+    move draft: blood.Draft,
+    move env: blood.Sigs,
+) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let subject = env.defs[member.row]
     let own_sig = env.sig_view(member.row.to_u64()).to_owned()
     let sig_hash = own_sig.hash
     let rejected = try {
         blood.check.check_header_only_bounds(move draft.def, move env, own_sig, subject)?
     } catch {
-        blood.Unsupported { feature, site } => return qt_outputs(qt_unsupported(display_name(member.name), blood.Unsupported { feature, site }), [])
+        blood.Unsupported { feature, site } => {
+            let f = qt_unsupported(display_name(member.name), blood.Unsupported { feature, site })
+            return qt_outputs(f, [])
+        }
     }
     if move rejected is .Some(pair) {
         let (diags, sigs) = move pair
         if qt_has_unscoped_trait_impl(diags) {
             let names = qt_types_bind_env(mut ctx, member, mut sigs)?
             let own_pkg_id = qt_pkg_id(member.meta, member.name.pkg)
-            blood.check.attach_trait_impl_owners(sigs, own_sig, own_pkg_id, names.row_pkgs, mut diags)
+            blood.check.attach_trait_impl_owners(
+                sigs, own_sig, own_pkg_id, names.row_pkgs, mut diags,
+            )
         }
-        return qt_outputs(qt_rejected(mut ctx, w, display_name(member.name), move diags)?, [])
+        let fault = qt_rejected(mut ctx, w, display_name(member.name), move diags)?
+        return qt_outputs(fault, [])
     }
     qt_header(sig_hash)
 }

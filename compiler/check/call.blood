@@ -452,7 +452,10 @@ pub fn type_op_call(env: Env, mut s: State, r: Request, owner: Target, member: s
         if slots.len() == 1 {
             fail trait_miss(env, s.b.g.types, blood.SlotPath { slots: [slots[0]] }, self_ty, at)
         }
-        fail reject(at, blood.Code.TraitImpl, [blood.DiagArg.Word { text: member.clone() }, scalar_arg(s.b.g.types, self_ty)])
+        fail reject(at, blood.Code.TraitImpl, [
+            blood.DiagArg.Word { text: member.clone() },
+            scalar_arg(s.b.g.types, self_ty),
+        ])
     }
     probe.slots[0] = found_slot
     let path = probe

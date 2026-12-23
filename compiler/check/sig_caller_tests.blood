@@ -47,7 +47,12 @@ priv fn site_ty() -> blood.TyNode {
 priv fn diag_is(diags: Vec<blood.Diag>, want: str) -> bool {
     match diags[0].args[0].clone() {
         blood.DiagArg.Word { text } => text == want,
-        blood.DiagArg.Ty { .. } | blood.DiagArg.Def { .. } | blood.DiagArg.Num { .. } | blood.DiagArg.Conv { .. } | blood.DiagArg.Refusal { .. } | blood.DiagArg.ImplOwner { .. } => false
+        blood.DiagArg.Ty { .. }
+        | blood.DiagArg.Def { .. }
+        | blood.DiagArg.Num { .. }
+        | blood.DiagArg.Conv { .. }
+        | blood.DiagArg.Refusal { .. }
+        | blood.DiagArg.ImplOwner { .. } => false
     }
 }
 

@@ -30,7 +30,8 @@ priv fn diag_arg_json(arg: blood.DiagArg, names: blood.drive_core.SlotNames) -> 
         blood.DiagArg.Def { slot } => DiagArgJson { kind: "def", text: blood.drive_core.spell_slot(slot, names) }
         blood.DiagArg.Conv { b } => DiagArgJson { kind: "conv", text: .Some(blood.Name.name(b)) }
         blood.DiagArg.Refusal { refusal } => DiagArgJson { kind: "refusal", text: .Some(blood.service_refusal_message(refusal)) }
-        blood.DiagArg.ImplOwner { owner } => DiagArgJson { kind: "impl_owner", text: .Some(blood.Name.name(owner)) }
+        blood.DiagArg.ImplOwner { owner, .. } =>
+            DiagArgJson { kind: "impl_owner", text: .Some(blood.Name.name(owner)) }
         blood.DiagArg.Ty { ty } => DiagArgJson { kind: "ty", ty: blood.drive_core.spell_ty(ty, names) }
     }
 }

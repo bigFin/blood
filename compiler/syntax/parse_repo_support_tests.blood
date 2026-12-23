@@ -105,7 +105,8 @@ priv fn parse_repo_msg(d: Diag) -> str {
             DiagArg.Num { n } => "$n",
             DiagArg.Conv { b } => b.name(),
             DiagArg.Refusal { refusal } => blood.service_refusal_message(refusal),
-            DiagArg.Ty { .. } | DiagArg.Def { .. } | DiagArg.ImplOwner { .. } => d.code.name().clone(),
+            DiagArg.Ty { .. } | DiagArg.Def { .. } | DiagArg.ImplOwner { .. } =>
+                d.code.name().clone(),
         }
     } else { d.code.name().clone() }
 }

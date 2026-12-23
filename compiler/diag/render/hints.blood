@@ -375,34 +375,26 @@ priv fn map_iter_hint(target: str) -> str {
 }
 
 priv fn strip_view_prefix(s: str) -> str {
-    let start: u64 = 0u64
-    while start + 5u64 <= s.len()
-        && s.byte(start) == 'v'
-        && s.byte(start + 1u64) == 'i'
-        && s.byte(start + 2u64) == 'e'
-        && s.byte(start + 3u64) == 'w'
-        && s.byte(start + 4u64) == ' ' {
-        start += 5u64
-    }
-    if start == 0u64 { s.clone() } else { s[start..s.len()].clone() }
+    let start: u64 = 0
+    while std.text.matches_at(s, start, "view ") { start += 5 }
+    if start == 0 { s.clone() } else { s[start..s.len()].clone() }
 }
 
 /// One-line hint for `Code.TraitImpl`. When the checker attached `TraitImplOwner`, tailor the
 /// suggestion to the orphan rule (never suggesting `@derive` on a foreign type or an `impl` that
-/// would be rejected as `orphan_impl`). Without `TraitImplOwner`, keep the local-type fallback
-/// rather than guessing package ownership from spelled names.
+/// would be rejected as `orphan_impl`), and omit bare trait syntax when the trait is generic.
+/// Without `TraitImplOwner`, keep the local-type fallback rather than guessing package ownership
+/// from spelled names.
 priv fn trait_impl_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
     if d.args.len() == 0u64 { return "" }
     let ty_spelled: Option<str> = Option<str>.None
     let has_num = false
     let has_def = false
-    let owner: Option<blood.TraitImplOwner> = Option<blood.TraitImplOwner>.None
     for arg in d.args {
         match arg {
             blood.DiagArg.Ty { ty } => { ty_spelled = blood.drive_core.spell_ty(ty, names) }
             blood.DiagArg.Num { .. } => { has_num = true }
             blood.DiagArg.Def { .. } => { has_def = true }
-            blood.DiagArg.ImplOwner { owner: o } => { owner = Option<blood.TraitImplOwner>.Some { value: o } }
             _ => ()
         }
     }
@@ -416,18 +408,7 @@ priv fn trait_impl_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str
         let Option.Some(target) = ty_spelled else { return "" }
         let mh = map_iter_hint(target)
         if mh != "" { return mh }
-        return match owner {
-            Option.Some(blood.TraitImplOwner.Foreign) =>
-                "`$target` belongs to another package: wrap it in a local `struct` and implement the required trait for that struct"
-            Option.Some(blood.TraitImplOwner.LocalTrait) =>
-                "write `impl <Trait> for $target { ... }` for the required trait"
-            Option.Some(blood.TraitImplOwner.TypeParam) =>
-                "add the required trait bound on `${strip_view_prefix(target)}`"
-            Option.Some(blood.TraitImplOwner.TraitSelf) =>
-                "traits cannot declare bounds on `Self`: move this into a generic `fn` with the required trait bound"
-            Option.Some(blood.TraitImplOwner.LocalType) | Option.None =>
-                "`==` needs `@derive(Eq)` on `$target`, `<` needs `@derive(Ord)`, a map key needs `@derive(Eq, Hash)`, and `$${x}` needs `@derive(Show)`"
-        }
+        return "`==` needs `@derive(Eq)` on `$target`, `<` needs `@derive(Ord)`, a map key needs `@derive(Eq, Hash)`, and `$${x}` needs `@derive(Show)`"
     }
     if is_marker_trait_name(tr) { return "" }
     let target = ty_spelled ?? "T"
@@ -435,16 +416,40 @@ priv fn trait_impl_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str
         let mh = map_iter_hint(target)
         if mh != "" { return mh }
     }
+    let owner = blood.trait_impl_owner_arg(d)
+    let generic = blood.trait_impl_is_generic(d)
     match owner {
-        Option.Some(blood.TraitImplOwner.Foreign) =>
-            "neither `$tr` nor `$target` belongs to this package: wrap it in a local `struct` and write `impl $tr` for that struct, or add the `impl` in the trait's or type's package"
-        Option.Some(blood.TraitImplOwner.LocalTrait) =>
+        .Some(.Foreign) => {
+            let act = if generic {
+                "implement `$tr` (with its type arguments)"
+            } else {
+                "write `impl $tr`"
+            }
+            let wrap = "wrap it in a local `struct` and $act for that struct"
+            let home = "or add the `impl` in the trait's or type's package"
+            "neither `$tr` nor `$target` belongs to this package: $wrap, $home"
+        }
+        .Some(.LocalTrait) => if generic {
+            "implement `$tr` (with its type arguments) for `$target`"
+        } else {
             "write `impl $tr for $target { ... }`"
-        Option.Some(blood.TraitImplOwner.TypeParam) =>
+        }
+        .Some(.TypeParam) => if generic {
+            "add a `$tr` bound (with its type arguments) on `${strip_view_prefix(target)}`"
+        } else {
             "add a `${strip_view_prefix(target)}: $tr` bound on the type parameter"
-        Option.Some(blood.TraitImplOwner.TraitSelf) =>
-            "traits cannot declare bounds on `Self`: move this into a generic `fn` with a `T: $tr` bound"
-        Option.Some(blood.TraitImplOwner.LocalType) | Option.None => if is_derivable_trait_name(tr) {
+        }
+        .Some(.TraitSelf) => {
+            let bound = if generic {
+                "`$tr` bound (with its type arguments)"
+            } else {
+                "`T: $tr` bound"
+            }
+            "traits cannot declare bounds on `Self`: move this into a generic `fn` with a $bound"
+        }
+        .Some(.LocalType) | .None => if generic {
+            "implement `$tr` (with its type arguments) for `$target`"
+        } else if is_derivable_trait_name(tr) {
             "add `@derive($tr)` on `$target`, or write `impl $tr for $target { ... }`"
         } else {
             "write `impl $tr for $target { ... }`"
