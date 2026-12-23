@@ -1990,7 +1990,7 @@ test "decode_schema_fb rejects aliased string DAG amplification in metadata, fie
     let shared_tz: str = "America/New_York________________"
     assert shared_tz.len() == 32u64
     let good_fb: FbBuilder = FbBuilder.with_capacity(2_048u64)
-    let good_tz_off: u32 = good_fb.create_string(shared_tz.clone())
+    let good_tz_off: u32 = good_fb.create_string(shared_tz)
     let good_field_offs: Vec<u32> = []
     for i in 0u64..4u64 {
         let good_name: str = match i {
@@ -2048,7 +2048,7 @@ test "decode_schema_fb rejects aliased string DAG amplification in metadata, fie
         if field_dt is .Timestamp { unit, timezone } {
             assert unit == TimeUnit.Second
             if timezone is .Some(tz) {
-                assert tz == shared_tz.clone()
+                assert tz == shared_tz
             } else {
                 assert false
             }

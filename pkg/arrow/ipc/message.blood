@@ -79,12 +79,14 @@ pub fn IpcCompressScratch.new() -> IpcCompressScratch {
 
 /// Reusable scratch buffers for IPC body decompression (zero allocations when uncompressed).
 pub struct IpcDecompressScratch {
+    priv direct_lz4: bool
     priv lz4: lz4.DecompressScratch
     priv zstd: std.compress.zstd.DecompressScratch
 }
 
 pub fn IpcDecompressScratch.new() -> IpcDecompressScratch {
     IpcDecompressScratch {
+        direct_lz4: false,
         lz4: lz4.DecompressScratch.new(),
         zstd: std.compress.zstd.DecompressScratch.new(),
     }
@@ -157,16 +159,7 @@ pub fn parse_encapsulated_message(
     }
     let fb_start: u64 = cur
     let msg_tbl: FbTable = FbTable.root(src[fb_start..fb_start + meta_len])?
-    let ver: i16 = msg_tbl.get_i16(4u64, 0i16)?
-    if ver < 0i16 || ver > 4i16 {
-        fail Error.UnsupportedType
-    }
-    let header_type: u8 = msg_tbl.get_u8(6u64, 0u8)?
-    let body_len_i: i64 = msg_tbl.get_i64(10u64, 0i64)?
-    if body_len_i < 0i64 {
-        fail Error.InvalidHeader
-    }
-    let body_len: u64 = body_len_i.to_u64()
+    let (header_type, body_len) = ipc_message_header(msg_tbl)?
     let body_start: u64 = checked_add_u64(fb_start, meta_len)?
     if body_len > src.len() - body_start {
         fail Error.UnexpectedEof
@@ -180,6 +173,19 @@ pub fn parse_encapsulated_message(
         body_len,
         next_pos,
     })
+}
+
+priv fn ipc_message_header(root: FbTable) -> (u8, u64) fails { Error } {
+    let ver: i16 = root.get_i16(4u64, 0i16)?
+    if ver < 0i16 || ver > 4i16 {
+        fail Error.UnsupportedType
+    }
+    let header_type: u8 = root.get_u8(6u64, 0u8)?
+    let body_len_i: i64 = root.get_i64(10u64, 0i64)?
+    if body_len_i < 0i64 {
+        fail Error.InvalidHeader
+    }
+    (header_type, body_len_i.to_u64())
 }
 
 /// Write an encapsulated IPC message header (`0xFFFFFFFF` + padded `meta_len` + FlatBuffer + pad),
@@ -300,6 +306,43 @@ priv fn binary_ipc_direct_slices(a: BinaryArray) -> ([u8], [u8]) from { a } {
     (off_raw, a.data_bytes()[0u64..data_end])
 }
 
+priv fn binary_ipc_data_span(a: BinaryArray) -> u64 {
+    if a.len() == 0u64 {
+        0u64
+    } else if a.is_large() {
+        let s: i64 = std.bytes.load_i64_le(a.offsets_bytes(), a.offset() * 8u64)
+        let e: i64 = std.bytes.load_i64_le(a.offsets_bytes(), (a.offset() + a.len()) * 8u64)
+        (e - s).to_u64()
+    } else {
+        let s: i32 = std.bytes.load_i32_le(a.offsets_bytes(), a.offset() * 4u64)
+        let e: i32 = std.bytes.load_i32_le(a.offsets_bytes(), (a.offset() + a.len()) * 4u64)
+        (e - s).to_u64()
+    }
+}
+
+// A flat node has zero, two, or three buffers. Lengths are for the normalized IPC layout,
+// not the backing allocations of potentially sliced arrays.
+priv fn flat_ipc_buffer_lengths(arr: Array) -> (u64, [u64; 3]) fails { Error } {
+    let validity = if arr.null_count() == 0 { 0u64 } else { bit_ceil_bytes(arr.len()) }
+    match arr {
+        .Null(_) => (0, [0, 0, 0])
+        .Boolean(a) => (2, [validity, bit_ceil_bytes(a.len()), 0])
+        .Primitive(a) => (2, [validity, a.raw_values().len(), 0])
+        .FixedSizeBinary(a) => (2, [validity, a.raw_data().len(), 0])
+        .Binary(a) => {
+            if !binary_ipc_needs_rebase(a) {
+                let (offs, data) = binary_ipc_direct_slices(a)
+                (3, [validity, offs.len(), data.len()])
+            } else {
+                let width = if a.is_large() { 8u64 } else { 4u64 }
+                let offsets = checked_mul_u64(checked_add_u64(a.len(), 1)?, width)?
+                (3, [validity, offsets, binary_ipc_data_span(a)])
+            }
+        }
+        .List(_) | .FixedSizeList(_) | .Struct(_) | .Dictionary(_) => fail Error.UnsupportedType
+    }
+}
+
 /// Pass 1 (O(num_columns), zero data copies): record FieldNodes and Buffer descriptors for an uncompressed array.
 priv fn measure_array_uncompressed(
     arr: Array,
@@ -309,52 +352,12 @@ priv fn measure_array_uncompressed(
     mut buf_descs: std.bytes.Bytes
 ) fails { Error } {
     match arr {
-        .Null(a) => {
-            push_field_node(mut nodes, a.len(), a.len())
-        }
-        .Boolean(a) => {
-            push_field_node(mut nodes, a.len(), a.null_count())
-            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
-            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
-            measure_buf(bit_ceil_bytes(a.len()), eff_align, mut body_pos, mut buf_descs)?
-        }
-        .Primitive(a) => {
-            push_field_node(mut nodes, a.len(), a.null_count())
-            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
-            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
-            measure_buf(a.raw_values().len(), eff_align, mut body_pos, mut buf_descs)?
-        }
-        .Binary(a) => {
-            push_field_node(mut nodes, a.len(), a.null_count())
-            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
-            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
-            if !binary_ipc_needs_rebase(a) {
-                let (off_raw, data_raw): ([u8], [u8]) = binary_ipc_direct_slices(a)
-                measure_buf(off_raw.len(), eff_align, mut body_pos, mut buf_descs)?
-                measure_buf(data_raw.len(), eff_align, mut body_pos, mut buf_descs)?
-            } else {
-                let off_w: u64 = if a.is_large() { 8u64 } else { 4u64 }
-                let off_len: u64 = (a.len() + 1u64) * off_w
-                let data_len: u64 = if a.len() == 0u64 {
-                    0u64
-                } else if a.is_large() {
-                    let s: i64 = std.bytes.load_i64_le(a.offsets_bytes(), a.offset() * 8u64)
-                    let e: i64 = std.bytes.load_i64_le(a.offsets_bytes(), (a.offset() + a.len()) * 8u64)
-                    (e - s).to_u64()
-                } else {
-                    let s: i32 = std.bytes.load_i32_le(a.offsets_bytes(), a.offset() * 4u64)
-                    let e: i32 = std.bytes.load_i32_le(a.offsets_bytes(), (a.offset() + a.len()) * 4u64)
-                    (e - s).to_u64()
-                }
-                measure_buf(off_len, eff_align, mut body_pos, mut buf_descs)?
-                measure_buf(data_len, eff_align, mut body_pos, mut buf_descs)?
+        .Null(_) | .Boolean(_) | .Primitive(_) | .Binary(_) | .FixedSizeBinary(_) => {
+            push_field_node(mut nodes, arr.len(), arr.null_count())
+            let (count, lengths) = flat_ipc_buffer_lengths(arr)?
+            for i in 0u64..count {
+                measure_buf(lengths[i], eff_align, mut body_pos, mut buf_descs)?
             }
-        }
-        .FixedSizeBinary(a) => {
-            push_field_node(mut nodes, a.len(), a.null_count())
-            let n_len: u64 = if a.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(a.len()) }
-            measure_buf(n_len, eff_align, mut body_pos, mut buf_descs)?
-            measure_buf(a.raw_data().len(), eff_align, mut body_pos, mut buf_descs)?
         }
         .List(a) => {
             if a.offset() == 0u64 {
@@ -788,6 +791,7 @@ priv fn materialize_ipc_buffer(
             if uncomp_i < 0i64 { fail Error.InvalidBuffer }
             let uncomp: u64 = uncomp_i.to_u64()
             charge_ipc_budget(mut budget, uncomp)?
+            if scratch.direct_lz4 { return decompress_ipc_lz4(payload, uncomp)? }
             let out: Vec<u8> = Vec.with_capacity(bounded_decompress_cap(uncomp, payload.len()))
             let got: u64 = try {
                 lz4.decompress_frame_with_scratch_into(payload, uncomp, mut scratch.lz4, mut out)?
@@ -818,6 +822,22 @@ priv fn materialize_ipc_buffer(
             Buffer.from_bytes(std.bytes.Bytes.from_vec(move out))
         }
     }
+}
+
+// Bounded framing has checked the aggregate decoded size before reaching this path.
+// Decode into the exact destination, including linked-block history, without codec scratch.
+priv fn decompress_ipc_lz4(payload: [u8], size: u64) -> Buffer fails { Error } {
+    // An LZ4 length extension contributes at most 255 output bytes per input byte.
+    // Reject impossible claims before zeroing the declared destination (see lz4/frame.blood).
+    let max_output = std.u64.saturating_add(std.u64.saturating_mul(payload.len(), 255), 64)
+    if size > max_output { fail Error.CompressionFailed }
+    let out = std.bytes.Bytes.zeroed(size)
+    let wrote = try {
+        let dst = out.slice_mut(0, size)
+        lz4.decompress_frame_slice(payload, mut dst)?
+    } catch { _ => fail Error.CompressionFailed }
+    if wrote != size { fail Error.CompressionFailed }
+    Buffer.from_bytes(move out)
 }
 
 priv fn decode_body_compression(rb_tbl: FbTable) -> IpcCompression fails { Error } {
@@ -874,7 +894,13 @@ pub fn write_schema_message(
     schema: Schema,
     options: IpcWriteOptions
 ) -> (u64, u64) fails { Error } {
-    let fb: FbBuilder = FbBuilder.with_capacity(512u64)
+    write_schema_message_sized(mut out, schema, options, 512u64)?
+}
+
+priv fn write_schema_message_sized(
+    mut out: std.bytes.Bytes, schema: Schema, options: IpcWriteOptions, metadata_capacity: u64
+) -> (u64, u64) fails { Error } {
+    let fb: FbBuilder = FbBuilder.with_capacity(metadata_capacity)
     let has_comp: bool = !(options.compression is .None)
     let schema_off: u32 = encode_schema_fb(mut fb, schema, has_comp)?
     fb.start_table(4u64)
@@ -1197,10 +1223,24 @@ pub fn write_record_batch_message(
     options: IpcWriteOptions,
     mut scratch: IpcCompressScratch
 ) -> (u64, u64) fails { Error } {
+    let metadata_capacity = checked_add_u64(256, checked_mul_u64(batch.num_columns(), 64)?)?
+    let descriptor_capacity = checked_mul_u64(batch.num_columns(), 48)?
+    write_record_batch_message_sized(mut out, batch, options, metadata_capacity, 4096, descriptor_capacity, mut scratch)?
+}
+
+priv fn write_record_batch_message_sized(
+    mut out: std.bytes.Bytes,
+    batch: RecordBatch,
+    options: IpcWriteOptions,
+    metadata_capacity: u64,
+    body_capacity: u64,
+    descriptor_capacity: u64,
+    mut scratch: IpcCompressScratch
+) -> (u64, u64) fails { Error } {
     let eff_align: u64 = if options.alignment == 64u64 { 64u64 } else { 8u64 }
     let n_cols: u64 = batch.num_columns()
     let nodes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 16u64)
-    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_cols * 48u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(descriptor_capacity)
 
     if options.compression is .None {
         // Pass 1: measure exact body offsets and total length without copying any data.
@@ -1209,7 +1249,7 @@ pub fn write_record_batch_message(
             measure_array_uncompressed(batch.column(i), eff_align, mut body_pos, mut nodes, mut buf_descs)?
         }
         let body_total: u64 = align_up(body_pos, eff_align)?
-        let fb: FbBuilder = FbBuilder.with_capacity(256u64 + n_cols * 64u64)
+        let fb: FbBuilder = FbBuilder.with_capacity(metadata_capacity)
         let rb_off: u32 = build_record_batch_fb(mut fb, batch.num_rows(), nodes.view_of(), buf_descs.view_of(), IpcCompression.None)
         fb.start_table(4u64)
         fb.add_i16(0u64, FB_METADATA_V5)
@@ -1233,13 +1273,13 @@ pub fn write_record_batch_message(
         return (header_total, body_total)
     }
 
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_capacity)
     for i in 0u64..n_cols {
         pack_array_buffers_compressed(batch.column(i), options, mut scratch, mut nodes, mut buf_descs, mut body)?
     }
     pad_bytes_to(mut body, eff_align)
 
-    let fb: FbBuilder = FbBuilder.with_capacity(256u64 + n_cols * 64u64)
+    let fb: FbBuilder = FbBuilder.with_capacity(metadata_capacity)
     let rb_off: u32 = build_record_batch_fb(mut fb, batch.num_rows(), nodes.view_of(), buf_descs.view_of(), options.compression)
     fb.start_table(4u64)
     fb.add_i16(0u64, FB_METADATA_V5)
@@ -1507,7 +1547,7 @@ priv fn array_dict_bytes(arr: Array) -> u64 fails { Error } {
 priv const DICT_FIELD_NODE_BYTES: u64 = 16u64
 priv const DICT_META_ENTRY_BYTES: u64 = 16u64
 
-priv fn DataType.timezone_bytes(dt: DataType) -> u64 {
+priv fn timezone_bytes(dt: DataType) -> u64 {
     match dt {
         .Timestamp { timezone: .Some(tz), .. } => tz.len()
         _ => 0u64
@@ -1527,7 +1567,7 @@ priv fn Field.meta_bytes_at(f: Field, depth: u64) -> u64 fails { Error } {
 priv fn DataType.meta_bytes_at(dt: DataType, depth: u64) -> u64 fails { Error } {
     if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
     match dt {
-        .Timestamp { .. } => dt.timezone_bytes()
+        .Timestamp { .. } => timezone_bytes(dt)
         .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
             item.view().meta_bytes_at(depth + 1u64)?
         }
@@ -1548,7 +1588,7 @@ priv fn DataType.meta_bytes_at(dt: DataType, depth: u64) -> u64 fails { Error } 
 priv fn DataType.decoded_meta_bytes_at(dt: DataType, depth: u64) -> u64 fails { Error } {
     if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
     match dt {
-        .Timestamp { .. } => dt.timezone_bytes()
+        .Timestamp { .. } => timezone_bytes(dt)
         .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
             let item_bytes: u64 = item.view().meta_bytes_at(depth + 1u64)?
             let child_bytes: u64 = item.view().data_type.decoded_meta_bytes_at(depth + 1u64)?
@@ -1579,7 +1619,7 @@ priv fn array_dict_bytes_at(arr: Array, depth: u64) -> u64 fails { Error } {
         .Primitive(p) => {
             let data_bytes: u64 = checked_mul_u64(p.len(), p.byte_width())?
             let null_bytes: u64 = if p.null_count() == 0u64 { 0u64 } else { bit_ceil_bytes(p.len()) }
-            let tz_bytes: u64 = p.data_type().timezone_bytes()
+            let tz_bytes: u64 = timezone_bytes(p.data_type())
             checked_add_u64(checked_add_u64(data_bytes, null_bytes)?, tz_bytes)?
         }
         .Binary(b) => {
@@ -1841,7 +1881,7 @@ priv fn delta_decode_bounds(arr: Array, in_rows: u64, concat_budget: u64, data_s
             let has_nulls: bool = p.null_count() > 0u64
             let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
             let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
-            let tz_bytes: u64 = p.data_type().timezone_bytes()
+            let tz_bytes: u64 = timezone_bytes(p.data_type())
             existing_min = checked_add_u64(checked_mul_u64(cur_len, bw)?, cur_null)?
             merged_min = checked_add_u64(checked_add_u64(checked_mul_u64(total_rows, bw)?, tot_null)?, tz_bytes)?
             slack = if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 }
@@ -2083,7 +2123,7 @@ priv fn concat_two_arrays(a: Array, b: Array, max_bytes: u64) -> Array fails { E
             } else {
                 bit_ceil_bytes(total)
             }
-            let tz_bytes: u64 = pa.data_type().timezone_bytes()
+            let tz_bytes: u64 = timezone_bytes(pa.data_type())
             if checked_add_u64(checked_add_u64(val_bytes, null_bytes)?, tz_bytes)? > max_bytes { fail Error.SizeLimit }
             let vals: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val_bytes)
             vals.push_bytes(pa.raw_values())
