@@ -42,6 +42,7 @@ No capabilities required, no FFI (`caps: []`).
 - **Interoperable Arrow IPC (v5 FlatBuffers):**
   - **Streaming format:** `StreamWriter`, `StreamReader` (`next_batch` owned and `next_layout`
     zero-copy over `[u8]`), `write_stream`, `write_stream_with`, `read_stream`, `read_stream_with`
+  - **Bounded streaming:** `StreamEncoder`, `StreamDecoder`, `StreamEvent`, `FramingLimits`
   - **File format (Feather v2):** `FileWriter`, `FileReader` (`num_batches`, `read_batch`,
     `read_batch_layout`), `write_file`, `write_file_with`, `read_file`, `read_file_with`
   - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` (other values coerce to `8`),
@@ -111,5 +112,50 @@ No capabilities required, no FFI (`caps: []`).
 - **Compute scope:** Provides core scan, reduction, predicate, and filter kernels for flat
   columns. `filter_array` and `filter_batch` support `Null`, `Boolean`, fixed-width primitive, and
   variable-size binary/UTF-8 (`BinaryArray`) columns; `FixedSizeBinary`, nested, and dictionary
-  columns fail closed with `Error.UnsupportedType`. Take, hash joins, and sorting are outside this
-  package.
+  columns fail closed with `Error.UnsupportedType`. Hash joins and sorting are outside this package.
+
+## Drainable IPC
+
+`StreamEncoder.start(move schema, options, limits, mut out)` appends a schema frame.
+For each batch, call `encoder.write_batch_into(batch, mut out)`. Hand `out.view_of()` to
+whatever stores or sends the bytes, then clear `out` before writing the next frame.
+`encoder.finish_into(mut out)` consumes the encoder and appends the explicit end marker.
+The encoder retains the schema but no output or compression buffers between calls. The
+caller owns the output and can also choose to accumulate it.
+
+`StreamDecoder.new(limits)` accepts arbitrary chunks through `decoder.push(chunk)`. The
+return value is `(consumed, event)`; handle at most one `.Schema(schema)`, `.Batch(batch)`,
+`.End`, or `.NeedMore` per call. Submit any unconsumed suffix before getting a new chunk.
+Schema and batch events own their data and outlive the input chunk. The decoder keeps
+only the schema and in-progress wire frame, and releases frame storage after each schema or batch event.
+Call `decoder.finish()` at input EOF: success requires an explicit `.End`, and supplying
+nonempty bytes after `.End` is an error. A decoding error invalidates the decoder; use a
+new decoder for a new stream.
+
+`FramingLimits` caps padded metadata, the full wire frame (prefix, metadata and body
+padding), decoded column bytes per batch, and encoder LZ4 scratch. The encoder checks
+conservative metadata and wire size bounds, including the possibility that compression
+falls back to raw bytes, so it can reject a frame whose actual encoding might have fit.
+The decoder checks wire lengths before buffering; it checks uncompressed decoded sizes
+from metadata, or LZ4 decoded sizes from the body prefixes before materializing any
+column. These are per-frame budgets, not a total allocator or stream length limit.
+
+The bounded path supports flat schemas and `.None` / `.Lz4Frame`. It rejects dictionaries
+with `Error.UnsupportedDictionary`, nested types with `Error.UnsupportedType`, and
+ZSTD with `Error.UnsupportedCompression`. Use the existing stream or file APIs for
+those features.
+
+## Gather rows
+
+`take_array(array, indices, TakeLimits {})` and `take_batch(batch, indices, TakeLimits {})`
+select rows in index order, preserving duplicates, types, and validity. They support flat
+columns (including `Null` and fixed-size binary) and dictionary keys; dictionary values
+are copied as a unit. List, fixed-size list, and struct columns fail with
+`Error.UnsupportedType`. An invalid index, including on a zero-column batch, fails with
+`Error.OutOfBounds`.
+
+`TakeLimits.max_output_bytes` is shared across all output columns of `take_batch`. It
+charges array buffers (including validity and variable-width offsets), copied column
+metadata such as timezones, and retained dictionary values. Repeating a valid
+variable-width value charges its payload each time. The budget excludes the batch's
+copied schema and container overhead.

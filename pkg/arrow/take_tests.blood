@@ -1,0 +1,152 @@
+namespace arrow
+
+priv fn test_scalar_take(actual: Array, source: Array, indices: [u64]) needs { std.r#test.Asserts } fails { Error } {
+    assert actual.len() == indices.len()
+    assert actual.data_type() == source.data_type()
+    for i in 0u64..indices.len() {
+        assert actual.is_valid(i) == source.is_valid(indices[i])
+        if !actual.is_valid(i) { continue }
+        // A scalar one-row slice is independent of the gather implementation.
+        let expected = source.slice(indices[i], 1)?
+        match (actual, expected) {
+            (.Boolean(a), .Boolean(b)) => assert a.value(i) == b.value(0)
+            (.Primitive(a), .Primitive(b)) => {
+                let width = a.byte_width()
+                assert std.bytes.eq(a.raw_values()[i * width..(i + 1) * width], b.raw_values())
+            }
+            (.Binary(a), .Binary(b)) => assert std.bytes.eq(a.bytes_at(i), b.bytes_at(0))
+            (.FixedSizeBinary(a), .FixedSizeBinary(b)) => assert std.bytes.eq(a.bytes_at(i), b.bytes_at(0))
+            (.Dictionary(a), .Dictionary(b)) => {
+                assert a.key_index(i) == b.key_index(0)
+                assert a.values().len() == b.values().len()
+                let .Binary(x) = a.values() else { fail Error.TypeMismatch }
+                let .Binary(y) = b.values() else { fail Error.TypeMismatch }
+                for j in 0u64..x.len() {
+                    assert x.is_valid(j) == y.is_valid(j)
+                    assert std.bytes.eq(x.bytes_at(j), y.bytes_at(j))
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+priv fn take_test_blob(kind: BinaryKind) -> Array fails { Error } {
+    let offsets = std.bytes.Bytes.new()
+    let sizes: [u64; 7] = [0, 1, 4, 6, 7, 11, 12]
+    for n in sizes {
+        match kind {
+            .LargeBinary | .LargeUtf8 => offsets.push_u64_le(n)
+            .Binary | .Utf8 => offsets.push_u32_le(n.to_u32())
+        }
+    }
+    let nulls = NullBuffer.from_buffer(Buffer.from_slice([0b0011_1011u8]), 0, 6)?
+    let a = BinaryArray.from_parts(kind, Buffer.from_bytes(move offsets), Buffer.from_slice(std.bytes.of_str("abcdefghijkl")), move nulls, 0, 6)?
+    Array.Binary(move a)
+}
+
+test "take arrays and batches match scalar rows for sliced flat and dictionary columns" {
+    let bools = BooleanBuilder.with_capacity(6)
+    bools.append(true)
+    bools.append(false)
+    bools.append_null()
+    bools.append(true)
+    bools.append(false)
+    bools.append(true)
+    let keys = Int32Builder.with_capacity(6)
+    keys.append(0)
+    keys.append(1)
+    keys.append_null()
+    keys.append(0)
+    keys.append(1)
+    keys.append(0)
+    let .Primitive(k) = keys.finish() else { fail Error.TypeMismatch }
+    let dict = DictionaryArray.from_parts(.Int32, true, move k, Array.from_strs(["red", "blue"])?)?
+    let fixed = FixedSizeBinaryArray.from_parts(2, Buffer.from_slice(std.bytes.of_str("aabbccddeeff")),
+        NullBuffer.from_buffer(Buffer.from_slice([0b0011_1011u8]), 0, 6)?, 0, 6)?
+    let columns: Vec<Array> = [Array.Null(NullArray.new(6)), bools.finish(),
+        Array.from_i64_options([.Some(1), .Some(-8), .None, .Some(4), .Some(15), .Some(-7)]),
+        Array.from_f64s([1.25, -2.0, 3.5, 4.0, -5.5, 6.0]),
+        take_test_blob(.Utf8)?, take_test_blob(.LargeUtf8)?, take_test_blob(.Binary)?, take_test_blob(.LargeBinary)?,
+        Array.FixedSizeBinary(move fixed), Array.Dictionary(move dict)]
+    let fields: Vec<Field> = []
+    for i in 0u64..columns.len() { fields.push(Field.new("f$i", columns[i].data_type(), true)) }
+    let batch = RecordBatch.new(Schema.new(move fields), move columns)?.into_slice(1, 4)?
+    let order: [u64; 6] = [3, 1, 0, 3, 2, 1]
+    let picked = take_batch(batch, order, TakeLimits {})?
+    assert picked.schema() == batch.schema()
+    assert picked.num_rows() == order.len()
+    for i in 0u64..batch.num_columns() {
+        let array = take_array(batch.column(i), order, TakeLimits {})?
+        test_scalar_take(array, batch.column(i), order)?
+        test_scalar_take(picked.column(i), batch.column(i), order)?
+    }
+    let empty = take_batch(batch, [], TakeLimits {})?
+    assert empty.schema() == batch.schema()
+    assert empty.num_rows() == 0
+    assert empty.num_columns() == batch.num_columns()
+}
+
+test "take supports zero rows and zero columns but always validates indices" {
+    let batch = RecordBatch.with_row_count(Schema.new([]), [], 8)?
+    let none = TakeLimits { max_output_bytes: 0 }
+    let found = take_batch(batch, [7, 1, 1], none)?
+    assert found.num_rows() == 3
+    assert found.num_columns() == 0
+    assert (try take_batch(batch, [8], none)) is .Err(.OutOfBounds)
+    let empty = take_batch(batch, [], none)?
+    assert empty.num_rows() == 0
+    assert (try take_batch(empty, [0], none)) is .Err(.OutOfBounds)
+    let nulls = Array.Null(NullArray.new(8))
+    assert take_array(nulls, [5, 0, 5], none)?.null_count() == 3
+    assert (try take_array(nulls, [0, std.u64.MAX], none)) is .Err(.OutOfBounds)
+    assert (try take_array(Array.from_i32s([5, 8]), [0, 2], none)) is .Err(.OutOfBounds)
+}
+
+test "take budgets repeated variable values validity dictionary storage and all batch columns" {
+    let a = Array.from_str_options([.Some("abcdefgh"), .None])?
+    let indices: [u64; 4] = [0, 1, 0, 0]
+    // 20 bytes offsets + 24 repeated payload bytes + 1 validity byte.
+    assert (try take_array(a, indices, TakeLimits { max_output_bytes: 44 })) is .Err(.SizeLimit)
+    test_scalar_take(take_array(a, indices, TakeLimits { max_output_bytes: 45 })?, a, indices)?
+    let schema = Schema.new([Field.new("a", .Utf8, true), Field.new("b", .Int32, false)])
+    let b = RecordBatch.new(move schema, [a.clone(), Array.from_i32s([1, 2])])?
+    assert (try take_batch(b, indices, TakeLimits { max_output_bytes: 60 })) is .Err(.SizeLimit)
+    assert take_batch(b, indices, TakeLimits { max_output_bytes: 61 })?.num_rows() == 4
+    let .Primitive(keys) = Array.from_u8s([0]) else { fail Error.TypeMismatch }
+    let dict = Array.Dictionary(DictionaryArray.from_parts(.UInt8, false, move keys, move a)?)
+    // All the dictionary data and offsets remain owned even if no key is selected.
+    assert (try take_array(dict, [], TakeLimits { max_output_bytes: 20 })) is .Err(.SizeLimit)
+    assert take_array(dict, [], TakeLimits { max_output_bytes: 21 })?.len() == 0
+    assert (try take_array(dict, [0], TakeLimits { max_output_bytes: 21 })) is .Err(.SizeLimit)
+    test_scalar_take(take_array(dict, [0], TakeLimits { max_output_bytes: 22 })?, dict, [0])?
+}
+
+test "take explicitly refuses nested columns even on an empty selection" {
+    let item = Field.new("item", .Int64, true)
+    let variants: Vec<DataType> = [.List { item: Box.new(item.clone()) }, .LargeList { item: Box.new(item.clone()) },
+        .FixedSizeList { item: Box.new(item.clone()), list_size: 1 }, .Struct { fields: [move item] }]
+    for dt in variants {
+        let a = Array.new_empty(dt)?
+        assert (try take_array(a, [], TakeLimits {})) is .Err(.UnsupportedType)
+        let b = RecordBatch.new(Schema.new([Field.new("nested", dt.clone(), true)]), [move a])?
+        assert (try take_batch(b, [], TakeLimits {})) is .Err(.UnsupportedType)
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn reject_take_without_allocating(batch: RecordBatch, indices: [u64], limits: TakeLimits) -> bool {
+    (try take_batch(batch, indices, limits)) is .Err(.SizeLimit)
+}
+
+test "take preflights the whole batch before allocating and compacts a sliced dictionary copy" {
+    let strings = Array.from_strs(["unused backing prefix", "ab", "cde", "unused backing suffix"])?
+    let values = strings.into_slice(1, 2)?
+    let .Primitive(keys) = Array.from_u8s([0, 1]) else { fail Error.TypeMismatch }
+    let dict = Array.Dictionary(DictionaryArray.from_parts(.UInt8, false, move keys, move values)?)
+    let schema = Schema.new([Field.new("i", .Int32, false), Field.new("d", dict.data_type(), false)])
+    let batch = RecordBatch.new(move schema, [Array.from_i32s([2, 3]), move dict])?
+    // 12 bytes for integers, 3 key bytes, 12 offset bytes, and 5 bytes of dictionary data.
+    assert reject_take_without_allocating(batch, [1, 1, 0], TakeLimits { max_output_bytes: 31 })
+    let picked = take_batch(batch, [1, 1, 0], TakeLimits { max_output_bytes: 32 })?
+    test_scalar_take(picked.column(1), batch.column(1), [1, 1, 0])?
+}
