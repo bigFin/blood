@@ -1,0 +1,246 @@
+/// Decode Parquet pages directly into owned flat Arrow buffers.
+namespace parquet
+
+priv struct ColumnOutput {
+    priv rows: u64 = 0,
+    priv nulls: u64 = 0,
+    priv saw_data: bool = false,
+    priv dictionary_count: Option<u64> = .None,
+    priv validity: std.bytes.Bytes,
+    priv values: std.bytes.Bytes,
+    priv offsets: std.bytes.Bytes,
+}
+
+priv fn scan_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
+    if leaf.repetition == .Repeated || leaf.is_unsigned || leaf.is_non_lex_bytes {
+        fail .UnsupportedSchema { msg: "unsupported projected column annotation or repetition" }
+    }
+    if leaf.annotation == .String && leaf.phys_type == .ByteArray { return .Utf8 }
+    if leaf.annotation == .SignedInt64 && leaf.phys_type == .Int64 { return .Int64 }
+    if leaf.annotation != .Absent {
+        fail .UnsupportedSchema { msg: "unsupported projected column annotation" }
+    }
+    match leaf.phys_type {
+        .Int64 => .Int64,
+        .Double => .Float64,
+        .Boolean => .Boolean,
+        .ByteArray => .Binary,
+        pt => fail .UnsupportedType { code: physical_type_code(pt) },
+    }
+}
+
+priv fn scan_physical(field: arrow.Field) -> PhysicalType {
+    match field.data_type {
+        .Int64 => .Int64,
+        .Float64 => .Double,
+        .Boolean => .Boolean,
+        _ => .ByteArray,
+    }
+}
+
+priv fn charge_scan(mut left: u64, bytes: u64) fails { Error } {
+    if bytes > left { fail .SizeLimit }
+    left -= bytes
+}
+
+priv fn scan_bitmap_bytes(rows: u64) -> u64 { (rows + 7) / 8 }
+
+priv fn fixed_output_bytes(field: arrow.Field, rows: u64) -> u64 {
+    let bits = scan_bitmap_bytes(rows)
+    let validity = if field.nullable { bits } else { 0 }
+    validity + (match field.data_type {
+        .Int64 | .Float64 => rows * 8,
+        .Boolean => bits,
+        _ => (rows + 1) * 4,
+    })
+}
+
+priv fn empty_column() -> ColumnOutput {
+    ColumnOutput { validity: std.bytes.Bytes.new(), values: std.bytes.Bytes.new(), offsets: std.bytes.Bytes.new() }
+}
+
+priv fn new_column(field: arrow.Field, rows: u64) -> ColumnOutput {
+    let out = empty_column()
+    if field.nullable { out.validity = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)) }
+    match field.data_type {
+        .Int64 | .Float64 => out.values = std.bytes.Bytes.with_capacity(rows * 8),
+        .Boolean => out.values = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)),
+        _ => {
+            out.offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+            out.offsets.push_u32_le(0)
+        },
+    }
+    out
+}
+
+priv fn check_dictionary_limits(hdr: PageHeader, dict: DictionaryPageHeader, field: arrow.Field, limits: ScanLimits) fails { Error } {
+    let count = dict.num_values.to_u64()
+    if count > limits.max_page_values || count > MAX_PAGE_VALUES { fail .SizeLimit }
+    let bytes = hdr.uncompressed_page_size.to_u64()
+    match field.data_type {
+        .Int64 | .Float64 => {
+            if bytes != count * 8 { fail .InvalidDictionary }
+            if bytes > limits.max_dictionary_bytes { fail .SizeLimit }
+        },
+        .Boolean => fail .InvalidDictionary,
+        _ => {
+            if bytes < count * 4 { fail .InvalidDictionary }
+            if bytes - count * 4 + (count + 1) * 8 > limits.max_dictionary_bytes { fail .SizeLimit }
+        },
+    }
+}
+
+priv fn validate_scan_dictionary(hdr: PageHeader, field: arrow.Field, count: u64, sc: QueryScratch) fails { Error } {
+    if field.data_type is .Utf8 | .Binary {
+        if sc.dict_str_data.len() + count * 4 != hdr.uncompressed_page_size.to_u64() {
+            fail .InvalidDictionary
+        }
+        if field.data_type is .Utf8 {
+            for i in 0..count {
+                validate_scan_text(sc.dict_str_data[sc.dict_str_off[i]..sc.dict_str_off[i + 1]])?
+            }
+        }
+    }
+}
+
+priv fn validate_scan_text(bytes: [u8]) fails { Error } {
+    std.bytes.validate_utf8(bytes) catch { _ => fail .InvalidPage }
+}
+
+priv fn set_scan_bit(mut bits: std.bytes.Bytes, i: u64) {
+    let byte = bits.slice_mut(i / 8, i / 8 + 1)
+    byte[0] |= 1u8 << (i % 8).to_u8()
+}
+
+priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails { Error } {
+    if bytes.len() > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
+    charge_scan(mut left, bytes.len())?
+    out.values.push_bytes(bytes)
+}
+
+priv fn append_page(
+    hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch,
+    mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let page = prepare_data_page(hdr, body, col.codec, col.field.nullable, mut sc)?
+    let payload = if page.in_page_buf {
+        sc.page_buf.view_of()[page.val_start..page.val_start + page.val_len]
+    } else {
+        body[page.val_start..page.val_start + page.val_len]
+    }
+    let dict = page.encoding is .PlainDictionary | .RleDictionary
+    let bool_rle = col.field.data_type is .Boolean && page.encoding == .Rle
+    if dict && page.non_null > 0 {
+        if out.dictionary_count.is_none() { fail .InvalidDictionary }
+        decode_dict_codes(payload, page.non_null, mut sc.codes)?
+    } else if bool_rle && (page.non_null > 0 || payload.len() > 0) {
+        if payload.len() < 4 { fail .Truncated }
+        if std.bytes.load_u32_le(payload, 0).to_u64() != payload.len() - 4 { fail .InvalidRle }
+        let used = decode_rle_u32(payload[4..], 1, page.non_null, mut sc.codes)?
+        if used != payload.len() - 4 { fail .InvalidRle }
+    } else if !dict && !bool_rle && page.encoding != .Plain {
+        fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+    }
+    append_page_values(payload, page, col.field, sc, mut out, mut left)?
+    out.saw_data = true
+}
+
+priv fn append_page_values(
+    payload: [u8], page: PreparedPage, field: arrow.Field, sc: QueryScratch,
+    mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let dict = page.encoding is .PlainDictionary | .RleDictionary
+    let boolean = field.data_type is .Boolean
+    let binary = field.data_type is .Binary | .Utf8
+    let plain = page.encoding == .Plain
+    if plain && !binary {
+        let n = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * 8 }
+        if payload.len() < n { fail .Truncated }
+        if payload.len() != n { fail .InvalidPage }
+    }
+    let value_index: u64 = 0
+    let position: u64 = 0
+    for i in 0..page.num_values {
+        let row = out.rows + i
+        if page.all_valid || bitset_test(sc.def_bits, i) {
+            if field.nullable { set_scan_bit(mut out.validity, row) }
+            let index = value_index
+            if dict {
+                index = sc.codes[value_index].to_u64()
+                if index >= (out.dictionary_count ?? 0) { fail .InvalidDictionary }
+            }
+            append_value(payload, field, sc, dict, plain, index, row, mut position, mut out, mut left)?
+            value_index += 1
+        } else {
+            out.nulls += 1
+            if !boolean && !binary { out.values.push_u64_le(0) }
+        }
+        if binary { out.offsets.push_u32_le(out.values.len().to_u32()) }
+    }
+    if plain && binary && position != payload.len() { fail .InvalidPage }
+    out.rows += page.num_values
+}
+
+priv fn append_value(
+    payload: [u8], field: arrow.Field, sc: QueryScratch, dict: bool, plain: bool,
+    index: u64, row: u64, mut position: u64, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    match field.data_type {
+        .Boolean => {
+            let on = if plain { ((payload[index / 8] >> (index % 8).to_u8()) & 1) != 0 } else {
+                let value = sc.codes[index]
+                if value > 1 { fail .InvalidRle }
+                value == 1
+            }
+            if on { set_scan_bit(mut out.values, row) }
+        },
+        .Int64 | .Float64 => {
+            if dict {
+                let bits = if field.data_type is .Int64 { sc.dict_i64[index].to_u64() }
+                    else { sc.dict_f64[index].to_bits() }
+                out.values.push_u64_le(bits)
+            } else {
+                out.values.push_bytes(payload[index * 8..index * 8 + 8])
+            }
+        },
+        _ => {
+            if dict {
+                copy_scan_bytes(mut out, mut left, sc.dict_str_data[sc.dict_str_off[index]..sc.dict_str_off[index + 1]])?
+            } else {
+                if payload.len() - position < 4 { fail .Truncated }
+                let len = std.bytes.load_u32_le(payload, position).to_u64()
+                position += 4
+                if len > payload.len() - position { fail .Truncated }
+                let bytes = payload[position..position + len]
+                if field.data_type is .Utf8 { validate_scan_text(bytes)? }
+                copy_scan_bytes(mut out, mut left, bytes)?
+                position += len
+            }
+        },
+    }
+}
+
+priv fn finish_column(move out: ColumnOutput, field: arrow.Field, rows: u64) -> arrow.Array fails { Error } {
+    if out.rows != rows { fail .InvalidPage }
+    let nulls = if out.nulls == 0 { arrow.NullBuffer.none(rows) } else {
+        let bits = arrow.Buffer.from_bytes(move out.validity)
+        arrow.NullBuffer.from_parts(move bits, 0, rows, out.nulls) catch { _ => fail .InvalidPage }
+    }
+    let values = arrow.Buffer.from_bytes(move out.values)
+    match field.data_type {
+        .Int64 | .Float64 => {
+            let array = arrow.PrimitiveArray.from_parts(field.data_type.clone(), move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Primitive(move array)
+        },
+        .Boolean => {
+            let array = arrow.BooleanArray.from_parts(move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Boolean(move array)
+        },
+        _ => {
+            let kind: arrow.BinaryKind = if field.data_type is .Utf8 { .Utf8 } else { .Binary }
+            let offsets = arrow.Buffer.from_bytes(move out.offsets)
+            let array = arrow.BinaryArray.from_parts(kind, move offsets, move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Binary(move array)
+        },
+    }
+}

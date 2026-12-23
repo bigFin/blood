@@ -1,0 +1,207 @@
+namespace parquet
+
+priv fn scan_fixture(file: [u8], limits: ScanLimits) -> arrow.RecordBatch fails { Error } {
+    let footer = fixture_footer(file)?
+    let meta = read_footer(file[..4], file[footer.offset..footer.offset + footer.length], footer)?
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    let source = RecordingSource { bytes: file, reads: [] }
+    scan_test_plan(move plan, limits, mut source)?
+}
+
+priv fn attach_annotation(file: [u8], fields: [u8]) -> std.bytes.Bytes fails { Error } {
+    let footer = fixture_footer(file)?
+    let c = ThriftCursor.new(footer.offset, footer.offset + footer.length)
+    let last: i16 = 0
+    let version = thrift_read_field_header(file, mut c, mut last)?
+    thrift_skip_field(file, mut c, version.wire_type, 1)?
+    let _ = thrift_read_field_header(file, mut c, mut last)?
+    let _ = thrift_read_list_header(file, mut c)?
+    let _ = decode_schema_element(file, mut c, 1)?
+    let _ = decode_schema_element(file, mut c, 1)?
+    let stop = c.pos - 1
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file[..stop])
+    out.push_bytes(fields)
+    out.push_bytes(file[stop..file.len() - 8])
+    out.push_u32_le((footer.length + fields.len()).to_u32())
+    out.push_str("PAR1")
+    out
+}
+
+priv fn plain_fixture(physical: i32, rows: i64, body: [u8]) -> std.bytes.Bytes {
+    build_minimal_parquet("x", physical, 0, 0, 0, rows, body, body.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+}
+
+test "positioned materialization copies nullable Int64 and preserves Float64 bits" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(2)
+    body.push_bytes([3, 5]) // three definition bits: valid, null, valid
+    body.push_u64_le((-71i64).to_u64())
+    body.push_u64_le(99)
+    let integers = build_minimal_parquet("x", 2, 1, 0, 0, 3, body, body.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let batch = scan_fixture(integers, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Int64
+    assert batch.schema().fields[0].nullable
+    let .Primitive(a) = batch.column(0) else { assert false; return }
+    assert a.i64_at(0) == -71
+    assert !a.is_valid(1)
+    assert a.i64_at(2) == 99
+    assert a.null_count() == 1
+
+    body.clear()
+    body.push_u64_le((-1.25f64).to_bits())
+    body.push_u64_le(0x8000_0000_0000_0000)
+    body.push_u64_le(0x7ff8_0000_0000_0042)
+    let doubles = plain_fixture(5, 3, body)
+    let batch = scan_fixture(doubles, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Float64
+    let .Primitive(a) = batch.column(0) else { assert false; return }
+    assert a.f64_at(0) == -1.25
+    assert a.f64_at(1).to_bits() == 0x8000_0000_0000_0000
+    assert a.f64_at(2).to_bits() == 0x7ff8_0000_0000_0042
+}
+
+test "positioned materialization decodes LSB-first and RLE Boolean values" {
+    let plain = plain_fixture(0, 10, [0x81, 0x02])
+    let batch = scan_fixture(plain, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Boolean
+    let .Boolean(a) = batch.column(0) else { assert false; return }
+    for i in 0..10u64 { assert a.value(i) == (i == 0 || i == 7 || i == 9) }
+
+    let rle = build_minimal_parquet("x", 0, 1, 0, 3, 5, [3, 27, 4, 0, 0, 0, 4, 1, 4, 0], 10,
+        true, 2, 1, false, [], 0, 0, false, 0, 0)
+    let batch = scan_fixture(rle, ScanLimits {})?
+    let .Boolean(a) = batch.column(0) else { assert false; return }
+    assert a.get(0) == .Some(true)
+    assert a.get(1) == .Some(true)
+    assert a.get(2).is_none()
+    assert a.get(3) == .Some(false)
+    assert a.get(4) == .Some(false)
+}
+
+test "positioned materialization accepts omitted compressed values on an all-null V2 page" {
+    let f = build_minimal_parquet("x", 6, 1, 1, 0, 3, [6, 0], 2, true, 2, 3, true, [], 0, 0, false, 0, 0)
+    let batch = scan_fixture(f, ScanLimits {})?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert a.len() == 3
+    assert a.null_count() == 3
+    assert a.data_bytes().is_empty()
+    assert a.offsets_bytes().len() == 16
+}
+
+test "positioned materialization distinguishes Binary from modern and legacy Utf8" {
+    let modern: [u8; 4] = [0x6c, 0x1c, 0, 0] // logicalType.STRING after field 4
+    let legacy: [u8; 2] = [0x25, 0] // converted_type UTF8 after field 4
+    let base = plain_fixture(6, 2, [2, 0, 0, 0, 0xc3, 0xa9, 0, 0, 0, 0])
+    let m = attach_annotation(base, modern)?
+    let l = attach_annotation(base, legacy)?
+    for file in [move m, move l] {
+        let batch = scan_fixture(file, ScanLimits {})?
+        assert batch.schema().fields[0].data_type == arrow.DataType.Utf8
+        let .Binary(a) = batch.column(0) else { assert false; return }
+        assert a.get_str(0)? == .Some("é")
+        assert a.get_str(1)? == .Some("")
+    }
+    let raw = plain_fixture(6, 1, [2, 0, 0, 0, 0xff, 0])
+    let batch = scan_fixture(raw, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Binary
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert std.slice.eq(a.bytes_at(0), [0xff, 0])
+    let invalid = attach_annotation(raw, modern)?
+    assert (try scan_fixture(invalid, ScanLimits {})) is .Err(Error.InvalidPage)
+}
+
+test "positioned materialization rejects annotations it cannot represent" {
+    let base = fixture_i64()
+    for tag in [5u8, 6u8, 8u8, 14u8] { // decimal, date, time, and unsigned 64
+        let fields: [u8; 2] = [0x25, tag * 2]
+        let file = attach_annotation(base, fields)?
+        assert (try scan_fixture(file, ScanLimits {})) is .Err(Error.UnsupportedSchema { .. })
+    }
+    let timestamp = attach_annotation(base, [0x6c, 0x8c, 0, 0])?
+    assert (try scan_fixture(timestamp, ScanLimits {})) is .Err(Error.UnsupportedSchema { .. })
+    let signed = attach_annotation(base, [0x6c, 0xac, 0x13, 64, 0x11, 0, 0])?
+    let batch = scan_fixture(signed, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Int64
+}
+
+test "positioned dictionary expansion charges each copy to the output budget" {
+    let base = build_minimal_parquet("x", 6, 0, 0, 8, 4, [1, 8, 0], 3, false, 0, 0, false,
+        [4, 0, 0, 0, 'r', 'u', 'n', 'e'], 1, 8, false, 0, 0)
+    let f = attach_annotation(base, [0x25, 0])?
+    let batch = scan_fixture(f, ScanLimits { max_output_bytes: 36, max_dictionary_bytes: 20 })?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert a.get_str(0)? == .Some("rune")
+    assert a.get_str(3)? == .Some("rune")
+    assert (try scan_fixture(f, ScanLimits { max_output_bytes: 35 })) is .Err(Error.SizeLimit)
+    assert (try scan_fixture(f, ScanLimits { max_dictionary_bytes: 19 })) is .Err(Error.SizeLimit)
+    assert (try scan_fixture(f, ScanLimits { max_pages: 1 })) is .Err(Error.SizeLimit)
+    assert (try scan_fixture(f, ScanLimits { max_page_values: 3 })) is .Err(Error.SizeLimit)
+}
+
+test "positioned materialization rejects invalid dictionary entries and codes" {
+    let invalid_utf8 = build_minimal_parquet("x", 6, 0, 0, 8, 1, [1, 2, 0], 3, false, 0, 0, false,
+        [1, 0, 0, 0, 0xff], 1, 5, false, 0, 0)
+    let f = attach_annotation(invalid_utf8, [0x25, 0])?
+    assert (try scan_fixture(f, ScanLimits {})) is .Err(Error.InvalidPage)
+    let dict = std.bytes.Bytes.new()
+    dict.push_u64_le(7)
+    let bad_code = build_minimal_parquet("x", 2, 0, 0, 8, 1, [1, 2, 1], 3, false, 0, 0, false, dict, 1, 8, false, 0, 0)
+    assert (try scan_fixture(bad_code, ScanLimits {})) is .Err(Error.InvalidDictionary)
+    let good_code = build_minimal_parquet("x", 2, 0, 0, 8, 1, [0], 1, false, 0, 0, false, dict, 1, 8, false, 0, 0)
+    let batch = scan_fixture(good_code, ScanLimits {})?
+    let .Primitive(a) = batch.column(0) else { assert false; return }
+    assert a.i64_at(0) == 7
+}
+
+test "positioned materialization uses all four page codecs" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(42)
+    let snappy = std.bytes.Bytes.new()
+    snappy.push_bytes([8, 28]) // decoded length, then an eight-byte literal
+    snappy.push_bytes(raw)
+    let gzip = std.compress.gzip.compress(raw)
+    let zstd = std.bytes.Bytes.new()
+    zstd.push_bytes([0x28, 0xb5, 0x2f, 0xfd, 0x20, 8, 0x41, 0, 0]) // single raw block
+    zstd.push_bytes(raw)
+    for codec in [0i32, 1i32, 2i32, 6i32] {
+        let payload: [u8] = if codec == 1 { snappy.view_of() }
+            else if codec == 2 { gzip.view_of() }
+            else if codec == 6 { zstd.view_of() }
+            else { raw.view_of() }
+        let file = build_minimal_parquet("x", 2, 0, codec, 0, 1, payload, 8, false, 0, 0, false, [], 0, 0, false, 0, 0)
+        let batch = scan_fixture(file, ScanLimits {})?
+        let .Primitive(a) = batch.column(0) else { assert false; return }
+        assert a.i64_at(0) == 42
+    }
+}
+test "positioned materialization joins nullable pages within a column" {
+    // First page: three rows, including one null. Second page: six all-null rows.
+    let first = build_minimal_parquet("x", 0, 1, 0, 0, 3, [2, 0, 0, 0, 3, 5, 1], 7,
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let second = build_minimal_parquet("x", 0, 1, 0, 0, 6, [12, 0], 2,
+        true, 2, 6, false, [], 0, 0, false, 0, 0)
+    let f = fixture_footer(first)?
+    let s = fixture_footer(second)?
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(first.view_of()[..f.offset])
+    data.push_bytes(second.view_of()[4..s.offset])
+    let footer = ByteRange { offset: data.len(), length: f.length }
+    let meta = read_metadata_slice(first)?
+    meta.num_rows = 9
+    meta.row_groups[0].num_rows = 9
+    let .Some(chunk) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+    let update = chunk.clone()
+    update.num_values = 9
+    update.total_compressed_size = (data.len() - 4).to_i64()
+    meta.row_groups[0].columns[0].meta_data = .Some(move update)
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    let source = RecordingSource { bytes: data.view_of(), reads: [] }
+    let b = scan_test_plan(move plan, ScanLimits {}, mut source)?
+    let .Boolean(a) = b.column(0) else { assert false; return }
+    assert a.len() == 9
+    assert a.null_count() == 7
+    assert a.get(0) == .Some(true)
+    assert a.get(2) == .Some(false)
+    assert a.get(8).is_none()
+}

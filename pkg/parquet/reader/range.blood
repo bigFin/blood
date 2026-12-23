@@ -1,0 +1,301 @@
+/// Positioned Parquet scans request only bytes from the planned chunks.
+namespace parquet
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Limits for one row group. Byte budgets describe logical buffer sizes, not allocator overhead.
+@derive(Copy)
+pub struct ScanLimits {
+    pub max_rows: u64 = 1_048_576,
+    pub max_columns: u64 = 1024,
+    pub max_pages: u64 = 65_536,
+    pub max_header_bytes: u64 = 65_536,
+    pub max_page_bytes: u64 = 16_777_216,
+    pub max_page_values: u64 = 1_048_576,
+    pub max_dictionary_bytes: u64 = 16_777_216,
+    pub max_output_bytes: u64 = 268_435_456,
+}
+
+priv struct PlannedColumn {
+    priv span: ByteRange,
+    priv codec: CompressionCodec,
+    priv data_offset: i64,
+    priv dictionary_offset: Option<i64>,
+    priv field: arrow.Field,
+}
+
+pub struct RowGroupPlan {
+    priv rows: u64,
+    priv columns: Vec<PlannedColumn>,
+}
+
+priv struct PendingPage {
+    priv header: PageHeader,
+    priv body: ByteRange,
+}
+
+pub struct RowGroupReader {
+    priv plan: RowGroupPlan,
+    priv limits: ScanLimits,
+    priv column: u64,
+    priv position: u64,
+    priv prefix: u64,
+    priv pending: Option<PendingPage>,
+    priv pages: u64,
+    priv failed: bool,
+    priv output_left: u64,
+    priv current: ColumnOutput,
+    priv scratch: QueryScratch,
+    priv arrays: Vec<arrow.Array>,
+}
+
+/// Locate the footer from the final eight bytes of the same object version.
+pub fn footer_range(file_size: u64, trailer: [u8]) -> ByteRange fails { Error } {
+    if trailer.len() > 8 { fail .InvalidFooterLength }
+    let length = parse_footer_len(trailer, file_size)?
+    ByteRange { offset: file_size - 8 - length, length }
+}
+
+priv fn validate_footer_range(range: ByteRange) fails { Error } {
+    if range.offset < 4 || range.length == 0 || range.length > MAX_FOOTER_BYTES ||
+        range.length + 8 > std.u64.MAX - range.offset {
+        fail .InvalidFooterLength
+    }
+}
+
+/// Parse the exact footer range returned by `footer_range` and validate the file magic.
+pub fn read_footer(header: [u8], footer: [u8], expected: ByteRange) -> FileMetaData fails { Error } {
+    if header.len() < 4 { fail .Truncated }
+    if header.len() != 4 || !has_parquet_magic(header, 0) { fail .InvalidMagic }
+    validate_footer_range(expected)?
+    if footer.len() < expected.length { fail .Truncated }
+    if footer.len() != expected.length { fail .InvalidFooterLength }
+    parse_file_metadata(footer)?
+}
+
+priv fn positioned_span(chunk: ColumnChunk, limit: u64) -> ByteRange fails { Error } {
+    if chunk.file_path.is_some() {
+        fail .UnsupportedSchema { msg: "external column chunks are not supported" }
+    }
+    let .Some(cm) = chunk.meta_data else { fail .InvalidPage }
+    let (offset, length) = column_chunk_span(cm, limit)?
+    let end = offset + length
+    if cm.num_values < 0 || cm.data_page_offset < 0 { fail .InvalidPage }
+    if length == 0 && cm.num_values == 0 && (cm.dictionary_page_offset ?? 0) == 0 {
+        return ByteRange { offset, length }
+    }
+    if cm.num_values > 0 || cm.data_page_offset > 0 {
+        if cm.data_page_offset.to_u64() >= end { fail .InvalidPage }
+    }
+    if cm.dictionary_page_offset is .Some(d) {
+        if d > 0 && (d.to_u64() >= end || (cm.data_page_offset > 0 && d >= cm.data_page_offset)) {
+            fail .InvalidPage
+        }
+    }
+    ByteRange { offset, length }
+}
+
+priv fn overlaps(range: ByteRange, sorted: [ByteRange]) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if sorted[mid].offset + sorted[mid].length <= range.offset { low = mid + 1 }
+        else { high = mid }
+    }
+    low < sorted.len() && sorted[low].offset < range.offset + range.length
+}
+
+priv fn check_chunk_overlaps(meta: FileMetaData, footer_start: u64, group: u64, mut spans: Vec<ByteRange>) fails { Error } {
+    spans.sort_by { a, b => a.offset.cmp(b.offset) }
+    let last_end: u64 = 4
+    for span in spans {
+        if span.offset < last_end { fail .InvalidPage }
+        last_end = span.offset + span.length
+    }
+    if spans.is_empty() { return }
+    for i in 0..meta.row_groups.len() {
+        if i == group { continue }
+        for chunk in meta.row_groups[i].columns {
+            let span = positioned_span(chunk, footer_start)?
+            if span.length > 0 && overlaps(span, spans.view_of()) { fail .InvalidPage }
+        }
+    }
+}
+
+/// Plan a flat row group in caller projection order. Prune groups before planning them.
+pub fn plan_row_group(meta: FileMetaData, footer: ByteRange, group: u64, columns: [u64]) -> RowGroupPlan fails { Error } {
+    validate_footer_range(footer)?
+    if group >= meta.row_groups.len() { fail .InvalidQuery { msg: "row group index out of bounds" } }
+    let rg = meta.row_groups[group]
+    if rg.num_rows < 0 || rg.columns.len() != meta.leaves.len() { fail .InvalidPage }
+    let rows = rg.num_rows.to_u64()
+    if rows > MAX_RG_ROWS || columns.len() > MAX_SCHEMA_ELEMENTS { fail .SizeLimit }
+    let spans: Vec<ByteRange> = []
+    let nonempty: Vec<ByteRange> = []
+    for chunk in rg.columns {
+        let span = positioned_span(chunk, footer.offset)?
+        spans.push(span)
+        if span.length > 0 { nonempty.push(span) }
+    }
+    check_chunk_overlaps(meta, footer.offset, group, mut nonempty)?
+    let planned: Vec<PlannedColumn> = Vec.with_capacity(columns.len())
+    let seen: Set<u64> = Set.new()
+    for index in columns {
+        check_col_index(meta, index)?
+        if !seen.insert(index) { fail .InvalidQuery { msg: "duplicate projection index" } }
+        let leaf = meta.leaves[index]
+        let .Some(cm) = rg.columns[index].meta_data else { fail .InvalidPage }
+        if cm.num_values != rg.num_rows || cm.phys_type != leaf.phys_type ||
+            cm.path_in_schema.len() != 1 || cm.path_in_schema[0] != leaf.name {
+            fail .InvalidPage
+        }
+        let field = arrow.Field.new(leaf.name, scan_type(leaf)?, leaf.repetition == .Optional)
+        planned.push(PlannedColumn {
+            span: spans[index], codec: cm.codec, data_offset: cm.data_page_offset,
+            dictionary_offset: cm.dictionary_page_offset, field: move field,
+        })
+    }
+    RowGroupPlan { rows, columns: move planned }
+}
+
+pub fn RowGroupReader.new(move plan: RowGroupPlan, limits: ScanLimits) -> RowGroupReader fails { Error } {
+    if plan.rows > limits.max_rows || plan.columns.len() > limits.max_columns { fail .SizeLimit }
+    let output_left = limits.max_output_bytes
+    for col in plan.columns {
+        charge_scan(mut output_left, fixed_output_bytes(col.field, plan.rows))?
+        if col.span.length > 0 && (limits.max_header_bytes == 0 || limits.max_pages == 0) { fail .SizeLimit }
+    }
+    let r = RowGroupReader {
+        column: 0, position: 0, prefix: 0, pending: .None, pages: 0, failed: false,
+        output_left, current: empty_column(), scratch: QueryScratch.new(),
+        arrays: Vec.with_capacity(plan.columns.len()), plan: move plan, limits,
+    }
+    start_columns(mut r)?
+    r
+}
+
+/// Return the outstanding request without mutating the reader. The source must keep all reads
+/// on the same object version, including retries with a larger header prefix.
+pub fn RowGroupReader.next_range(r: RowGroupReader) -> Option<ByteRange> {
+    if r.failed || r.column == r.plan.columns.len() { return .None }
+    if r.pending is .Some(p) { return .Some(p.body) }
+    .Some(ByteRange { offset: r.position, length: r.prefix })
+}
+
+priv fn prefix_limit(r: RowGroupReader) -> u64 {
+    let span = r.plan.columns[r.column].span
+    std.num.min(span.offset + span.length - r.position, std.num.min(r.limits.max_header_bytes, 1_048_576))
+}
+
+priv fn start_columns(mut r: RowGroupReader) fails { Error } {
+    while r.column < r.plan.columns.len() {
+        let col = r.plan.columns[r.column]
+        r.current = new_column(col.field, r.plan.rows)
+        if col.span.length > 0 {
+            r.position = col.span.offset
+            r.prefix = std.num.min(16, prefix_limit(r))
+            return
+        }
+        let output = std.mem.replace(mut r.current, empty_column())
+        r.arrays.push(finish_column(move output, col.field, r.plan.rows)?)
+        r.column += 1
+    }
+}
+
+priv fn accept_page(mut r: RowGroupReader, page: PendingPage, body: [u8]) fails { Error } {
+    let col = r.plan.columns[r.column]
+    if page.header.page_type == .DictionaryPage {
+        let count = load_dictionary_page(page.header, body, col.codec, scan_physical(col.field), mut r.scratch)?
+        validate_scan_dictionary(page.header, col.field, count, r.scratch)?
+        r.current.dictionary_count = .Some(count)
+    } else if page.header.page_type != .IndexPage {
+        append_page(page.header, body, col, mut r.scratch, mut r.current, mut r.output_left)?
+    }
+    r.position = page.body.offset + page.body.length
+    if r.position == col.span.offset + col.span.length {
+        let output = std.mem.replace(mut r.current, empty_column())
+        r.arrays.push(finish_column(move output, col.field, r.plan.rows)?)
+        r.column += 1
+        start_columns(mut r)?
+    } else {
+        r.prefix = std.num.min(16, prefix_limit(r))
+    }
+    if r.column < r.plan.columns.len() && r.pages >= r.limits.max_pages { fail .SizeLimit }
+}
+
+priv fn check_page(r: RowGroupReader, hdr: PageHeader) fails { Error } {
+    if hdr.uncompressed_page_size.to_u64() > r.limits.max_page_bytes ||
+        hdr.compressed_page_size.to_u64() > r.limits.max_page_bytes {
+        fail .SizeLimit
+    }
+    let col = r.plan.columns[r.column]
+    let dictionary_offset = col.dictionary_offset ?? 0
+    let at_dictionary = dictionary_offset > 0 && dictionary_offset.to_u64() == r.position
+    if at_dictionary != (hdr.page_type == .DictionaryPage) { fail .InvalidDictionary }
+    if hdr.page_type == .DictionaryPage {
+        let .Some(d) = hdr.dictionary else { fail .InvalidDictionary }
+        if r.current.dictionary_count.is_some() ||
+            hdr.data_v1.is_some() || hdr.data_v2.is_some() { fail .InvalidDictionary }
+        check_dictionary_limits(hdr, d, col.field, r.limits)?
+    } else if hdr.page_type == .IndexPage {
+        if hdr.data_v1.is_some() || hdr.data_v2.is_some() || hdr.dictionary.is_some() { fail .InvalidPage }
+    } else {
+        let n = data_page_num_values(hdr)?
+        if n > r.limits.max_page_values || n > MAX_PAGE_VALUES { fail .SizeLimit }
+        if n > r.plan.rows - r.current.rows || hdr.dictionary.is_some() ||
+            (hdr.data_v1.is_some() && hdr.data_v2.is_some()) { fail .InvalidPage }
+        if !r.current.saw_data && col.data_offset.to_u64() != r.position { fail .InvalidPage }
+    }
+}
+
+/// Push exactly the requested range. A wrong range or length can be retried; invalid file bytes
+/// or a scan limit failure invalidate this reader, and `finish` will not expose a partial batch.
+pub fn RowGroupReader.push_range(mut r: RowGroupReader, range: ByteRange, bytes: [u8]) fails { Error } {
+    let .Some(expected) = r.next_range() else { fail .InvalidQuery { msg: "no outstanding range" } }
+    if range != expected { fail .InvalidQuery { msg: "range does not match outstanding request" } }
+    if bytes.len() < range.length { fail .Truncated }
+    if bytes.len() != range.length { fail .InvalidQuery { msg: "range length does not match bytes" } }
+    errdefer r.failed = true
+    let pending = std.mem.take(mut r.pending)
+    if move pending is .Some(p) {
+        accept_page(mut r, p, bytes)?
+        return
+    }
+    let (header, used) = parse_page_header_prefix(bytes, 0) catch {
+        Error.Truncated => {
+            let cap = prefix_limit(r)
+            if r.prefix == cap {
+                let span = r.plan.columns[r.column].span
+                if r.prefix == span.offset + span.length - r.position { fail .Truncated }
+                fail .SizeLimit
+            }
+            r.prefix = std.num.min(cap, r.prefix * 2)
+            return
+        },
+        e => fail e,
+    }
+    check_page(r, header)?
+    let span = r.plan.columns[r.column].span
+    let body = ByteRange { offset: r.position + used, length: header.compressed_page_size.to_u64() }
+    let _ = page_end(header, body.offset, span.offset + span.length)?
+    r.pages += 1
+    let page = PendingPage { header: move header, body }
+    if body.length <= bytes.len() - used {
+        accept_page(mut r, page, bytes[used..used + body.length])?
+    } else {
+        r.pending = .Some(move page)
+    }
+}
+
+pub fn RowGroupReader.finish(move r: RowGroupReader) -> arrow.RecordBatch fails { Error } {
+    if r.failed || r.column != r.plan.columns.len() { fail .InvalidPage }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(r.plan.columns.len())
+    for col in move r.plan.columns { fields.push(move col.field) }
+    let schema = arrow.Schema.new(move fields)
+    arrow.RecordBatch.with_row_count(move schema, move r.arrays, r.plan.rows) catch { _ => fail .InvalidPage }
+}
