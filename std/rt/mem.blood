@@ -214,8 +214,12 @@ pub const ROOT_COMPTIME_SEC_STATE: u64 = 232u64;
 pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
 pub const ROOT_COMPTIME_SEC_LO: u64 = 240u64;
 pub const ROOT_COMPTIME_SEC_HI: u64 = 248u64;
-/// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`).
+/// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
+/// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_HOT_TBL_STATE: u64 = 256u64;
+/// Cached Linux `pidfd_open` availability (`u32`, high half of [[ROOT_HOT_TBL_STATE]],
+/// `std/rt/libc.blood`): `0` unset, `1` probeable, `2` unavailable (Bionic or `ENOSYS`/`EPERM`).
+priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;

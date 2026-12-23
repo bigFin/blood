@@ -1,31 +1,61 @@
 /// Linux `epoll` and Darwin `kqueue` readiness helpers and cancellable wait slicing.
 namespace std.sys;
 
+/// Whether `errno` from a raw Linux `syscall(2)` means the kernel or seccomp filter refuses it
+/// (`ENOSYS` on older kernels, `EPERM` under restricted seccomp allowlists).
+priv fn std.is_linux_syscall_unsupported(errno: i32) -> bool {
+    errno == std.os.ENOSYS || errno == std.os.EPERM
+}
+
 /// Whether `errno` from `SYS_epoll_pwait2` means the kernel or seccomp filter does not allow it
 /// (`ENOSYS` on Linux < 5.11, `EPERM` under legacy seccomp allowlists) and `wait` should fall
 /// back to `epoll_wait`.
 pub fn std.sys.is_pwait2_unsupported(errno: i32) -> bool {
-    errno == std.os.ENOSYS || errno == std.os.EPERM
+    std.is_linux_syscall_unsupported(errno)
 }
 
-/// How a new Linux queue waits, from the process's global symbol scope (`global_lookup`) and
-/// Bionic's own `libc.so` (`libc_lookup`, `.None` when `libc.so` is not loaded).
+/// Whether a Linux syscall whose Bionic wrapper is `symbol` may be probed directly from the
+/// process's global symbol scope (`global_lookup`) and Bionic's own `libc.so` (`libc_lookup`,
+/// `.None` when `libc.so` is not loaded).
 ///
-/// Android's app seccomp filter kills the process on a syscall its release does not list, so
-/// `epoll_pwait2` cannot be probed there. Bionic exports the wrapper from the release that lists
-/// the call (API 35). Checking `epoll_pwait2` inside `libc.so` (and its `DT_NEEDED` tree) prevents an app or dependency
-/// interposed wrapper in the global scope from sending older Bionic into raw `SYS_epoll_pwait2`.
-/// When Bionic is detected and `libc.so` cannot be opened, this fails safe to `WaitMs`.
+/// Android's app seccomp filter kills the process on a syscall its release does not list, so raw
+/// syscalls cannot be probed there. Checking `symbol` inside `libc.so` (and its `DT_NEEDED` tree)
+/// prevents an interposed wrapper in the global scope from sending older Bionic into a raw
+/// `syscall(2)`. When Bionic is detected and `libc.so` cannot be opened, this fails safe to
+/// `false`. Non-Bionic Linux (glibc/musl) skips `libc_lookup` and returns `true`.
+priv fn std.linux_syscall_probeable(
+    symbol: str,
+    global_lookup: str -> u64,
+    libc_lookup: str -> Option<u64>,
+) -> bool {
+    if global_lookup("android_set_abort_message") == 0 {
+        return true
+    }
+    match libc_lookup(symbol) {
+        .Some(addr) => addr != 0,
+        .None => false,
+    }
+}
+
+/// [[std.linux_syscall_probeable]] wired to live Linux global and `libc.so` dynamic symbol lookup.
+priv fn std.linux_syscall_probeable_live(symbol: str) -> bool {
+    std.linux_syscall_probeable(
+        symbol,
+        { name => linux_symbol(name) },
+        { name => linux_lib_symbol("libc.so", name) },
+    )
+}
+
+/// How a new Linux queue waits, from `global_lookup` and Bionic's own `libc.so` (`libc_lookup`).
+/// Bionic exports `epoll_pwait2` from API 35, matching the seccomp allowlist.
 priv fn linux_wait_mode(
     global_lookup: str -> u64,
     libc_lookup: str -> Option<u64>,
 ) -> std.sys.LinuxWaitMode {
-    if global_lookup("android_set_abort_message") == 0 {
-        return .Pwait2
-    }
-    match libc_lookup("epoll_pwait2") {
-        .Some(addr) if addr != 0 => .Pwait2,
-        _ => .WaitMs,
+    if std.linux_syscall_probeable("epoll_pwait2", global_lookup, libc_lookup) {
+        .Pwait2
+    } else {
+        .WaitMs
     }
 }
 
@@ -154,6 +184,11 @@ priv fn darwin_kevent_one(kq: i32, change: std.os.Kevent64) -> i32 needs { std.o
     } catch {
         std.os.Errno { code } => code,
     }
+}
+
+/// [[darwin_kevent_one]] for `namespace std` callers (`exit_wait.blood`).
+priv fn std.darwin_kevent_one(kq: i32, change: std.os.Kevent64) -> i32 needs { std.os.KqueueSys } {
+    std.sys.darwin_kevent_one(kq, change)
 }
 
 /// Registers the persistent edge-cleared `EVFILT_USER` wake knote on Darwin `kq`.
@@ -327,24 +362,20 @@ priv fn poll_open_raw() -> i32 fails { std.sys.IoError } {
 /// queue a `posix_spawn` child would otherwise keep open past its own actions is marked here.
 /// Retries `EINTR` on `fcntl` and closes `raw` on any other failure so `kqueue()` never leaks.
 priv fn keep_out_of_child(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
-    if std.os.target() is .Windows { return raw };
-    if std.os.target() is .Wasm { return raw };
-    loop {
-        let got: std.os.Attempt<()> = try {
-            std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?;
-            std.os.Attempt.Done { value: () }
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        };
-        match got {
-            std.os.Attempt.Done { .. } => break raw,
-            std.os.Attempt.Again => continue,
-            std.os.Attempt.Err { code } => {
-                std.os.close_quiet(move std.os.from_raw(raw));
-                fail std.os.Errno { code }
-            },
-        }
+    try {
+        std.sys.close_on_exec(raw)?
+        raw
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move std.os.from_raw(raw))
+            fail std.os.Errno { code }
+        },
     }
+}
+
+/// [[keep_out_of_child]] for `namespace std` callers (`exit_wait.blood`).
+priv fn std.keep_out_of_child(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.keep_out_of_child(raw)?
 }
 
 /// `epoll_ctl` `op` on `fd`, as `0` or the errno it failed with.

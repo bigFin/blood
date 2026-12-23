@@ -276,17 +276,17 @@ priv fn io_wait_within_posix(
             if exit_waiter is .Unopened {
                 let child_pid: i32 = match child.phase {
                     std.sys.ChildPhase.Spawned { pid } => pid.value,
-                    std.sys.ChildPhase.Reaped { .. } | std.sys.ChildPhase.Built => -1i32,
+                    std.sys.ChildPhase.Reaped { .. } | std.sys.ChildPhase.Built => -1,
                 }
                 match proc_exit_waiter_open(child_pid) {
-                    .ProbeFirst { waiter: opened } => {
+                    .ProbeFirst(opened) => {
                         exit_waiter = opened
                         if io_try_wait_posix(mut child)? is .Some(value) {
                             break .Some(value)
                         }
                         continue
                     },
-                    .Ready { waiter: opened } => {
+                    .Ready(opened) => {
                         exit_waiter = opened
                     },
                 }

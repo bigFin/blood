@@ -3842,18 +3842,279 @@ test "RawCommand.env applies Some, empty, and None in run_bytes_batch and run_ra
     }
 }
 
-test "Process.run with timeout_ns wakes promptly on fast exit, handles zero timeout, and enforces expiry" {
+test "proc_exit_waiter gates Linux pidfd_open on Bionic libc.so and latches ENOSYS and EPERM" {
+    // Older Bionic without pidfd_open anywhere -> false.
+    assert !linux_pidfd_probeable(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { _ => .Some(0) },
+    )
+    // Older Bionic with an interposed global pidfd_open wrapper, absent from libc.so -> false.
+    assert !linux_pidfd_probeable(
+        { _ => 1 },
+        { _ => .Some(0) },
+    )
+    // Bionic detected, but libc.so could not be opened -> fail safe to false.
+    assert !linux_pidfd_probeable(
+        { _ => 1 },
+        { _ => .None },
+    )
+    // Bionic exporting pidfd_open from libc.so itself -> true.
+    assert linux_pidfd_probeable(
+        { name => if name == "android_set_abort_message" { 1 } else { 0 } },
+        { name => if name == "pidfd_open" { .Some(1) } else { .Some(0) } },
+    )
+    // Non-Bionic Linux (glibc/musl): skips libc.so lookup and probes the kernel.
+    let libc_probes: u64 = 0
+    assert linux_pidfd_probeable(
+        { name => if name == "pidfd_open" { 1 } else { 0 } },
+        { _ => libc_probes += 1; .None },
+    )
+    assert linux_pidfd_probeable(
+        { _ => 0 },
+        { _ => libc_probes += 1; .None },
+    )
+    assert libc_probes == 0
+
+    // Gate off: never invokes raw pidfd_open.
+    let calls: u64 = 0
+    let gated = proc_exit_open_linux_with(
+        42,
+        false,
+        { _ => calls += 1; .Ok(9) },
+        { => assert false },
+    )
+    assert gated is .Ready(.Fallback(_))
+    assert calls == 0
+
+    // ENOSYS and EPERM both latch the one-shot state so subsequent opens skip the syscall.
+    for err in [std.os.ENOSYS, std.os.EPERM] {
+        let enabled = true
+        let tries: u64 = 0
+        let first = proc_exit_open_linux_with(
+            42,
+            enabled,
+            { _ => tries += 1; .Err(err) },
+            { => enabled = false },
+        )
+        let second = proc_exit_open_linux_with(
+            42,
+            enabled,
+            { _ => tries += 1; .Ok(12) },
+            { => assert false },
+        )
+        assert !enabled && tries == 1
+        assert first is .Ready(.Fallback(_))
+        assert second is .Ready(.Fallback(_))
+    }
+
+    // Transient errors (e.g. EMFILE) fall back without latching.
+    let disabled = false
+    let transient = proc_exit_open_linux_with(
+        42,
+        true,
+        { _ => .Err(std.os.EMFILE) },
+        { => disabled = true },
+    )
+    assert !disabled && (transient is .Ready(.Fallback(_)))
+
+    // ESRCH requests an immediate WNOHANG re-probe without latching.
+    let esrch = proc_exit_open_linux_with(
+        42,
+        true,
+        { _ => .Err(std.os.ESRCH) },
+        { => disabled = true },
+    )
+    assert !disabled && (esrch is .ProbeFirst(.Fallback(_)))
+
+    // EINTR retries until pidfd_open succeeds.
+    let attempt: u64 = 0
+    let retried = proc_exit_open_linux_with(
+        42,
+        true,
+        { _ => attempt += 1; if attempt == 1 { .Err(std.os.EINTR) } else { .Ok(77) } },
+        { => assert false },
+    )
+    assert attempt == 2
+    assert retried is .ProbeFirst(.Pidfd(fd)) && fd == 77
+
+    if !std.os.linux() {
+        assert !linux_pidfd_allowed()
+    }
+}
+
+test "proc_exit_waiter uses kernel FD_CLOEXEC waiter, handles ESRCH/zombie, and leaks no fds" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let lowest_before: i32 = provide { std.os.Libc } { probe_lowest_open_fd()? }
+    let fds_before: u64 = if std.os.linux() {
+        provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.list("/proc/self/fd")?.len() }
+    } else {
+        0
+    }
+
+    // 1. Live child -> kernel waiter with FD_CLOEXEC; timeout keeps it; zombie -> ProbeFirst;
+    //    wakeup closes fd and transitions to Fallback.
+    provide { std.sys.SystemProcess, std.sys.ProcSys, std.os.Libc } {
+        let child = std.sys.spawn_io(
+            sh("IFS= read -r _ || true; exit 7"),
+            std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        let pid = child.pid().to_i32()
+        let waiter: ProcExitWaitState = .Unopened
+        defer proc_exit_waiter_close(mut waiter)
+        let check_err: Option<std.sys.IoError> = try {
+            let opened = proc_exit_waiter_open(pid)
+            let saw_kernel = if std.os.target() is .MacOs {
+                match opened {
+                    .ProbeFirst(.Kqueue(fd)) => {
+                        waiter = .Kqueue(fd)
+                        let flags = try { std.os.Libc.fcntl(fd, TEST_F_GETFD, 0)? } catch {
+                            std.os.Errno { code } => fail std.sys.io_of(code, "fcntl"),
+                        }
+                        assert (flags & std.os.FD_CLOEXEC) != 0
+                        true
+                    },
+                    .ProbeFirst(w) | .Ready(w) => {
+                        waiter = w
+                        assert false
+                        false
+                    },
+                }
+            } else {
+                match opened {
+                    .ProbeFirst(.Pidfd(fd)) => {
+                        waiter = .Pidfd(fd)
+                        let flags = try { std.os.Libc.fcntl(fd, TEST_F_GETFD, 0)? } catch {
+                            std.os.Errno { code } => fail std.sys.io_of(code, "fcntl"),
+                        }
+                        assert (flags & std.os.FD_CLOEXEC) != 0
+                        true
+                    },
+                    .ProbeFirst(w) | .Ready(w) => {
+                        waiter = w
+                        assert !linux_pidfd_allowed()
+                        false
+                    },
+                }
+            }
+            // Brief timeout while child is still alive preserves the kernel waiter.
+            proc_exit_waiter_step(mut waiter, 2_000_000)
+            if saw_kernel {
+                assert waiter is .Kqueue(_) | .Pidfd(_)
+            }
+            // Release child and wait with WNOWAIT so it is guaranteed to be a zombie.
+            child.close_stdin()
+            let want = std.sys.WaitIdInfo { pid, exit: std.sys.Exit.Code { code: 7 } }
+            assert std.sys.wait_no_reap(std.sys.P_PID, pid, false)? == .Some(want)
+            let z_open = proc_exit_waiter_open(pid)
+            let z_waiter: ProcExitWaitState = match z_open {
+                .ProbeFirst(zw) => zw,
+                .Ready(zw) => zw,
+            }
+            defer proc_exit_waiter_close(mut z_waiter)
+            if saw_kernel {
+                assert z_open is .ProbeFirst(_)
+            }
+            // Ready wakeup on the exited child closes the kernel descriptor into Fallback.
+            proc_exit_waiter_step(mut waiter, 2_000_000_000)
+            if saw_kernel {
+                assert waiter is .Fallback(_)
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if check_err is .Some(err) {
+            child.abort()
+            fail err
+        }
+        assert child.close_exit()? == std.sys.Exit.Code { code: 7 }
+
+        // 2. Non-existent pid (ESRCH) returns ProbeFirst(Fallback) when kernel waiter is enabled.
+        let missing = proc_exit_waiter_open(std.i32.MAX)
+        let m_waiter: ProcExitWaitState = match missing {
+            .ProbeFirst(mw) | .Ready(mw) => mw,
+        }
+        defer proc_exit_waiter_close(mut m_waiter)
+        if std.os.target() is .MacOs || linux_pidfd_allowed() {
+            assert missing is .ProbeFirst(.Fallback(_))
+        } else {
+            assert missing is .Ready(.Fallback(_))
+        }
+        assert m_waiter is .Fallback(_)
+
+        // 3. IoChild.wait_within with closed stdout/stderr streams uses exit waiter cleanly.
+        let io_cmd = sh("printf 'ok\\n'; exec 1>&- 2>&-; IFS= read -r _ || true; exit 13")
+        let io_child = std.sys.spawn_io(
+            io_cmd,
+            std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        let io_res: Option<std.sys.IoError> = try {
+            while io_child.read_stdout_some(mut out_buf)? > 0 {}
+            while io_child.read_stderr_some(mut err_buf)? > 0 {}
+            assert out_buf.view_of().eq(b"ok\n")
+            assert err_buf.view_of().len() == 0
+            assert io_child.wait_within(0)? is .None
+            assert io_child.wait_within(5_000_000)? is .None
+            io_child.close_stdin()
+            let done = io_child.wait_within(5_000_000_000)?
+            assert done == .Some(std.sys.Exit.Code { code: 13 })
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if io_res is .Some(err) {
+            io_child.abort()
+            fail err
+        }
+        assert io_child.close_exit()? == std.sys.Exit.Code { code: 13 }
+
+        // 4. Repeated timed waits leak zero file descriptors.
+        for _ in 0..8 {
+            let cmd = std.sys.command("true")
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            cmd.timeout_ns = 2_000_000_000
+            let out = std.sys.Process.run(cmd)?
+            assert out.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+
+    let lowest_after: i32 = provide { std.os.Libc } { probe_lowest_open_fd()? }
+    assert lowest_after == lowest_before
+    if std.os.linux() {
+        let fds_after = provide { std.sys.FsSys, std.sys.SystemFs } {
+            std.sys.Fs.list("/proc/self/fd")?.len()
+        }
+        assert fds_after == fds_before
+    }
+}
+
+test "Process.run with timeout_ns wakes promptly on fast exit, zero timeout, and expiry" {
     if std.os.target() is .Windows | .Wasm { return }
 
-    // Unit-check waiter edge cases: invalid pid falls back cleanly, zero step is a no-op, close resets.
+    // Unit-check waiter edge cases: invalid pid falls back, zero step is a no-op, close resets.
     provide { std.os.Libc } {
-        let neg = proc_exit_waiter_open(-1i32)
-        assert neg is .Ready { waiter: .Fallback { .. } }
-        let zero = proc_exit_waiter_open(0i32)
-        assert zero is .Ready { waiter: .Fallback { .. } }
-        let w: ProcExitWaitState = .Fallback { nap_ns: IO_EXIT_POLL_INIT_NS }
-        proc_exit_waiter_step(mut w, 0u64)
-        assert w is .Fallback { nap_ns: 50_000u64 }
+        let neg = proc_exit_waiter_open(-1)
+        assert neg is .Ready(.Fallback(_))
+        let zero = proc_exit_waiter_open(0)
+        assert zero is .Ready(.Fallback(_))
+        let w: ProcExitWaitState = .Fallback(IO_EXIT_POLL_INIT_NS)
+        proc_exit_waiter_step(mut w, 0)
+        assert w is .Fallback(nap) && nap == IO_EXIT_POLL_INIT_NS
         proc_exit_waiter_close(mut w)
         assert w is .Unopened
     }
@@ -3863,9 +4124,9 @@ test "Process.run with timeout_ns wakes promptly on fast exit, handles zero time
         let no_limit = std.sys.command("true")
         no_limit.stdout = .Null
         no_limit.stderr = .Null
-        no_limit.timeout_ns = 0u64
+        no_limit.timeout_ns = 0
         let out0 = std.sys.Process.run(no_limit)?
-        assert out0.status is std.sys.Exit.Code { code: 0u8 }
+        assert out0.status is std.sys.Exit.Code { code: 0 }
 
         // 2. Fast-exiting child with generous timeout_ns (2 s) and Null streams enters
         //    wait_budgeted directly and must not pay a 10 ms poll sleep (best-of-5 < 50 ms;
@@ -3875,29 +4136,29 @@ test "Process.run with timeout_ns wakes promptly on fast exit, handles zero time
             let cmd = std.sys.command("true")
             cmd.stdout = .Null
             cmd.stderr = .Null
-            cmd.timeout_ns = 2_000_000_000u64
+            cmd.timeout_ns = 2_000_000_000
             let start = std.rt.monotonic_ns()
             let out = std.sys.Process.run(cmd)?
             let took = std.rt.monotonic_ns() - start
-            assert out.status is std.sys.Exit.Code { code: 0u8 }
+            assert out.status is std.sys.Exit.Code { code: 0 }
             if took < best_null_ns { best_null_ns = took }
         }
-        assert best_null_ns < 50_000_000u64
+        assert best_null_ns < 50_000_000
 
         // 3. Child that closes stdout/stderr before exiting with generous timeout_ns returns
         //    its output promptly without waiting out a 10 ms reap slice.
         let best_close_ns: u64 = std.u64.MAX
         for _ in 0..5 {
             let cmd = sh("echo hi; exec >&- 2>&-; sleep 0.002")
-            cmd.timeout_ns = 2_000_000_000u64
+            cmd.timeout_ns = 2_000_000_000
             let start = std.rt.monotonic_ns()
             let out = std.sys.Process.run(cmd)?
             let took = std.rt.monotonic_ns() - start
-            assert out.status is std.sys.Exit.Code { code: 0u8 }
+            assert out.status is std.sys.Exit.Code { code: 0 }
             assert out.stdout == "hi\n"
             if took < best_close_ns { best_close_ns = took }
         }
-        assert best_close_ns < 50_000_000u64
+        assert best_close_ns < 50_000_000
 
         // 4. Actual timeout expiry: a long-running child with Null streams (straight into
         //    wait_budgeted) and with captured streams must both fail TimedOut promptly.
@@ -3907,7 +4168,7 @@ test "Process.run with timeout_ns wakes promptly on fast exit, handles zero time
                 slow.stdout = .Null
                 slow.stderr = .Null
             }
-            slow.timeout_ns = 50_000_000u64
+            slow.timeout_ns = 50_000_000
             let start = std.rt.monotonic_ns()
             let timed_out: bool = try {
                 let _ = std.sys.Process.run_status(slow)?
@@ -3917,22 +4178,32 @@ test "Process.run with timeout_ns wakes promptly on fast exit, handles zero time
             }
             let elapsed = std.rt.monotonic_ns() - start
             assert timed_out
-            assert elapsed >= 40_000_000u64
-            assert elapsed < 2_000_000_000u64
+            assert elapsed >= 40_000_000
+            assert elapsed < 2_000_000_000
         }
 
         // 5. A budgeted child that exits while a grandchild keeps both captured pipes open still
         //    returns promptly instead of waiting out the timeout for EOF.
         let gc_cmd = sh("sleep 30 & echo $$!")
-        gc_cmd.timeout_ns = 5_000_000_000u64
+        gc_cmd.timeout_ns = 5_000_000_000
         let gc_start = std.rt.monotonic_ns()
         let gc_out = std.sys.Process.run(gc_cmd)?
         let gc_elapsed = std.rt.monotonic_ns() - gc_start
-        assert gc_out.status is std.sys.Exit.Code { code: 0u8 }
-        assert gc_elapsed < 2_000_000_000u64
-        let grandchild: u64 = std.num.parse_u64(gc_out.stdout.trim())?
-        assert grandchild > 1u64
-        let _ = try { provide { std.sys.ProcSys } { std.sys.ProcSys.send_signal(grandchild.to_i32(), std.sys.SIGKILL)? } } catch { std.os.Errno { .. } => 0i32 }
-        assert provide { std.os.Libc } { gone(grandchild.to_i32()) }
+        let grandchild: u64 = std.num.parse_u64(gc_out.stdout.trim()) ?? 0
+        defer {
+            if grandchild > 1 {
+                let _ = try {
+                    provide { std.sys.ProcSys } {
+                        std.sys.ProcSys.send_signal(grandchild.to_i32(), std.sys.SIGKILL)?
+                    }
+                } catch {
+                    std.os.Errno { .. } => 0,
+                }
+                assert provide { std.os.Libc } { gone(grandchild.to_i32()) }
+            }
+        }
+        assert gc_out.status is std.sys.Exit.Code { code: 0 }
+        assert gc_elapsed < 2_000_000_000
+        assert grandchild > 1
     }
 }

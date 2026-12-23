@@ -294,7 +294,12 @@ priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.sys.Pro
 /// retries `EINTR` before here) is no answer either: it reads as still running, so the deadline
 /// below still ends the wait by killing the group first instead of one blocking wait that
 /// outlives the budget.
-priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped: bool, mut timed_out: bool) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+priv fn wait_budgeted(
+    budget: std.sys.RunBudget,
+    pid: std.sys.SpawnPid,
+    grouped: bool,
+    mut timed_out: bool,
+) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
     let waiter: ProcExitWaitState = .Unopened
     defer proc_exit_waiter_close(mut waiter)
     loop {
@@ -307,7 +312,7 @@ priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped:
             break value
         }
         let now: u64 = std.rt.monotonic_ns()
-        let spent: u64 = if now > budget.started { now - budget.started } else { 0u64 }
+        let spent: u64 = if now > budget.started { now - budget.started } else { 0 }
         if spent >= budget.limit_ns {
             timed_out = true
             kill_tree(pid, grouped)
@@ -316,11 +321,11 @@ priv fn wait_budgeted(budget: std.sys.RunBudget, pid: std.sys.SpawnPid, grouped:
         let rem_ns: u64 = budget.limit_ns - spent
         if waiter is .Unopened {
             match proc_exit_waiter_open(pid.value) {
-                .ProbeFirst { waiter: opened } => {
+                .ProbeFirst(opened) => {
                     waiter = opened
                     continue
                 },
-                .Ready { waiter: opened } => {
+                .Ready(opened) => {
                     waiter = opened
                 },
             }

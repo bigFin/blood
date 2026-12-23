@@ -815,27 +815,46 @@ priv fn std.sys.linux_lib_symbol(soname: str, name: str) -> Option<u64> {
     std.rt.rt_linux_lib_symbol(soname, name)
 }
 
-/// Caches the non-zero initial Linux poll wait mode in `RtRoot[ROOT_LINUX_WAIT_MODE]` via
-/// compare-and-swap so steady-state `Poll.open()` calls skip dynamic symbol lookup. Racing first
-/// callers may each probe once, and the first published non-zero value is retained.
-priv fn rt_linux_wait_mode_cached(probe: () -> u32) -> u32 {
-    let slot = root_at(ROOT_LINUX_WAIT_MODE)
+/// Caches a non-zero `u32` tag in `RtRoot[off]` via compare-and-swap so steady-state callers skip
+/// dynamic symbol lookup. Racing first callers may each probe once; the first non-zero value wins.
+priv fn rt_root_u32_cached(off: u64, probe: () -> u32) -> u32 {
+    let slot = root_at(off)
     let cached = std.rt.atomic_load_at<u32>(slot, .Acquire)
     if cached != 0 { return cached }
     let val = probe()
-    let (prev, won) = std.rt.atomic_cas_at<u32>(
-        slot,
-        0,
-        val,
-        .AcqRel,
-        .Acquire,
-    )
+    let (prev, won) = std.rt.atomic_cas_at<u32>(slot, 0, val, .AcqRel, .Acquire)
     if won { val } else { prev }
+}
+
+/// Caches the non-zero initial Linux poll wait mode in `RtRoot[ROOT_LINUX_WAIT_MODE]`.
+priv fn rt_linux_wait_mode_cached(probe: () -> u32) -> u32 {
+    rt_root_u32_cached(ROOT_LINUX_WAIT_MODE, probe)
 }
 
 /// [[rt_linux_wait_mode_cached]] for `std.sys`.
 priv fn std.sys.linux_wait_mode_cached(probe: () -> u32) -> u32 {
     std.rt.rt_linux_wait_mode_cached(probe)
+}
+
+/// Caches the non-zero Linux `pidfd_open` state in `RtRoot[ROOT_LINUX_PIDFD_STATE]` (`1` probeable,
+/// `2` unavailable).
+priv fn rt_linux_pidfd_cached(probe: () -> u32) -> u32 {
+    rt_root_u32_cached(ROOT_LINUX_PIDFD_STATE, probe)
+}
+
+/// Latches `RtRoot[ROOT_LINUX_PIDFD_STATE]` to `2` (unavailable) after `ENOSYS` or `EPERM`.
+priv fn rt_linux_pidfd_disable() {
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LINUX_PIDFD_STATE), 2, .Release)
+}
+
+/// [[rt_linux_pidfd_cached]] for `namespace std` callers (`exit_wait.blood`).
+priv fn std.linux_pidfd_cached(probe: () -> u32) -> u32 {
+    std.rt.rt_linux_pidfd_cached(probe)
+}
+
+/// [[rt_linux_pidfd_disable]] for `namespace std` callers (`exit_wait.blood`).
+priv fn std.linux_pidfd_disable() {
+    std.rt.rt_linux_pidfd_disable()
 }
 
 /// Uncached `dlsym(RTLD_DEFAULT, ...)` lookup for the host allocator's optional heap-trim symbol:

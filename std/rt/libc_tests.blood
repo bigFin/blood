@@ -225,4 +225,16 @@ test "rt_linux_lib_symbol and rt_linux_wait_mode_cached guard non-Linux, drain d
     assert rt_linux_wait_mode_cached({ => probes = probes + 1; 2 }) == 2
     assert rt_linux_wait_mode_cached({ => probes = probes + 1; 1 }) == 2
     assert probes == 1
+
+    let pslot = root_at(ROOT_LINUX_PIDFD_STATE)
+    let psaved = std.rt.atomic_load_at<u32>(pslot, .Acquire)
+    defer std.rt.atomic_store_at<u32>(pslot, psaved, .Release)
+    std.rt.atomic_store_at<u32>(pslot, 0, .Release)
+    let pprobes: u64 = 0
+    assert rt_linux_pidfd_cached({ => pprobes += 1; 1 }) == 1
+    assert rt_linux_pidfd_cached({ => pprobes += 1; 2 }) == 1
+    assert pprobes == 1
+    rt_linux_pidfd_disable()
+    assert rt_linux_pidfd_cached({ => pprobes += 1; 1 }) == 2
+    assert pprobes == 1
 }

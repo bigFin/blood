@@ -238,7 +238,8 @@ pub const std.sys.CLD_EXITED: i32 = 1;
 pub const std.sys.CLD_KILLED: i32 = 2;
 pub const std.sys.CLD_DUMPED: i32 = 3;
 
-/// How long one turn of a budgeted wait sleeps between `WNOHANG` checks, in microseconds.
+/// Default 10 ms reap-poll slice in microseconds (`RUN_EXIT_POLL_NS` in us); currently unused
+/// internally because budgeted waits block on kernel exit notifications with bounded backoff.
 pub const std.sys.REAP_SLICE_US: i32 = 10000;
 
 /// How long one wait in a single child's drain may block, in nanoseconds, before the child's own end
