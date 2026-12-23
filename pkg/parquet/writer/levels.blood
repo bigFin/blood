@@ -1,0 +1,42 @@
+/// V1 OPTIONAL definition levels: a length-prefixed hybrid stream of width-one RLE runs.
+namespace parquet
+
+@derive(Copy)
+priv struct LevelRuns {
+    priv valid: bool = false,
+    priv run: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+priv fn level_run_size(rows: u64) -> u64 {
+    uvarint_size(rows * 2) + 1
+}
+
+priv fn extend_levels(levels: LevelRuns, valid: bool) -> LevelRuns {
+    if levels.run > 0 && levels.valid == valid {
+        let run = levels.run + 1
+        LevelRuns { valid, run, bytes: levels.bytes - level_run_size(levels.run) + level_run_size(run) }
+    } else {
+        LevelRuns { valid, run: 1, bytes: levels.bytes + level_run_size(1) }
+    }
+}
+
+priv fn put_level_run(mut out: std.bytes.Bytes, rows: u64, valid: bool) {
+    put_varint(mut out, rows * 2)
+    out.push_byte(if valid { 1 } else { 0 })
+}
+
+priv fn put_definition_levels(mut out: std.bytes.Bytes, array: arrow.Array, start: u64, end: u64, bytes: u64) {
+    out.push_u32_le(bytes.to_u32())
+    let valid = array.is_valid(start)
+    let run = start
+    for i in start + 1..end {
+        let next = array.is_valid(i)
+        if next != valid {
+            put_level_run(mut out, i - run, valid)
+            valid = next
+            run = i
+        }
+    }
+    put_level_run(mut out, end - run, valid)
+}
