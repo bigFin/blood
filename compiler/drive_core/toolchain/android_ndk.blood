@@ -203,20 +203,21 @@ pub fn android_ndk_clang() -> Option<str> needs { std.os.Libc } {
     )
 }
 
+/// Join sibling tool `name` (appending `.exe` under `.Windows`) onto `dir`, keeping
+/// `path_join_sep` on Windows so slash-separated paths (including cross-OS tests on POSIX hosts)
+/// match `cc_find_path_in` while backslash paths still join with `\`.
+priv fn android_ndk_sibling_path_in(dir: str, name: str, style: PathStyle) -> str {
+    let leaf = if style is .Windows { "$name.exe" } else { name.clone() }
+    if style is .Windows { path_join_sep(trim_trailing_seps_for(dir, style), leaf) } else { android_ndk_join(dir, leaf, style) }
+}
+
 /// The sibling `ld.lld` (`.exe` on Windows) sitting in `cc_path`'s own directory under `style`,
 /// or `LinkLld.Absent`. Never falls back to a host Homebrew or system linker.
 priv fn android_ndk_sibling_lld_for(cc_path: str, style: PathStyle) -> LinkLld needs { std.os.Libc } {
     let dir = android_ndk_parent_dir(cc_path, style)
-    if dir == "" { return LinkLld.Absent }
-    let lld_name = if style is PathStyle.Windows { "ld.lld.exe" } else { "ld.lld" }
-    // On Windows style, keep `path_join_sep` so slash-separated paths (including cross-OS tests on
-    // POSIX hosts) match `cc_find_path_in` while backslash paths still join with `\`.
-    let cand = if style is PathStyle.Windows {
-        path_join_sep(trim_trailing_seps_for(dir, style), lld_name)
-    } else {
-        android_ndk_join(dir, lld_name, style)
-    }
-    if host_tool_candidate_executable(cand, style) { LinkLld.At { path: cand } } else { LinkLld.Absent }
+    if dir == "" { return .Absent }
+    let cand = android_ndk_sibling_path_in(dir, "ld.lld", style)
+    if host_tool_candidate_executable(cand, style) { .At { path: cand } } else { .Absent }
 }
 
 /// Canonicalize `path` by expanding symlinks and folding `.` and `..`, returning `None` when

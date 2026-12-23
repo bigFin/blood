@@ -955,8 +955,9 @@ pub fn link_flags_for(purpose: EmitPurpose, flavor: LinkFlavor, no_relr: bool) -
     }
 }
 
-/// The `ld` this box hands clang for an ELF link: newest versioned `lld-<ver>` (`23`..`16`)
-/// first, then `lld`, an explicit path when `ld.lld` sits outside `PATH` (e.g. Homebrew keg-only
+/// The `ld` this box hands clang for an ELF link: when pairing with a selected Clang, its
+/// compatible sibling `ld.lld` first (`At`), else newest versioned `lld-<ver>` (`23`..`16`),
+/// then `lld`, an explicit path when `ld.lld` sits outside `PATH` (e.g. Homebrew keg-only
 /// `lld@<ver>` or `/usr/lib/llvm-<ver>/bin`), and `Absent` when none is installed.
 @derive(Eq)
 pub enum LinkLld { Absent, Lld, Versioned { ver: u64 }, At { path: str } }
@@ -1054,6 +1055,92 @@ pub fn link_ld_flag_no_arg(f: str) -> bool {
         || f == "-pthread" || f == "-static" || f == "-shared" || f == "-pie" || f == "-no-pie" || f == "-rdynamic" || f == "-s"
 }
 
+/// Single-pass scan of linker driver `flags`: Clang-precedence linker selection, whether an
+/// option-position search prefix (`-B` / `--prefix`, excluding ELF linker switches like
+/// `-Bstatic` and `-Bsymbolic*`) appears, and whether an indirect flag source (`@file` in any
+/// slot, or `--config` / `--config=` in option position) appears without reading it.
+priv struct LinkFlagsScan {
+    priv selection: LinkerSelection
+    priv has_search: bool
+    priv has_indirect: bool
+}
+
+priv fn link_flag_is_search_prefix(f: str) -> bool {
+    if f == "-B" || f == "--prefix" || f.starts_with("--prefix=") { return true }
+    if !f.starts_with("-B") { return false }
+    let rest = f[2u64..f.len()]
+    rest != "static" && rest != "dynamic" && rest != "symbolic" && !rest.starts_with("symbolic-")
+        && rest != "no-symbolic" && rest != "group" && rest != "shareable" && rest != "direct" && rest != "local"
+}
+
+/// Shared operand-aware scanner backing [[ld_flags_effective_linker_override]] and ELF linker
+/// resolution. Checks `@file` in every slot (matching Clang's pre-parse response-file expansion)
+/// and uses [[cc_driver_flag_takes_next_arg]] so operands such as `-L -Bdir`, `-Xlinker -B/foo`,
+/// `-o --prefix=/x`, and `-o --config=foo.cfg` do not trigger `has_search` or `has_indirect`.
+priv fn ld_flags_scan(flags: Vec<str>) -> LinkFlagsScan {
+    let ld_path: Option<str> = .None
+    let fuse: Option<str> = .None
+    let candidates: Vec<LinkerOverride> = []
+    let certain = true
+    let synced = true
+    let response = false
+    let has_search = false
+    let has_indirect = false
+    let skip_next = false
+    for f in flags {
+        if f.starts_with("@") {
+            response = true
+            has_indirect = true
+            synced = false
+            certain = false
+            skip_next = false
+            continue
+        }
+        if link_override_token(f) is .Some(ov) {
+            if !synced { certain = false }
+            else {
+                match ov {
+                    .LdPath { path } => { ld_path = .Some(path.clone()) }
+                    .FuseLd { value } => { fuse = .Some(value.clone()) }
+                }
+            }
+            candidates.push(ov)
+            skip_next = false
+            continue
+        }
+        if f == "-Xlinker" || f == "--for-linker" || f.starts_with("--for-linker=") {
+            synced = false
+            certain = false
+        } else if f.starts_with("-") && !link_ld_flag_no_arg(f) {
+            synced = false
+        }
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if f == "--config" || f.starts_with("--config=") {
+            response = true
+            has_indirect = true
+            synced = false
+            certain = false
+        } else if link_flag_is_search_prefix(f) {
+            has_search = true
+        }
+        // Clang parses `-Xarch_<arch> <arg>`'s `<arg>` as a driver option rather than a plain operand.
+        if !f.starts_with("-Xarch_") && cc_driver_flag_takes_next_arg(f) { skip_next = true }
+    }
+    let selection: LinkerSelection = if !certain {
+        .Ambiguous { candidates, open: response || (ld_path is .None && fuse is .None) }
+    } else if ld_path is .Some(path) {
+        .Picked { ov: .LdPath { path: path.clone() } }
+    } else if fuse is .Some(value) {
+        .Picked { ov: .FuseLd { value: value.clone() } }
+    } else {
+        .Default
+    }
+    LinkFlagsScan { selection, has_search, has_indirect }
+}
+
 /// The linker `flags` select the way Clang does, decided only where the answer is certain: the
 /// last `--ld-path=` wins over any `-fuse-ld=`, else the last `-fuse-ld=`. A token is known to
 /// start an option only while every token before it is a selection token, a flag known to take
@@ -1061,45 +1148,10 @@ pub fn link_ld_flag_no_arg(f: str) -> bool {
 /// tokens as its operands (`-I`, `-include`, a separate `-L`, `-Xarch_*`, a multi-argument
 /// Darwin flag), so a selection token after one makes the answer `Ambiguous`. `-Xlinker` hands
 /// its operand to whatever linker runs unread, so any selection beside one is `Ambiguous`, and an
-/// `@file` anywhere expands to unseen driver flags, so it makes the answer `Ambiguous` and
-/// `open`. No list of operand-taking flags can be incomplete.
+/// `@file` anywhere (or `--config` / `--config=` in option position) expands to unseen driver
+/// flags, so it makes the answer `Ambiguous` and `open`. No list of operand-taking flags can be incomplete.
 pub fn ld_flags_effective_linker_override(flags: Vec<str>) -> LinkerSelection {
-    let ld_path: Option<str> = Option.None
-    let fuse: Option<str> = Option.None
-    let candidates: Vec<LinkerOverride> = []
-    let certain = true
-    let synced = true
-    let response = false
-    for f in flags {
-        if link_override_token(f) is Option.Some(ov) {
-            if !synced { certain = false }
-            else {
-                match ov {
-                    LinkerOverride.LdPath { path } => { ld_path = Option.Some { value: path.clone() } }
-                    LinkerOverride.FuseLd { value } => { fuse = Option.Some { value: value.clone() } }
-                }
-            }
-            candidates.push(ov)
-        } else if f.starts_with("@") {
-            response = true
-            synced = false
-            certain = false
-        } else if f == "-Xlinker" || f == "--for-linker" || f.starts_with("--for-linker=") {
-            synced = false
-            certain = false
-        } else if f.starts_with("-") && !link_ld_flag_no_arg(f) {
-            synced = false
-        }
-    }
-    if !certain {
-        let open = response || (ld_path is Option.None && fuse is Option.None)
-        return LinkerSelection.Ambiguous { candidates, open }
-    }
-    if ld_path is Option.Some(path) { return LinkerSelection.Picked { ov: LinkerOverride.LdPath { path } } }
-    match fuse {
-        Option.Some(value) => LinkerSelection.Picked { ov: LinkerOverride.FuseLd { value } }
-        Option.None => LinkerSelection.Default
-    }
+    ld_flags_scan(flags).selection
 }
 
 /// Whether `ov` names an `lld` ([[link_linker_name_is_lld]]).

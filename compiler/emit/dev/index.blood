@@ -615,7 +615,7 @@ pub fn dev_capture_provider_tool_for(is_x64: bool, clang: str, target: str, link
 
 /// Capture the resolved compiler driver, its file generation, `libLLVM` generation, and the exact
 /// x64 linker selected by `clang` for literal `lld_flag` + `link_args` (without fabricating an
-/// `lld` flag from `link_elf_lld()` when absent or overridden, while preserving the auto-selected
+/// `lld` flag from `link_elf_lld_for` when absent or overridden, while preserving the auto-selected
 /// `linker_tag` when `lld_flag` matches `x64_lld_choice`).
 pub fn dev_capture_provider_tool_literal(clang: str, target: str, lld_flag: Option<str>, link_args: Vec<str>) -> Option<DevProviderTool> needs { std.os.Libc } {
     dev_capture_provider_tool_mode(true, clang, target, link_args, .Literal { flag: lld_flag.clone() })

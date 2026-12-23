@@ -404,7 +404,7 @@ pub fn link_package(plan: blood.drive_core.LinkPlan, spec: NativeLinkSpec, objs_
                     let lld: blood.drive_core.LinkLld = if !(fmt is compiler.ObjFormat.Elf) || non_lld_override {
                         blood.drive_core.LinkLld.Absent
                     } else {
-                        blood.drive_core.link_elf_lld_for_with_raw(eff_plan.target, raw_cc, cc_prog)
+                        blood.drive_core.link_elf_lld_for_flags_with_raw(eff_plan.target, raw_cc, cc_prog, eff_inputs.ld_flags)
                     }
                     let gnu2_lto = fmt is compiler.ObjFormat.Elf && eff_plan.purpose is blood.drive_core.EmitPurpose.Release
                         && !(eff_plan.knobs.lto is blood.drive_core.LtoMode.Off) && !(lld is blood.drive_core.LinkLld.Absent)

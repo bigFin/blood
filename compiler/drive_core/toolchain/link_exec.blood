@@ -815,7 +815,7 @@ priv fn link_objects_staged(
     } else {
         match plan.knobs.probed_lld {
             Option.Some(p) => p.clone()
-            Option.None => link_elf_lld_for_with_raw(target, raw_cc, cc_prog)
+            Option.None => link_elf_lld_for_flags_with_raw(target, raw_cc, cc_prog, inputs.ld_flags)
         }
     }
     // Only a gnu2 LTO link asks the linker it runs for its version; every other link spawns nothing
@@ -842,7 +842,8 @@ priv fn link_objects_staged(
         knobs: LinkKnobs { lld_tlsdesc, ..plan.knobs.clone() },
         ..plan.clone()
     }
-    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android()
+    let elf_has_linker_override = elf && elf_ld_flags_have_linker_override(inputs.ld_flags)
+    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android() && !elf_has_linker_override
         && direct_ld_enabled() && link_can_use_direct_ld(target, cc_prog, lld)
     let want_mold = elf_can_direct && elf_mold_eligible(
         elf_mold_mode(), std.os.linux(), target == physical_host_target(), target, linked.kind, linked.purpose, linked.knobs,
@@ -924,7 +925,7 @@ priv fn link_objects_staged(
         }
         let outcome: LinkRunOutcome = {
             // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT or Android NDK's.
-            let direct: Option<(std.sys.Command, bool)> = if !wasm && is_clang && musl.len() == 0 && !target.is_android() {
+            let direct: Option<(std.sys.Command, bool)> = if !wasm && is_clang && musl.len() == 0 && !target.is_android() && !elf_has_linker_override {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
                 direct_link_command(linked, eff_inputs, paths, lld, mold_spec)
             } else { Option.None }

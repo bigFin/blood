@@ -3781,7 +3781,7 @@ test "x64: provider cache publication guards against clang and linker swaps acro
         dx_pin_reset(ctl, "none", "cc")?
         assert (try blood.dev_x64.provision(prov_custom, custom_in)) is .Ok
 
-        // 5c. With a clang-named driver and link_elf_lld() active, literal probing does not fabricate
+        // 5c. With a clang-named driver and link_elf_lld_for active, literal probing does not fabricate
         //     ld.lld for lld_flag: .None or -B<dir>, while matching lld_flag preserves the auto tag.
         let saved_path = dx_save_env(["PATH"])
         let lld_dir = "$root/lld-path"
@@ -3793,7 +3793,7 @@ test "x64: provider cache publication guards against clang and linker swaps acro
         let cur_path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? ""
         let new_path = if cur_path != "" { "$lld_dir:$cur_path" } else { lld_dir.clone() }
         blood.drive_core.host_setenv("PATH", new_path)
-        assert blood.drive_core.link_elf_lld() is .Versioned { ver: 23 }
+        assert blood.drive_core.link_elf_lld_for(blood.drive_core.LINUX_X64, "") is .Versioned { ver: 23 }
         let clang_link = "$bin/clang"
         dx_retarget_link(clang_link, cc_a)?
         dx_retarget_link(ld_link, ld_a)?
@@ -4406,5 +4406,89 @@ test "dev_stats preserves decline lines in .declines while keeping latest summar
         blood.drive_core.host_setenv("BLOOD_DEV_STATS", hl_stats.clone())
         dev_stats("backend=llvm decline=h")
         assert std.sys.Fs.read(hl_target)? == std.bytes.of_str("seed")
+    }
+}
+
+test "x64: x64_lld_choice prefers sibling ld.lld over older PATH ld.lld-N and honors explicit overrides" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let env_names: Vec<str> = ["PATH", "HOME", "BLOOD_VERIFY", "COMPILER_PATH"]
+        let saved = dx_save_env(env_names)
+        defer { dx_restore_env(env_names, saved) }
+        native_test_unsetenv("COMPILER_PATH")
+        let raw_root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-sib-lld")?
+        defer { std.sys.Fs.remove_tree(raw_root) ?? () }
+        let root = std.sys.Fs.resolve(raw_root) ?? raw_root.clone()
+        let home = "$root/home"
+        let clang_bin = "$root/clang-21/bin"
+        let old_bin = "$root/old/bin"
+        let b_dir = "$root/b-dir"
+        let cp_dir = "$root/cp-dir"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(clang_bin)?
+        std.sys.Fs.make_dir_all(old_bin)?
+        std.sys.Fs.make_dir_all(b_dir)?
+        std.sys.Fs.make_dir_all(cp_dir)?
+        blood.drive_core.host_setenv("HOME", home)
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        blood.drive_core.host_setenv("PATH", old_bin)
+
+        let clang = dx_write_named_tool(clang_bin, "clang", dx_search_driver_stub_bytes("clang", ""))?
+        let sib_lld = dx_write_named_tool(clang_bin, "ld.lld", std.bytes.of_str("#!/bin/sh\n# sib-v1\n"))?
+        let _ = dx_write_named_tool(old_bin, "ld.lld-19", std.bytes.of_str("#!/bin/sh\n# old-19\n"))?
+        let lld22 = dx_write_named_tool(old_bin, "ld.lld-22", std.bytes.of_str("#!/bin/sh\n# path-22\n"))?
+        let custom_lld = dx_write_named_tool(old_bin, "ld.lld-custom", std.bytes.of_str("#!/bin/sh\n# custom\n"))?
+
+        let (flag, tag, resolved) = x64_lld_choice(clang, [])
+        assert flag == .Some("--ld-path=$sib_lld")
+        assert tag == "at:$sib_lld"
+        assert resolved == .Some(sib_lld.clone())
+        let id1 = dev_x64_effective_linker_id(clang, []) ?? return assert false
+        let _ = dx_write_named_tool(clang_bin, "ld.lld", std.bytes.of_str("#!/bin/sh\n# sib-v2\n"))?
+        let id2 = dev_x64_effective_linker_id(clang, []) ?? return assert false
+        assert id1 != id2
+
+        // Explicit -fuse-ld= and --ld-path= still override auto sibling selection.
+        let (bfd_flag, bfd_tag, _) = x64_lld_choice(clang, ["-fuse-ld=bfd"])
+        assert bfd_flag is .None && bfd_tag == "explicit"
+        let (f22_flag, f22_tag, f22_path) = x64_lld_choice(clang, ["-fuse-ld=lld-22"])
+        assert f22_flag is .None && f22_tag == "explicit" && f22_path == .Some(lld22)
+        let (fabs_flag, fabs_tag, fabs_path) = x64_lld_choice(clang, ["-fuse-ld=$custom_lld"])
+        assert fabs_flag is .None && fabs_tag == "explicit" && fabs_path == .Some(custom_lld.clone())
+        let (ov_flag, ov_tag, ov_path) = x64_lld_choice(clang, ["--ld-path=$custom_lld"])
+        assert ov_flag is .None && ov_tag == "explicit" && ov_path == .Some(custom_lld)
+
+        // `-B` and `COMPILER_PATH` skip auto sibling `--ld-path=` so driver search overrides win.
+        let _ = dx_write_named_tool(old_bin, "ld.lld-23", std.bytes.of_str("#!/bin/sh\n# path-23\n"))?
+        let b_lld23 = dx_write_named_tool(b_dir, "ld.lld-23", std.bytes.of_str("#!/bin/sh\n# b-23\n"))?
+        let cp_lld23 = dx_write_named_tool(cp_dir, "ld.lld-23", std.bytes.of_str("#!/bin/sh\n# cp-23\n"))?
+        let (b_flag, b_tag, b_path) = x64_lld_choice(clang, ["-B$b_dir"])
+        assert b_flag == .Some("-fuse-ld=lld-23") && b_tag == "lld-23" && b_path == .Some(b_lld23)
+        blood.drive_core.host_setenv("COMPILER_PATH", cp_dir)
+        let (cp_flag, cp_tag, cp_path) = x64_lld_choice(clang, [])
+        assert cp_flag == .Some("-fuse-ld=lld-23") && cp_tag == "lld-23" && cp_path == .Some(cp_lld23)
+        // Even an empty `COMPILER_PATH` on POSIX skips sibling auto-promotion.
+        blood.drive_core.host_setenv("COMPILER_PATH", "")
+        let (ecp_flag, ecp_tag, _) = x64_lld_choice(clang, [])
+        assert ecp_flag == .Some("-fuse-ld=lld-23") && ecp_tag == "lld-23"
+
+        // Under `-B`, `x64_lld_choice` shares `link_elf_lld_for_flags_with_raw` so a stale sibling
+        // `llvm-21/bin/ld.lld -> ld.lld-18` is vetoed rather than selected via `PATH`.
+        native_test_unsetenv("COMPILER_PATH")
+        let rej_bin = "$root/llvm-21/bin"
+        let empty_b = "$root/empty-b"
+        std.sys.Fs.make_dir_all(rej_bin)?
+        std.sys.Fs.make_dir_all(empty_b)?
+        let rej_cc = dx_write_named_tool(rej_bin, "clang", dx_search_driver_stub_bytes("clang", ""))?
+        let _ = dx_write_named_tool(rej_bin, "ld.lld-18", std.bytes.of_str("#!/bin/sh\n# old-18\n"))?
+        let rej_fd = std.os.DirFd.open_dir(rej_bin)?
+        defer { std.os.DirFd.close_quiet(move rej_fd) }
+        std.os.symlinkat("ld.lld-18", rej_fd, "ld.lld")?
+        blood.drive_core.host_setenv("PATH", "")
+        let host_has_lld = !(blood.drive_core.link_elf_lld_for(blood.drive_core.LINUX_X64, "") is .Absent)
+        blood.drive_core.host_setenv("PATH", rej_bin)
+        let (rf, rt, _) = x64_lld_choice(rej_cc, ["-B$empty_b"])
+        assert rf != .Some("-fuse-ld=lld") && rf != .Some("-fuse-ld=lld-18") && rf != .Some("--ld-path=$rej_bin/ld.lld")
+        if !host_has_lld { assert rf is .None && rt == "default" }
     }
 }

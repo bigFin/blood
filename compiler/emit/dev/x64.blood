@@ -2031,7 +2031,8 @@ priv fn x64_lld_choice_with(clang: str, link_args: Vec<str>, mode: X64LldMode) -
     if mode is .Literal || !blood.drive_core.link_cc_is_clang(clang) {
         return (.None, "default", x64_resolve_driver_tool(clang, "ld", prefix_dirs))
     }
-    match blood.drive_core.link_elf_lld() {
+    let probe_flags: Vec<str> = if prefix_dirs.len() > 0u64 { ["-B", prefix_dirs[0u64].clone()] } else { [] }
+    match blood.drive_core.link_elf_lld_for_flags_with_raw(blood.drive_core.LINUX_X64, clang, clang, probe_flags) {
         .Absent => (.None, "default", x64_resolve_driver_tool(clang, "ld", prefix_dirs))
         .Lld => (.Some("-fuse-ld=lld"), "lld", x64_resolve_driver_tool(clang, "ld.lld", prefix_dirs))
         .Versioned { ver } => (.Some("-fuse-ld=lld-$ver"), "lld-$ver", x64_resolve_driver_tool(clang, "ld.lld-$ver", prefix_dirs))

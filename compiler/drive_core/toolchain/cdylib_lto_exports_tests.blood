@@ -309,7 +309,7 @@ test "cdylib LTO default reaches the clang identity as -flto=thin for Release on
         if env_text("BLOOD_LTO") != "" || env_text("BLOOD_NO_LTO") != "" || env_text("BLOOD_CC") != "" || env_text("BLOOD_RELEASE_CC") != "" { return }
         let host = host_target()
         if !lto_default_eligible(host) { return }
-        if !link_is_apple(host) && link_elf_lld() is LinkLld.Absent { return }
+        if !link_is_apple(host) && link_elf_lld_for(LINUX_X64, "") is LinkLld.Absent { return }
         let cc_path = cc_program()
         if clte_run([cc_path.clone(), "--version"]) is Option.None { return }
         let host_triple = host.triple()

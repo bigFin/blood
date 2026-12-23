@@ -490,22 +490,27 @@ priv fn elf64_deplibs_from_disk(mut disk: Disk, path: str, mut out: Vec<str>, mu
     let _ = elf64_deplibs_from_disk_with_buf(mut disk, path, false, mut scratch, mut sec_buf, mut out, mut seen)
 }
 
+/// Whether a pre-scanned [[LinkerSelection]] selects a non-`lld` linker (see [[ld_flags_linker_non_lld]]).
+priv fn ld_flags_selection_non_lld(sel: LinkerSelection) -> Option<bool> {
+    match sel {
+        .Default => .None
+        .Picked { ov } => .Some(!link_override_is_lld(ov))
+        .Ambiguous { candidates, open } => {
+            for ov in candidates {
+                if !link_override_is_lld(ov) { return .Some(true) }
+            }
+            if open { .None } else { .Some(false) }
+        }
+    }
+}
+
 /// The linker `ld_flags` select ([[ld_flags_effective_linker_override]]: the last `--ld-path=`,
 /// else the last `-fuse-ld=`): `Some(true)` for a non-`lld` one, `Some(false)` for `lld`, `None`
 /// when they select none. An ambiguous selection is non-`lld` when any token Clang might run
 /// names another linker, unknown when Clang might also run its default or a response file's
 /// pick (`open`), and `lld` only when every linker it might run names `lld`.
 pub fn ld_flags_linker_non_lld(ld_flags: Vec<str>) -> Option<bool> {
-    match ld_flags_effective_linker_override(ld_flags) {
-        LinkerSelection.Default => Option.None
-        LinkerSelection.Picked { ov } => Option.Some(!link_override_is_lld(ov))
-        LinkerSelection.Ambiguous { candidates, open } => {
-            for ov in candidates {
-                if !link_override_is_lld(ov) { return .Some(true) }
-            }
-            if open { Option.None } else { Option.Some(false) }
-        }
-    }
+    ld_flags_selection_non_lld(ld_flags_effective_linker_override(ld_flags))
 }
 
 /// Whether an ELF link must expand `.deplibs` into explicit `-l<name>` flags (`LinkLld.Absent`,

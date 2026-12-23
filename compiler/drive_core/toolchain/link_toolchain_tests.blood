@@ -2170,3 +2170,625 @@ test "check_cc_supports_target caches wasm32 probes, scrubs CCC_OVERRIDE_OPTIONS
         assert !d_custom.contains("Apple Clang")
     }
 }
+
+priv fn ltt_first_arg_index(argv: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..argv.len() { if argv[i] == needle { return .Some(i) } }
+    .None
+}
+
+priv fn ltt_last_arg_index(argv: Vec<str>, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..argv.len() { if argv[i] == needle { found = .Some(i) } }
+    found
+}
+
+priv fn ltt_assert_flag_before(argv: Vec<str>, earlier: str, later: str, forbidden_prefix: str) {
+    if forbidden_prefix != "" {
+        for a in argv { assert !a.starts_with(forbidden_prefix) }
+    }
+    let .Some(first) = ltt_first_arg_index(argv, earlier) else { assert false; return }
+    let .Some(last) = ltt_last_arg_index(argv, later) else { assert false; return }
+    assert first < last
+}
+
+priv fn ltt_assert_no_linker_flag_before(argv: Vec<str>, token: str) {
+    let .Some(at) = ltt_first_arg_index(argv, token) else { assert false; return }
+    for i in 0..at { assert !argv[i].starts_with("--ld-path=") && !argv[i].starts_with("-fuse-ld=") }
+}
+
+priv fn ltt_save_unset_compiler_path() -> (Option<str>, bool) needs { std.os.Libc } {
+    let saved: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("COMPILER_PATH") }
+    let had = elf_compiler_path_set()
+    if had { host_unsetenv("COMPILER_PATH") }
+    (saved, had)
+}
+
+priv fn ltt_restore_compiler_path(saved: Option<str>, had: bool) needs { std.os.Libc } {
+    match saved {
+        .Some(v) => host_setenv("COMPILER_PATH", v)
+        .None => if had { host_unsetenv("COMPILER_PATH") }
+    }
+}
+
+priv fn ltt_symlink(dir: str, target: str, link_name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir(dir)?
+    defer { std.os.DirFd.close_quiet(move fd) }
+    std.os.symlinkat(target, fd, link_name)?
+}
+
+test "ELF sibling version, path-leaf, and operand-aware flag-scan helpers" {
+    assert clang_driver_version("clang-21") == .Some((21u64, "21"))
+    assert clang_driver_version("clang-21.1") == .Some((21u64, "21.1"))
+    assert clang_driver_version("clang-21.1.0") == .Some((21u64, "21.1.0"))
+    assert clang_driver_version("clang-21.exe") == .Some((21u64, "21"))
+    assert clang_driver_version("CLANG++-23.1.EXE") == .Some((23u64, "23.1"))
+    assert clang_driver_version("x86_64-linux-gnu-clang-21") == .Some((21u64, "21"))
+    assert clang_driver_version("x86_64-linux-gnu-clang++-20.1") == .Some((20u64, "20.1"))
+    for bad in ["clang", "clang-0", "clang-0.9", "clang-21.", "clang-21..0", "clang-21.real", "clang-a", "clang-cl-23", "clang-cpp-18", "clang-format-21.1", "aarch64-linux-android28-clang"] {
+        assert clang_driver_version(bad) is .None
+    }
+    assert elf_lld_leaf_major("ld.lld-18") == .Some(18u64)
+    assert elf_lld_leaf_major("ld.lld-18.1.3") == .Some(18u64)
+    assert elf_lld_leaf_major("LLD-19.1.EXE") == .Some(19u64)
+    for bad in ["ld.lld", "lld-0.1", "ld.lld-18.bad"] { assert elf_lld_leaf_major(bad) is .None }
+
+    assert elf_path_leaf("C:\\llvm-21\\bin\\", .Windows) == "bin"
+    assert elf_path_leaf("C:/llvm-21/bin///", .Windows) == "bin"
+    assert elf_path_leaf("C:\\", .Windows) == ""
+    assert elf_path_leaf("/opt/llvm-21/bin/", .Posix) == "bin"
+    assert elf_path_leaf("/", .Posix) == ""
+    assert elf_path_leaf("a\\b", .Posix) == "a\\b"
+
+    assert elf_bin_dir_major("/opt/llvm-21/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/llvm-21/bin/", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/llvm-21.1/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/homebrew/opt/llvm@21/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/usr/local/llvm21/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/clang-21/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/usr/lib/llvm/21/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/homebrew/Cellar/llvm/21.1.0/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/homebrew/Cellar/llvm@21/21.1.0/bin", "clang", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("C:\\LLVM-21\\bin\\", "clang", .Windows) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/lld@19.1/bin", "lld", .Posix) == .Some(19u64)
+    assert elf_bin_dir_major("/opt/lld21/bin", "lld", .Posix) == .Some(21u64)
+    assert elf_bin_dir_major("/opt/clang-21/bin", "lld", .Posix) is .None
+    for bad in ["/opt/homebrew/Cellar/llvm@21/18.1.0/bin", "/opt/lld-21/bin", "/opt/llvm-21", "/opt/llvm-21/tools/bin", "/opt/llvm/bin", "/opt/foo/21/bin", "/opt/llvm-0/bin", "/opt/llvm-dev/bin", "/usr/bin", "/bin", ""] {
+        assert elf_bin_dir_major(bad, "clang", .Posix) is .None
+    }
+    assert elf_lld_path_major("/opt/llvm-21/bin/lld", "/opt/llvm-21/bin/", .Posix) is .None
+    assert elf_lld_path_major("c:\\llvm-21\\bin\\lld.exe", "C:\\LLVM-21\\bin", .Windows) is .None
+    assert elf_lld_path_major("/opt/homebrew/Cellar/lld/18.1.0/bin/lld", "/opt/llvm-21/bin", .Posix) == .Some(18u64)
+
+    // File-identity key equality: FileId wins when present, else canonical path.
+    let f1 = std.sys.FileId { dev: 1u64, low: 42u64, high: 0u64 }
+    let f2 = std.sys.FileId { dev: 1u64, low: 43u64, high: 0u64 }
+    assert elf_file_key_eq(ElfFileKey { fid: .Some(f1), canon: "/a" }, ElfFileKey { fid: .Some(f1), canon: "/b" })
+    assert !elf_file_key_eq(ElfFileKey { fid: .Some(f1), canon: "/a" }, ElfFileKey { fid: .Some(f2), canon: "/a" })
+    assert elf_file_key_eq(ElfFileKey { fid: .None, canon: "c:\\llvm\\lld.exe" }, ElfFileKey { fid: .None, canon: "c:\\llvm\\lld.exe" })
+
+    // Shared operand-aware scan: operands of two-arg flags do not set search/indirect; `@` does in every slot.
+    let s_none = ld_flags_scan(["-Bstatic", "-Bdynamic", "-Bsymbolic", "-Bsymbolic-functions", "-L", "-Bdir", "-Xlinker", "-B/foo", "-o", "--prefix=/x", "-o", "--config=foo.cfg", "-o", "-B", "out", "-Wl,@linker.rsp"])
+    assert !s_none.has_search && !s_none.has_indirect
+    assert ld_flags_scan(["-B/custom"]).has_search && !ld_flags_scan(["-B/custom"]).has_indirect
+    assert ld_flags_scan(["-B", "/custom"]).has_search
+    assert ld_flags_scan(["--prefix=/custom"]).has_search
+    let s_cfg_sep = ld_flags_scan(["--config", "foo.cfg"])
+    assert s_cfg_sep.has_indirect && !s_cfg_sep.has_search && s_cfg_sep.selection is .Ambiguous { open: true, .. }
+    let s_cfg_eq = ld_flags_scan(["--config=foo.cfg"])
+    assert s_cfg_eq.has_indirect && s_cfg_eq.selection is .Ambiguous { open: true, .. }
+    let s_cfg_after_fuse = ld_flags_scan(["-fuse-ld=lld-22", "--config=foo.cfg"])
+    assert s_cfg_after_fuse.has_indirect && s_cfg_after_fuse.selection is .Ambiguous { open: true, .. }
+    let s_cfg_sep_after_fuse = ld_flags_scan(["-fuse-ld=lld-22", "--config", "foo.cfg"])
+    assert s_cfg_sep_after_fuse.has_indirect && s_cfg_sep_after_fuse.selection is .Ambiguous { open: true, .. }
+    assert ld_flags_scan(["-L", "--config=foo.cfg"]).selection is .Default
+    assert !ld_flags_scan(["-L", "--config=foo.cfg"]).has_indirect
+    assert ld_flags_scan(["--config", "-B/not-search"]).has_indirect && !ld_flags_scan(["--config", "-B/not-search"]).has_search
+    // `-Xarch_<arch>` argument is not skipped as a plain operand.
+    assert ld_flags_scan(["-Xarch_x86_64", "-B/custom"]).has_search
+    assert !ld_flags_scan(["-Xarch_x86_64", "-Bstatic"]).has_search
+    let s_xarch_cfg = ld_flags_scan(["-Xarch_x86_64", "--config=foo.cfg"])
+    assert s_xarch_cfg.has_indirect && s_xarch_cfg.selection is .Ambiguous { open: true, .. }
+    assert ld_flags_scan(["@args.rsp"]).has_indirect
+    assert ld_flags_scan(["-L", "@args.rsp"]).has_indirect
+    assert ld_flags_scan(["-Xlinker", "@args.rsp"]).has_indirect
+    assert ld_flags_scan(["-o", "@args.rsp"]).has_indirect
+    let s_both = ld_flags_scan(["-B", "@args.rsp"])
+    assert s_both.has_search && s_both.has_indirect
+    assert !elf_ld_flags_have_linker_override(["-L", "/usr/lib", "-Xlinker", "--as-needed"])
+    assert elf_ld_flags_have_linker_override(["-fuse-ld=lld-22"])
+    assert elf_ld_flags_have_linker_override(["--ld-path=/custom/ld.lld"])
+    assert elf_ld_flags_have_linker_override(["-L", "/usr/lib", "-fuse-ld=lld-22"])
+}
+
+test "drive test_runner: non-Android ELF resolves compatible sibling ld.lld across layouts" {
+    provide { std.os.Libc } {
+        let (saved_cp, had_cp) = ltt_save_unset_compiler_path()
+        defer { ltt_restore_compiler_path(saved_cp, had_cp) }
+        let raw_dir = scratch_work_dir("elf-sib-layout")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = android_ndk_try_canonicalize(raw_dir) ?? raw_dir.clone()
+        let style = host_path_style()
+        let sep = if style is .Windows { ";" } else { ":" }
+        let ext = if style is .Windows { ".exe" } else { "" }
+
+        let ndk_bin = path_join_sep(dir, "clang-21-bin")
+        let std_d = path_join_sep(dir, "std")
+        let keg23_d = path_join_sep(dir, "keg23")
+        let keg_d = path_join_sep(dir, "keg")
+        let multi_bin = path_join_sep(dir, "multi-bin")
+        let dotted_bin = path_join_sep(dir, "dotted-bin")
+        let older_bin = path_join_sep(dir, "older-bin")
+        let sd18_bin = path_join_sep(path_join_sep(dir, "llvm-18"), "bin")
+        let no_lld_bin = path_join_sep(dir, "no-lld-bin")
+        let gcc_bin = path_join_sep(dir, "gcc-bin")
+        let dir_lld_bin = path_join_sep(dir, "dir-lld-bin")
+        let sys_only = path_join_sep(dir, "sys-only")
+        for d in [ndk_bin.clone(), std_d.clone(), keg23_d.clone(), keg_d.clone(), multi_bin.clone(), dotted_bin.clone(), older_bin.clone(), sd18_bin.clone(), no_lld_bin.clone(), gcc_bin.clone(), path_join_sep(dir_lld_bin, "ld.lld$ext"), sys_only.clone()] {
+            std.os.mkdir_all(d)?
+        }
+        let ndk_cc = path_join_sep(ndk_bin, "clang$ext")
+        let ndk_lld = path_join_sep(ndk_bin, "ld.lld$ext")
+        ht_write_exec(ndk_cc, true)?
+        ht_write_exec(ndk_lld, true)?
+        ht_write_exec(path_join_sep(std_d, "ld.lld-19$ext"), true)?
+        ht_write_exec(path_join_sep(keg23_d, "ld.lld$ext"), true)?
+
+        // #543: explicit & bare clang on PATH pick sibling ld.lld over older system ld.lld-19 and keg23.
+        let picked = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), path_env: std_d.clone(), std_dirs: [std_d.clone()], keg23_dirs: [keg23_d.clone()], keg_dirs: [keg_d.clone()], style })
+        assert picked == .At { path: ndk_lld.clone() }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "clang", path_env: "$ndk_bin$sep$std_d", std_dirs: [std_d.clone()], keg23_dirs: [keg23_d.clone()], style }) == .At { path: ndk_lld.clone() }
+        assert link_elf_lld_for(LINUX_X64, ndk_cc) == .At { path: ndk_lld.clone() }
+        assert link_elf_lld_for_with_raw(LINUX_X64, "clang", ndk_cc) == .At { path: ndk_lld.clone() }
+        let rel_exe = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: .Release, target: LINUX_X64 }
+        let rel_cd = LinkPlan { objects: ["/o/a.o"], out_path: "out/liba.so", kind: .CDylib, purpose: .Release, target: LINUX_X64 }
+        let exe_argv = link_argv_with(rel_exe, LinkInputs {}, "r.rsp", "r.tmp", picked, LinkKnobs { lto: .Thin })
+        let cd_argv = link_argv_with(rel_cd, LinkInputs {}, "r.rsp", "r.tmp", picked, LinkKnobs { lto: .Thin })
+        assert exe_argv.contains("--ld-path=$ndk_lld") && !exe_argv.contains("-fuse-ld=lld-19")
+        assert cd_argv.contains("--ld-path=$ndk_lld") && !cd_argv.contains("-fuse-ld=lld-19")
+        assert link_lld_tag(picked) == "at:$ndk_lld" && link_lld_driver_flag(picked) == .Some("--ld-path=$ndk_lld")
+
+        // Versioned & dotted siblings: exact > major > plain.
+        let multi_cc = path_join_sep(multi_bin, "clang-21$ext")
+        let multi_triple = path_join_sep(multi_bin, "x86_64-linux-gnu-clang-21$ext")
+        let multi_lld21 = path_join_sep(multi_bin, "ld.lld-21$ext")
+        ht_write_exec(multi_cc, true)?
+        ht_write_exec(multi_triple, true)?
+        ht_write_exec(path_join_sep(multi_bin, "ld.lld$ext"), true)?
+        ht_write_exec(path_join_sep(multi_bin, "ld.lld-19$ext"), true)?
+        ht_write_exec(multi_lld21, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: multi_cc, std_dirs: [std_d.clone()], keg23_dirs: [keg23_d.clone()], style }) == .At { path: multi_lld21.clone() }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: multi_triple, std_dirs: [std_d.clone()], keg23_dirs: [keg23_d.clone()], style }) == .At { path: multi_lld21 }
+
+        let dot_cc = path_join_sep(dotted_bin, "clang-21.1$ext")
+        let dot_plain = path_join_sep(dotted_bin, "ld.lld$ext")
+        let dot_maj = path_join_sep(dotted_bin, "ld.lld-21$ext")
+        let dot_exact = path_join_sep(dotted_bin, "ld.lld-21.1$ext")
+        ht_write_exec(dot_cc, true)?
+        ht_write_exec(dot_plain, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: dot_cc.clone(), std_dirs: [std_d.clone()], style }) == .At { path: dot_plain }
+        ht_write_exec(dot_maj, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: dot_cc.clone(), std_dirs: [std_d.clone()], style }) == .At { path: dot_maj }
+        ht_write_exec(dot_exact, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: dot_cc, std_dirs: [std_d.clone()], style }) == .At { path: dot_exact }
+
+        // Shared system dirs skip plain `ld.lld`, keep version-matched `ld.lld-21`, fall back to `Lld` when alone.
+        let sys_plain_cc = path_join_sep(std_d, "clang$ext")
+        let sys_ver_cc = path_join_sep(std_d, "clang-21$ext")
+        ht_write_exec(sys_plain_cc, true)?
+        ht_write_exec(sys_ver_cc, true)?
+        ht_write_exec(path_join_sep(std_d, "ld.lld$ext"), true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sys_plain_cc.clone(), std_dirs: [std_d.clone()], keg23_dirs: [keg23_d.clone()], style }) == .At { path: path_join_sep(keg23_d, "ld.lld$ext") }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sys_plain_cc, std_dirs: [std_d.clone()], style }) == .Versioned { ver: 19u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sys_ver_cc.clone(), std_dirs: [std_d.clone()], style }) == .Versioned { ver: 19u64 }
+        let sys_only_cc = path_join_sep(sys_only, "clang$ext")
+        ht_write_exec(sys_only_cc, true)?
+        ht_write_exec(path_join_sep(sys_only, "ld.lld$ext"), true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sys_only_cc, std_dirs: [sys_only], style }) == .Lld
+        let sys_lld21 = path_join_sep(std_d, "ld.lld-21$ext")
+        ht_write_exec(sys_lld21, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sys_ver_cc, std_dirs: [std_d.clone()], style }) == .At { path: sys_lld21 }
+
+        // Older-only sibling, same-dir llvm-18/bin, missing/empty/gcc/dir-named, keg fallback, Android, Windows.
+        let older_cc = path_join_sep(older_bin, "clang-21$ext")
+        ht_write_exec(older_cc, true)?
+        ht_write_exec(path_join_sep(older_bin, "ld.lld-19$ext"), true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: older_cc, path_env: std_d.clone(), std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        let sd18_cc = path_join_sep(sd18_bin, "clang-21$ext")
+        let sd18_lld = path_join_sep(sd18_bin, "ld.lld$ext")
+        ht_write_exec(sd18_cc, true)?
+        ht_write_exec(sd18_lld, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: sd18_cc, std_dirs: [std_d.clone()], style }) == .At { path: sd18_lld }
+        let no_lld_cc = path_join_sep(no_lld_bin, "clang$ext")
+        let keg_lld = path_join_sep(keg_d, "ld.lld$ext")
+        ht_write_exec(no_lld_cc, true)?
+        ht_write_exec(keg_lld, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_lld_cc.clone(), std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_lld_cc.clone(), style }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_lld_cc.clone(), keg_dirs: [keg_d], style }) == .At { path: keg_lld }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: path_join_sep(dir, "missing$ext"), std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        let gcc_cc = path_join_sep(gcc_bin, "gcc$ext")
+        ht_write_exec(gcc_cc, true)?
+        ht_write_exec(path_join_sep(gcc_bin, "ld.lld$ext"), true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: gcc_cc, std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        let dir_lld_cc = path_join_sep(dir_lld_bin, "clang$ext")
+        ht_write_exec(dir_lld_cc, true)?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: dir_lld_cc, std_dirs: [std_d], style }) == .Versioned { ver: 21u64 }
+        assert link_elf_lld_for(ANDROID_ARM64, no_lld_cc) == .Absent
+        assert link_elf_lld_for(ANDROID_ARM64, ndk_cc) == .At { path: ndk_lld }
+
+        let win_bin = path_join_sep(dir, "win-bin")
+        let win_std = path_join_sep(dir, "win-std")
+        std.os.mkdir_all(win_bin)?
+        std.os.mkdir_all(win_std)?
+        write_rsp(path_join_sep(win_std, "ld.lld-19.exe"), "")?
+        let win_cc = path_join_sep(win_bin, "clang-21.exe")
+        write_rsp(win_cc, "")?
+        write_rsp(path_join_sep(win_bin, "ld.lld"), "")?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: win_cc.clone(), pathext_env: ".EXE", std_dirs: [win_std.clone()], style: .Windows }) == .Versioned { ver: 19u64 }
+        let win_lld = path_join_sep(win_bin, "ld.lld.exe")
+        write_rsp(win_lld, "")?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: win_cc.clone(), pathext_env: ".EXE", std_dirs: [win_std.clone()], style: .Windows }) == .At { path: win_lld }
+        let win_lld21 = path_join_sep(win_bin, "ld.lld-21.exe")
+        write_rsp(win_lld21, "")?
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: win_cc, pathext_env: ".EXE", std_dirs: [win_std], style: .Windows }) == .At { path: win_lld21 }
+    }
+}
+
+test "drive test_runner: non-Android ELF linker overrides, search flags, and response/config files" {
+    provide { std.os.Libc } {
+        let (saved_cp, had_cp) = ltt_save_unset_compiler_path()
+        defer { ltt_restore_compiler_path(saved_cp, had_cp) }
+        let raw_dir = scratch_work_dir("elf-sib-flags")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = android_ndk_try_canonicalize(raw_dir) ?? raw_dir.clone()
+        let style = host_path_style()
+        let ext = if style is .Windows { ".exe" } else { "" }
+
+        let ndk_bin = path_join_sep(dir, "ndk-bin")
+        let multi_bin = path_join_sep(dir, "multi-bin")
+        let dot_only = path_join_sep(dir, "dot-only")
+        let no_lld_bin = path_join_sep(dir, "no-lld-bin")
+        let std_d = path_join_sep(dir, "std")
+        let keg23_d = path_join_sep(dir, "keg23")
+        let keg_d = path_join_sep(dir, "keg")
+        for d in [ndk_bin.clone(), multi_bin.clone(), dot_only.clone(), no_lld_bin.clone(), std_d.clone(), keg23_d.clone(), keg_d.clone()] {
+            std.os.mkdir_all(d)?
+        }
+        let ndk_cc = path_join_sep(ndk_bin, "clang$ext")
+        let ndk_lld = path_join_sep(ndk_bin, "ld.lld$ext")
+        let multi_cc = path_join_sep(multi_bin, "clang-21$ext")
+        let dot_cc = path_join_sep(dot_only, "clang-21.1$ext")
+        let no_cc = path_join_sep(no_lld_bin, "clang$ext")
+        let keg_lld = path_join_sep(keg_d, "ld.lld$ext")
+        for f in [ndk_cc.clone(), ndk_lld.clone(), multi_cc.clone(), path_join_sep(multi_bin, "ld.lld-21$ext"), dot_cc.clone(), path_join_sep(dot_only, "ld.lld-21.1$ext"), no_cc.clone(), path_join_sep(std_d, "ld.lld-21$ext"), path_join_sep(keg23_d, "ld.lld$ext"), keg_lld.clone()] {
+            ht_write_exec(f, true)?
+        }
+        let rel_exe = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: .Release, target: LINUX_X64 }
+        let rel_cd = LinkPlan { objects: ["/o/a.o"], out_path: "out/liba.so", kind: .CDylib, purpose: .Release, target: LINUX_X64 }
+
+        // Explicit `-fuse-ld=` overrides beat sibling and keg fallbacks across all routes.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-fuse-ld=lld-22"], std_dirs: [std_d.clone()], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-fuse-ld=/custom/ld.lld"], std_dirs: [std_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-fuse-ld=lld-22.1"], std_dirs: [std_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-L", "/usr/lib", "-fuse-ld=lld-22"], std_dirs: [std_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["--ld-path=/custom/ld.lld"], std_dirs: [std_d.clone()], style }) == .At { path: ndk_lld.clone() }
+        assert link_elf_lld_for_flags_with_raw(LINUX_X64, ndk_cc, ndk_cc, ["-fuse-ld=bfd"]) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-fuse-ld=lld-22"], compiler_path_set: true, keg23_dirs: [keg23_d.clone()], keg_dirs: [keg_d.clone()], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-fuse-ld=lld-22", "-B/custom"], keg23_dirs: [keg23_d.clone()], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-B/custom", "-fuse-ld=lld-22"], keg23_dirs: [keg23_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22"], keg23_dirs: [keg23_d.clone()], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22"], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=bfd", "-fuse-ld=lld-22"], keg23_dirs: [keg23_d.clone()], style }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", "-Xlinker", "--as-needed"], keg23_dirs: [keg23_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-L", "/usr/lib", "-fuse-ld=lld-22"], keg23_dirs: [keg23_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-I", "-fuse-ld=lld-22"], style }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-B/custom", "-fuse-ld=lld-22"], std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        let ldp_lld = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["--ld-path=/custom/ld.lld"], keg_dirs: [keg_d.clone()], style })
+        assert ldp_lld == .At { path: keg_lld.clone() }
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: ["--ld-path=/custom/ld.lld"] }, "r.rsp", "r.tmp", ldp_lld, LinkKnobs { lto: .Thin }), "--ld-path=$keg_lld", "--ld-path=/custom/ld.lld", "")
+
+        // Search flags & `COMPILER_PATH` try fallback first; otherwise-only sibling unpins.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-B/custom"], std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["--prefix=/custom"], std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), compiler_path_set: true, std_dirs: [std_d.clone()], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-B/custom"], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: multi_cc.clone(), ld_flags: ["-B/custom"], style }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: dot_cc, ld_flags: ["-B/custom"], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-B/custom"], compiler_path_set: true, style }) == .Absent
+        // Operands of two-arg flags (`-L -Bdir`, `-Xlinker -B/foo`, `-o --prefix=/x`, `-o --config=foo.cfg`) do not trigger search/indirect.
+        let keep_sib_cases: Vec<Vec<str>> = [["-L", "-Bdir"], ["-L", "--config=foo.cfg"], ["-Xlinker", "-B/foo"], ["-Xlinker", "--config=foo.cfg"], ["-o", "--prefix=/x"], ["-o", "--config=foo.cfg"], ["-Bstatic", "-Bsymbolic"]]
+        for flags in keep_sib_cases {
+            assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: flags.clone(), std_dirs: [std_d.clone()], style }) == .At { path: ndk_lld.clone() }
+        }
+        let op_cfg_lld = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-L", "--config=foo.cfg"], std_dirs: [std_d.clone()], style })
+        let op_cfg_argv = link_argv_with(rel_exe, LinkInputs { ld_flags: ["-L", "--config=foo.cfg"] }, "r.rsp", "r.tmp", op_cfg_lld, LinkKnobs { lto: .Thin })
+        ltt_assert_flag_before(op_cfg_argv, "--ld-path=$ndk_lld", "--config=foo.cfg", "")
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-Xlinker", "--as-needed"], keg_dirs: [keg_d.clone()], style }) == .At { path: keg_lld.clone() }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-L", "--config=foo.cfg"], keg_dirs: [keg_d.clone()], style }) == .At { path: keg_lld }
+        // `-Xarch_<arch>` driver options still trigger search/indirect handling.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-Xarch_x86_64", "-B/custom"], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: ["-Xarch_x86_64", "--config=foo.cfg"], keg23_dirs: [keg23_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-Xarch_x86_64", "--config=foo.cfg"], keg23_dirs: [keg23_d.clone()], style }) == .Absent
+
+        // Bare `@rsp` and `--config` skip kegs and unpin siblings without reading files; check emitted ordering.
+        let rsp_fuse = path_join_sep(dir, "fuse.rsp")
+        let rsp_bfd = path_join_sep(dir, "bfd.rsp")
+        let rsp_bad = path_join_sep(dir, "bad.rsp")
+        let rsp_miss_path = path_join_sep(dir, "missing.rsp")
+        write_rsp(rsp_fuse, "-fuse-ld=lld-22\n")?
+        write_rsp(rsp_bfd, "-fuse-ld=bfd\n")?
+        write_rsp(rsp_bad, "-fuse-ld=\"unterminated")?
+        let rsp_tok = "@$rsp_fuse"
+        let rsp_miss = "@$rsp_miss_path"
+        for tok in [rsp_tok.clone(), "@$rsp_bfd", "@$rsp_bad", rsp_miss.clone(), "--config=foo.cfg"] {
+            let r_keg = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: [tok.clone()], keg23_dirs: [keg23_d.clone()], keg_dirs: [keg_d.clone()], style })
+            assert r_keg == .Absent
+            let argv = link_argv_with(rel_exe, LinkInputs { ld_flags: [tok.clone()] }, "r.rsp", "r.tmp", r_keg, LinkKnobs { lto: .Thin })
+            ltt_assert_no_linker_flag_before(argv, tok)
+        }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["--config", "foo.cfg"], keg23_dirs: [keg23_d.clone()], style }) == .Absent
+        // Sibling-only hosts skip kegs and unpin the sibling on bare `@rsp` / `--config` (matching
+        // `PATH`/`std_dirs` behavior) so compile-side ThinLTO bitcode stays paired with link-side
+        // `-flto=thin` and CDylib `-Wl,--undefined-version` without emitting `--ld-path=`.
+        let compile_sib = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), style })
+        assert compile_sib == .At { path: ndk_lld } && lto_clang_flag(.Thin) == .Some("-flto=thin")
+        let rsp_bfd_tok = "@$rsp_bfd"
+        let sib_bare_cases: Vec<Vec<str>> = [[rsp_tok.clone()], [rsp_bfd_tok], ["--config", rsp_bfd.clone()], ["--config=$rsp_bfd"]]
+        for flags in sib_bare_cases {
+            let r_sib = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: flags.clone(), keg23_dirs: [keg23_d.clone()], style })
+            assert r_sib == .Lld
+            let ex = link_argv_with(rel_exe, LinkInputs { ld_flags: flags.clone() }, "r.rsp", "r.tmp", r_sib, LinkKnobs { lto: .Thin })
+            let cd = link_argv_with(rel_cd, LinkInputs { ld_flags: flags.clone() }, "r.rsp", "r.tmp", r_sib, LinkKnobs { lto: .Thin })
+            ltt_assert_flag_before(ex, "-fuse-ld=lld", flags[0u64], "--ld-path=")
+            assert ex.contains("-flto=thin") && ex.contains("-Wl,--icf=safe") && ex.contains("-Wl,--no-dependent-libraries")
+            ltt_assert_flag_before(cd, "-fuse-ld=lld", flags[0u64], "--ld-path=")
+            assert cd.contains("-flto=thin") && cd.contains("-Wl,--undefined-version")
+        }
+        let r_sib21 = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: multi_cc.clone(), ld_flags: [rsp_tok.clone()], keg23_dirs: [keg23_d.clone()], style })
+        assert r_sib21 == .Versioned { ver: 21u64 }
+        let sib21_cd = link_argv_with(rel_cd, LinkInputs { ld_flags: [rsp_tok.clone()] }, "r.rsp", "r.tmp", r_sib21, LinkKnobs { lto: .Thin })
+        ltt_assert_flag_before(sib21_cd, "-fuse-ld=lld-21", rsp_tok, "--ld-path=")
+        assert sib21_cd.contains("-flto=thin") && sib21_cd.contains("-Wl,--undefined-version")
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: [rsp_tok.clone()], compiler_path_set: true, keg23_dirs: [keg23_d.clone()], keg_dirs: [keg_d.clone()], style }) == .Absent
+        // Manifest validation rejects all indirect/search/override `ld_flags`; allowed manifest flags add no extra behavior.
+        for bad in ["@args.rsp", "--config", "--config=foo.cfg", "-B/custom", "--prefix=/custom", "-fuse-ld=bfd", "-fuse-ld=lld", "--ld-path=/x", "-Xarch_x86_64"] {
+            assert !pkg_link_ok("ld_flags", bad)
+        }
+        let manifest_flags: Vec<str> = ["-pthread", "-L/usr/lib", "-Wl,-rpath,/usr/lib"]
+        for ok_f in manifest_flags { assert pkg_link_ok("ld_flags", ok_f) }
+        let mf_scan = ld_flags_scan(manifest_flags)
+        assert mf_scan.selection is .Default && !mf_scan.has_search && !mf_scan.has_indirect
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: manifest_flags, std_dirs: [std_d.clone()], style }) == compile_sib
+        // With `PATH`/`std_dirs` `ld.lld*`, existing unpinned fallback is preserved ahead of `@rsp` / `--config`.
+        let r_cp_path = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc.clone(), ld_flags: [rsp_tok.clone()], path_env: std_d.clone(), compiler_path_set: true, keg23_dirs: [keg23_d.clone()], style })
+        assert r_cp_path == .Versioned { ver: 21u64 }
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: [rsp_tok.clone()] }, "r.rsp", "r.tmp", r_cp_path, LinkKnobs { lto: .Thin }), "-fuse-ld=lld-21", rsp_tok, "--ld-path=")
+        let r_path = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: [rsp_tok.clone()], path_env: std_d, keg23_dirs: [keg23_d.clone()], style })
+        assert r_path == .Versioned { ver: 21u64 }
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: [rsp_tok.clone()] }, "r.rsp", "r.tmp", r_path, LinkKnobs { lto: .Thin }), "-fuse-ld=lld-21", rsp_tok, "--ld-path=")
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: [rsp_tok.clone()], path_env: keg_d.clone(), keg23_dirs: [keg23_d.clone()], style }) == .Lld
+        let rsp_abs_cases: Vec<Vec<str>> = [["-L", rsp_tok.clone()], ["-Xlinker", rsp_tok.clone()], ["-B/custom", rsp_tok.clone()], ["--ld-path=/custom/ld.lld", rsp_tok.clone()]]
+        for flags in rsp_abs_cases {
+            assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: flags.clone(), keg23_dirs: [keg23_d.clone()], style }) == .Absent
+        }
+        // Explicit `-fuse-ld=` paired with `@rsp` or `--config` keeps LTO & CDylib `--undefined-version` (and stays `.Absent` when no `lld` exists).
+        let r_fr = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", rsp_tok.clone()], keg23_dirs: [keg23_d.clone()], style })
+        assert r_fr == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: [rsp_tok.clone(), "-fuse-ld=lld-22"], keg_dirs: [keg_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["--config", "foo.cfg", "-fuse-ld=lld-22"], keg_dirs: [keg_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", "--config=foo.cfg"], keg_dirs: [keg_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", "--config", "foo.cfg"], keg_dirs: [keg_d.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: ndk_cc, ld_flags: ["-fuse-ld=lld-22", "--config=foo.cfg"], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: multi_cc, ld_flags: ["-fuse-ld=lld-22", rsp_tok.clone()], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", "--config=foo.cfg"], style }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", rsp_tok.clone()], compiler_path_set: true, keg_dirs: [keg_d], style }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc.clone(), ld_flags: ["-fuse-ld=lld-22", rsp_tok.clone()], style }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: no_cc, ld_flags: ["-fuse-ld=bfd", rsp_tok.clone()], keg23_dirs: [keg23_d], style }) == .Absent
+        let fr_exe = link_argv_with(rel_exe, LinkInputs { ld_flags: ["-fuse-ld=lld-22", rsp_tok.clone()] }, "r.rsp", "r.tmp", r_fr, LinkKnobs { lto: .Thin })
+        ltt_assert_flag_before(fr_exe, "-fuse-ld=lld", "-fuse-ld=lld-22", "--ld-path=")
+        assert fr_exe.contains("-flto=thin") && fr_exe.contains("-Wl,--icf=safe")
+        let fr_cd = link_argv_with(rel_cd, LinkInputs { ld_flags: [rsp_tok.clone(), "-fuse-ld=lld-22"] }, "r.rsp", "r.tmp", r_fr, LinkKnobs { lto: .Thin })
+        ltt_assert_flag_before(fr_cd, "-fuse-ld=lld", rsp_tok, "--ld-path=")
+        assert fr_cd.contains("-flto=thin") && fr_cd.contains("-Wl,--undefined-version")
+    }
+}
+
+test "POSIX non-Android ELF sibling lld canonicalizes clang and infers cc_dir major" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let raw_dir = scratch_work_dir("elf-sib-sym")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = android_ndk_try_canonicalize(raw_dir) ?? raw_dir.clone()
+        let std_d = "$dir/std"
+        let std_alias = "$dir/bin"
+        let ndk_r29 = "$dir/ndk-r29/bin"
+        let alias_d = "$dir/alias"
+        let deb_d = "$dir/usr/lib/llvm-21/bin"
+        let deb_bin = "$dir/usr/bin"
+        let llvm18_bin = "$dir/usr/lib/llvm-18.1/bin"
+        let llvm18_nd = "$dir/usr/lib/llvm18/bin"
+        let llvm19_bin = "$dir/usr/lib/llvm-19/bin"
+        let llvm22_bin = "$dir/usr/lib/llvm-22/bin"
+        let cellar18 = "$dir/homebrew/Cellar/lld/18.1.0/bin"
+        for d in [std_d.clone(), ndk_r29.clone(), alias_d.clone(), deb_d.clone(), deb_bin.clone(), llvm18_bin.clone(), llvm18_nd.clone(), llvm19_bin.clone(), llvm22_bin.clone(), cellar18.clone(), "$dir/mix-a", "$dir/mix-b", "$dir/mix-c", "$dir/mix-d", "$dir/mix-e", "$dir/mix-f", "$dir/ccache", "$dir/ccache-real", "$dir/noexec", "$dir/dangle", "$dir/opt-ok/llvm-21/bin", "$dir/opt-old/llvm-21/bin", "$dir/opt-leaf/llvm-21/bin", "$dir/opt-hop/llvm-21/bin", "$dir/opt-cellar/llvm-21/bin", "$dir/opt-new/llvm-21/bin", "$dir/opt-exp-old/llvm-21/bin", "$dir/opt-exp-new/llvm-18/bin", "$dir/opt-unver/llvm/bin"] {
+            std.os.mkdir_all(d)?
+        }
+        for f in ["$std_d/ld.lld-19", "$std_d/ld.lld-22", "$std_d/ld.lld", "$std_d/clang", "$ndk_r29/clang-21", "$ndk_r29/lld", "$alias_d/ld.lld", "$deb_d/clang", "$deb_d/lld", "$llvm18_bin/lld", "$llvm18_nd/lld", "$llvm19_bin/lld", "$llvm22_bin/lld", "$cellar18/lld", "$dir/mix-a/clang-21.1", "$dir/mix-a/ld.lld-18.1", "$dir/mix-b/clang-21", "$dir/mix-c/clang-21", "$dir/mix-d/clang-21", "$dir/mix-e/clang-21", "$dir/mix-e/lld", "$dir/mix-f/clang-21.1", "$dir/mix-f/ld.lld-21.0", "$dir/ccache-real/ccache", "$dir/ccache-real/ld.lld", "$dir/noexec/clang", "$dir/dangle/clang", "$dir/opt-ok/llvm-21/bin/clang", "$dir/opt-ok/llvm-21/bin/lld", "$dir/opt-old/llvm-21/bin/clang", "$dir/opt-leaf/llvm-21/bin/clang", "$dir/opt-leaf/llvm-21/bin/ld.lld-18.1", "$dir/opt-hop/llvm-21/bin/clang", "$dir/opt-hop/llvm-21/bin/lld", "$dir/opt-cellar/llvm-21/bin/clang", "$dir/opt-new/llvm-21/bin/clang", "$dir/opt-exp-old/llvm-21/bin/clang-18", "$dir/opt-exp-new/llvm-18/bin/clang-21", "$dir/opt-unver/llvm/bin/clang"] {
+            ht_write_exec(f, true)?
+        }
+        ht_write_exec("$dir/noexec/ld.lld", false)?
+        ltt_symlink(dir, "std", "bin")?
+        ltt_symlink(ndk_r29, "clang-21", "clang")?
+        ltt_symlink(ndk_r29, "lld", "ld.lld")?
+        ltt_symlink(alias_d, "$ndk_r29/clang", "clang")?
+        ltt_symlink(deb_d, "lld", "ld.lld")?
+        ltt_symlink(deb_bin, "../lib/llvm-21/bin/clang", "clang-21")?
+        ltt_symlink("$dir/mix-a", "ld.lld-18.1", "ld.lld")?
+        ltt_symlink("$dir/mix-b", "$llvm18_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/mix-c", "$llvm18_nd/lld", "ld.lld")?
+        ltt_symlink("$dir/mix-d", "$llvm22_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/mix-e", "lld", "ld.lld-18")?
+        ltt_symlink("$dir/mix-e", "ld.lld-18", "ld.lld")?
+        ltt_symlink("$dir/mix-f", "ld.lld-21.0", "ld.lld")?
+        ltt_symlink("$dir/ccache", "$dir/ccache-real/ccache", "clang")?
+        ltt_symlink("$dir/dangle", "missing-lld", "ld.lld")?
+        ltt_symlink("$dir/opt-ok/llvm-21/bin", "lld", "ld.lld")?
+        ltt_symlink("$dir/opt-old/llvm-21/bin", "$llvm18_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/opt-leaf/llvm-21/bin", "ld.lld-18.1", "ld.lld")?
+        ltt_symlink("$dir/opt-hop/llvm-21/bin", "lld", "ld.lld-18")?
+        ltt_symlink("$dir/opt-hop/llvm-21/bin", "ld.lld-18", "ld.lld")?
+        ltt_symlink("$dir/opt-cellar/llvm-21/bin", "$cellar18/lld", "ld.lld")?
+        ltt_symlink("$dir/opt-new/llvm-21/bin", "$llvm22_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/opt-exp-old/llvm-21/bin", "$llvm18_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/opt-exp-new/llvm-18/bin", "$llvm19_bin/lld", "ld.lld")?
+        ltt_symlink("$dir/opt-unver/llvm/bin", "$llvm18_bin/lld", "ld.lld")?
+
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$std_alias/clang", std_dirs: [std_alias] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$ndk_r29/clang", std_dirs: [std_d.clone()] }) == .At { path: "$ndk_r29/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$alias_d/clang", std_dirs: [std_d.clone()] }) == .At { path: "$ndk_r29/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$deb_bin/clang-21", std_dirs: [deb_bin, std_d.clone()] }) == .At { path: "$deb_d/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-a/clang-21.1", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-b/clang-21", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-b/clang-21", std_dirs: ["$dir/mix-b"] }) == .Lld
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-c/clang-21", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-d/clang-21", std_dirs: [std_d.clone()] }) == .At { path: "$dir/mix-d/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-e/clang-21", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/mix-f/clang-21.1", std_dirs: [std_d.clone()] }) == .At { path: "$dir/mix-f/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/ccache/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/noexec/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/dangle/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-ok/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .At { path: "$dir/opt-ok/llvm-21/bin/ld.lld" }
+        assert elf_lld_sibling_check("$dir/opt-ok/llvm-21/bin/ld.lld", "$dir/opt-ok/llvm-21/bin/", .None, .Posix) is .Usable
+        assert elf_lld_sibling_check("$dir/opt-old/llvm-21/bin/ld.lld", "$dir/opt-old/llvm-21/bin", .None, .Posix) is .Stale { .. }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-old/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-leaf/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-hop/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-cellar/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-new/llvm-21/bin/clang", std_dirs: [std_d.clone()] }) == .At { path: "$dir/opt-new/llvm-21/bin/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-exp-old/llvm-21/bin/clang-18", std_dirs: [std_d.clone()] }) == .At { path: "$dir/opt-exp-old/llvm-21/bin/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-exp-new/llvm-18/bin/clang-21", std_dirs: [std_d.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$dir/opt-unver/llvm/bin/clang", std_dirs: [std_d] }) == .At { path: "$dir/opt-unver/llvm/bin/ld.lld" }
+    }
+}
+
+test "POSIX non-Android ELF stale-sibling veto, file identity, and fallback continuation" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let raw_dir = scratch_work_dir("elf-sib-veto")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let dir = android_ndk_try_canonicalize(raw_dir) ?? raw_dir.clone()
+        let rel_exe = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: .Release, target: LINUX_X64 }
+
+        let rej21 = "$dir/rej-opt/llvm-21/bin"
+        let rej21_alias = "$dir/rej-opt/llvm-21-alias/bin"
+        let rej23 = "$dir/rej-opt/llvm-23/bin"
+        let llvm18 = "$dir/usr/lib/llvm-18.1/bin"
+        let ext_opt = "$dir/ext-opt/llvm-21/bin"
+        let ext_cc = "$dir/ext-cc/llvm-21/bin"
+        let alias_pin = "$dir/alias-pin/bin"
+        let alias_rev = "$dir/alias-rev/bin"
+        let mixed_ok = "$dir/mixed-ok/bin"
+        let mixed_dot = "$dir/mixed-dot/bin"
+        let older_only = "$dir/older-only/llvm-21/bin"
+        let good_plain = "$dir/good-plain/bin"
+        let good_v22 = "$dir/good-v22/bin"
+        let good_v19 = "$dir/good-v19/bin"
+        let good_keg = "$dir/good-keg/bin"
+        let keg23 = "$dir/keg23/bin"
+        for d in [rej21.clone(), rej23.clone(), llvm18.clone(), ext_opt.clone(), ext_cc.clone(), alias_pin.clone(), alias_rev.clone(), mixed_ok.clone(), mixed_dot.clone(), older_only.clone(), good_plain.clone(), good_v22.clone(), good_v19.clone(), good_keg.clone(), keg23.clone()] {
+            std.os.mkdir_all(d)?
+        }
+        for f in ["$rej21/clang", "$rej21/ld.lld-18", "$rej23/clang", "$rej23/ld.lld-18", "$llvm18/lld", "$ext_opt/clang", "$ext_cc/clang", "$alias_pin/clang-21", "$alias_pin/lld", "$alias_rev/clang-21", "$alias_rev/lld", "$mixed_ok/clang-21", "$mixed_ok/ld.lld-21", "$mixed_ok/ld.lld-18", "$mixed_dot/clang-21.1", "$mixed_dot/ld.lld-21.1", "$mixed_dot/ld.lld-18", "$older_only/clang", "$older_only/clang-21", "$older_only/ld.lld-18", "$good_plain/ld.lld", "$good_v22/ld.lld-22", "$good_v19/ld.lld-19", "$good_keg/ld.lld", "$keg23/ld.lld"] {
+            ht_write_exec(f, true)?
+        }
+        ltt_symlink("$dir/rej-opt", "llvm-21", "llvm-21-alias")?
+        ltt_symlink(rej21, "ld.lld-18", "ld.lld")?
+        ltt_symlink(rej23, "ld.lld-18", "ld.lld")?
+        ltt_symlink(llvm18, "lld", "ld.lld")?
+        ltt_symlink(ext_opt, "$llvm18/lld", "ld.lld")?
+        ltt_symlink(ext_cc, "$llvm18/lld", "ld.lld-18")?
+        ltt_symlink(alias_pin, "lld", "ld.lld-18")?
+        ltt_symlink(alias_pin, "ld.lld-18", "ld.lld-21")?
+        ltt_symlink(alias_pin, "lld", "ld.lld")?
+        ltt_symlink(alias_rev, "lld", "ld.lld-21")?
+        ltt_symlink(alias_rev, "lld", "ld.lld-18")?
+        ltt_symlink(alias_rev, "ld.lld-18", "ld.lld")?
+        ltt_symlink(mixed_ok, "ld.lld-18", "ld.lld")?
+        ltt_symlink(mixed_dot, "ld.lld-18", "ld.lld")?
+
+        // Direct PATH, bare clang, keg_dirs, aliased keg, keg23, COMPILER_PATH, -B, external keg.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: rej21.clone() }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "clang", path_env: rej21.clone() }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", keg_dirs: [rej21.clone()] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", keg_dirs: [rej21_alias] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej23/clang", keg23_dirs: [rej23] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: rej21.clone(), compiler_path_set: true, keg_dirs: [rej21.clone()] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-B/custom"], path_env: rej21.clone(), keg_dirs: [rej21.clone()] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$ext_opt/clang", keg_dirs: [ext_opt, llvm18.clone(), good_keg.clone()] }) == .At { path: "$good_keg/ld.lld" }
+        // Case-insensitive APFS alias of `rej21` is also vetoed via `FileId`.
+        let rej21_upper = "$dir/REJ-OPT/LLVM-21/BIN"
+        if link_path_exists("$rej21_upper/ld.lld") {
+            assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", keg_dirs: [rej21_upper.clone()] }) == .Absent
+            assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: rej21_upper }) == .Absent
+        }
+        // Fail closed when canonicalization returns `.None` (ELOOP, empty, missing before `..`) and `rejected` is non-empty.
+        ltt_symlink(dir, "self-loop", "self-loop")?
+        let .Some(rk) = elf_file_key("$rej21/ld.lld-18", .Posix) else { assert false; return }
+        let test_r = ElfLldResolver { cc_dir: "", rejected: [rk], fuse_override: .None, pin_mode: .AllowPin, skip_kegs: false, path_dirs: [], std_dirs: [], style: .Posix }
+        assert elf_file_key("$dir/self-loop", .Posix) is .None
+        assert elf_resolver_is_rejected(test_r, "$dir/self-loop")
+        assert elf_resolver_is_rejected(test_r, "")
+        assert elf_resolver_is_rejected(test_r, "$dir/missing/../x")
+
+        // Pinned sibling aliasing rejected target (`ld.lld-21 -> ld.lld-18 -> lld` and `ld.lld -> lld`, both orders) is vetoed.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$alias_pin/clang-21", std_dirs: [good_v22.clone()] }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$alias_pin/clang-21", path_env: alias_pin }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$alias_rev/clang-21", path_env: alias_rev }) == .Absent
+
+        // Shadowed unpinned `ld.lld` is conservatively skipped (no pinning); falls through to keg or `Absent`.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: "$rej21:$good_plain" }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: good_plain.clone() }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: "$rej21:$good_plain", keg_dirs: [rej21.clone(), good_keg.clone()] }) == .At { path: "$good_keg/ld.lld" }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: "$rej21:$good_v22" }) == .Versioned { ver: 22u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", path_env: "$rej21:$good_v19" }) == .Versioned { ver: 19u64 }
+
+        // Unusable keg23 under open-ambiguous `-fuse-ld=` is skipped and continues into `LLD_FALLBACK_VERSIONS`.
+        let cont_l = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-L", "/usr/lib", "-fuse-ld=lld-22"], std_dirs: [good_v22.clone()], keg23_dirs: [keg23.clone()] })
+        assert cont_l == .Versioned { ver: 22u64 }
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: ["-L", "/usr/lib", "-fuse-ld=lld-22"] }, "r.rsp", "r.tmp", cont_l, LinkKnobs { lto: .Thin }), "-fuse-ld=lld-22", "-fuse-ld=lld-22", "--ld-path=")
+        let cont_rsp = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["@args.rsp", "-fuse-ld=lld-22"], path_env: good_v22.clone(), keg23_dirs: [keg23] })
+        assert cont_rsp == .Versioned { ver: 22u64 }
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: ["@args.rsp", "-fuse-ld=lld-22"] }, "r.rsp", "r.tmp", cont_rsp, LinkKnobs { lto: .Thin }), "-fuse-ld=lld-22", "@args.rsp", "--ld-path=")
+
+        // Usable `ld.lld-21` + stale plain `ld.lld -> ld.lld-18` keeps unshadowed `Versioned { 21 }` + LTO.
+        let mixed_cases: Vec<Vec<str>> = [["-I", "-fuse-ld=lld-22"], ["-B/custom", "-fuse-ld=lld-22"], ["-fuse-ld=lld-22", "@args.rsp"]]
+        for flags in mixed_cases {
+            assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_ok/clang-21", ld_flags: flags.clone(), keg_dirs: [good_keg.clone()] }) == .Versioned { ver: 21u64 }
+        }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_ok/clang-21", ld_flags: ["-B/custom"] }) == .Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_ok/clang-21", ld_flags: ["-B/custom"], keg_dirs: [good_keg.clone()] }) == .At { path: "$good_keg/ld.lld" }
+        // Dotted-only `ld.lld-21.1` + stale plain `ld.lld` falls through to unshadowed `ld.lld-22`, else `Absent`.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_dot/clang-21.1", ld_flags: ["-B/custom"] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_dot/clang-21.1", ld_flags: ["@args.rsp"] }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$mixed_dot/clang-21.1", ld_flags: ["-L", "/usr/lib", "-fuse-ld=lld-22"], path_env: good_v22 }) == .Versioned { ver: 22u64 }
+        // Unprobed older versioned sibling `ld.lld-18` (no `ld.lld` symlink) is vetoed on `PATH`.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$older_only/clang", path_env: older_only.clone() }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$older_only/clang-21", path_env: older_only }) == .Absent
+        // `PATH` first-hit shadow vetoes keg downgrade; unshadowed front-of-`PATH` beats rejected `std_dirs`.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$ext_cc/clang", ld_flags: ["-I", "-fuse-ld=lld-22"], path_env: llvm18.clone(), keg_dirs: [good_keg.clone()] }) == .Absent
+        let front = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$ext_cc/clang", ld_flags: ["@args.rsp"], path_env: "$good_plain:$llvm18", std_dirs: [llvm18.clone()] })
+        assert front == .Lld
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: ["@args.rsp"] }, "r.rsp", "r.tmp", front, LinkKnobs { lto: .Thin }), "-fuse-ld=lld", "@args.rsp", "--ld-path=")
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$ext_cc/clang", ld_flags: ["@args.rsp"], std_dirs: [llvm18] }) == .Absent
+
+        // `--config` makes `-fuse-ld=lld` open ambiguous, so `$rej21`'s stale `ld.lld` veto still applies.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-fuse-ld=lld", "--config=foo.cfg"], path_env: rej21.clone() }) == .Absent
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-fuse-ld=lld", "--config", "foo.cfg"], path_env: rej21.clone() }) == .Absent
+        // Explicit user overrides still win even when naming the rejected version or path.
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-fuse-ld=lld-18"], path_env: rej21.clone(), keg23_dirs: [good_keg.clone()] }) == .Versioned { ver: 18u64 }
+        assert resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["-fuse-ld=lld"], path_env: rej21.clone() }) == .Lld
+        let exp_ldp = resolve_elf_lld_for_cc(ElfLldQuery { cc_path: "$rej21/clang", ld_flags: ["--ld-path=$rej21/ld.lld"], path_env: rej21.clone(), keg23_dirs: [good_keg.clone()] })
+        ltt_assert_flag_before(link_argv_with(rel_exe, LinkInputs { ld_flags: ["--ld-path=$rej21/ld.lld"] }, "r.rsp", "r.tmp", exp_ldp, LinkKnobs { lto: .Thin }), "--ld-path=$good_keg/ld.lld", "--ld-path=$rej21/ld.lld", "")
+    }
+}
