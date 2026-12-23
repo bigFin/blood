@@ -672,7 +672,10 @@ priv fn emit_unit_leaves(input: UnitInput, m: BirModule, target: LlvmTarget, mut
             }
             .None => .None
         }
-        let lrun = FnEmit { ctx: FnCtx { f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings, recoverable_handles: input.recoverable_handles, never_static: lns, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: move cur_target_attrs, monotonic_contracts: input.monotonic_contracts, with_cap_defs: with_cap_defs.clone(), spin_loop_hint: spin_hint_def is .Some(sd) && ldef == sd }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops: move lops, scan: check_scan(), loop_hint: LoopHint.Normal, inline_attr: inline_attr, linkage: IrLinkage.AvailableExternally, source: leaf_source, decl_attrs: input.leaves[li].decl_attrs.clone(), preempt: input.leaves[li].preempt }
+        let leaf_unit_name = if input.leaves[li].preempt {
+            for cc in input.callees { if cc.def == ldef { break cc.syms.unit_name.clone() } } else { "" }
+        } else { "" }
+        let lrun = FnEmit { ctx: FnCtx { f: move lf, target, abi: labi, ownership: move lown, strings: move cur_strings, recoverable_handles: input.recoverable_handles, never_static: lns, simd_isa: input.simd_isa, simd_dotprod: target_has_dotprod(target, input.target_attrs), rt_mode: input.rt_mode, target_attrs: move cur_target_attrs, monotonic_contracts: input.monotonic_contracts, with_cap_defs: with_cap_defs.clone(), spin_loop_hint: spin_hint_def is .Some(sd) && ldef == sd }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops: move lops, scan: check_scan(), loop_hint: LoopHint.Normal, inline_attr: inline_attr, linkage: IrLinkage.AvailableExternally, source: leaf_source, decl_attrs: input.leaves[li].decl_attrs.clone(), preempt: input.leaves[li].preempt, unit_name: leaf_unit_name }
         let leaf_def = match classify_std_box_primitive_in_module(m, lrun.ctx.f) {
             Option.Some(prim) => emit_std_box_primitive(mut e, mut lrun, m, prim)?
             Option.None => emit_function(mut e, mut lrun, m)?

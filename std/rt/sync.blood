@@ -96,7 +96,7 @@ priv shareable extern service PoolSysWin { @c_symbol("blood_rt_pool_entry_win") 
 @target(os = "linux", os = "macos", os = "windows")
 priv shareable extern service PoolHookSys { @c_symbol("blood_rt_pool_hook") fn hook() -> std.ffi.CFn<u64>; }
 
-@target(os = "linux", os = "macos", os = "windows")
+@target(os: "linux", os: "macos", os: "windows")
 priv shareable extern service PreemptPollSys { @c_symbol("blood_rt_preempt_poll") fn poll() -> std.ffi.CFn<u64>; }
 
 @target(os = "linux", os = "macos", os = "windows")
@@ -114,7 +114,7 @@ priv fn pool_hook_addr() -> u64 {
         if false { let _ = pool_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64); pool_preempt_poll() }
         // Keep an explicit relocation to `blood_rt_preempt_poll` so any binary mapping a pool page
         // (`PoolTasks` or `OffPoolTasks`) pulls the strong hook alongside `pool_hook_entry`.
-        let _ = std.u64.black_box(std.ffi.CFn.raw(provide { PreemptPollSys } { PreemptPollSys.poll() }));
+        let _ = std.u64.black_box(std.ffi.CFn.raw(provide { PreemptPollSys } { PreemptPollSys.poll() }))
         std.ffi.CFn.raw(provide { PoolHookSys } { PoolHookSys.hook() })
     }
 }
@@ -3375,8 +3375,12 @@ pub fn pool_preempt_poll() {
     if tls_get(std.sync.TLS_HELD_MUTEX) != 0u64 { return () }
     if tls_get(264u64) != 0u64 { return () }
     std.rt.atomic_store_at<u64>(pp, 0u64, std.sync.Ordering.Release);
-    tls_set(TLS_FLAGS, fl | TLS_FLAG_PREEMPT_ACTIVE);
-    defer { tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64)); };
+    let saved_err = rt_platform_err_save()
+    tls_set(TLS_FLAGS, fl | TLS_FLAG_PREEMPT_ACTIVE)
+    defer {
+        rt_platform_err_restore(saved_err)
+        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFF))
+    }
     let tok: BlockToken = enter_blocking(BlockKind.Readiness);
     if block_token_held(tok) {
         let cell = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };

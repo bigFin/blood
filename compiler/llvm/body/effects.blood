@@ -9,14 +9,24 @@ namespace compiler;
 /// follows once its block order proves it cannot loop; a body that can trap or reach FFI, an
 /// indirect call or a park keeps both away. The text is empty or ends in one space, ready to sit
 /// before `#0`.
-pub fn fn_effect_attrs(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, linkage: IrLinkage) -> str {
-    let effect = fn_effect_summary(m, mut memo, f, abi, ownership, bounds, steps)
-    let out: str = render_memory_attrs(effect.memory)
+/// Weakens `effect` when preemption safepoints may run on a non-excluded unit whose body is
+/// not proved to return: loop-backedge polling reads TLS and may call into the scheduler.
+pub fn preempt_effect_of(effect: FnEffect, preempt: bool) -> FnEffect {
+    if preempt && !effect.willreturn { FnEffect { memory: .Impure, willreturn: false } } else { effect }
+}
+
+/// Renders the LLVM definition attributes for `effect` and `linkage`.
+pub fn render_fn_def_effect_attrs(effect: FnEffect, linkage: IrLinkage) -> str {
+    let out = render_memory_attrs(effect.memory)
     // An `available_externally` copy is emitted into another unit's shard so its inliner sees the
     // body, and the linker drops it: what the program promises is the owning definition's line.
-    if linkage is IrLinkage.AvailableExternally { return out }
+    if linkage is .AvailableExternally { return out }
     if effect.willreturn { out.push("willreturn mustprogress ") }
     out
+}
+
+pub fn fn_effect_attrs(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, linkage: IrLinkage) -> str {
+    render_fn_def_effect_attrs(fn_effect_summary(m, mut memo, f, abi, ownership, bounds, steps), linkage)
 }
 
 /// The sound effect summary [[fn_effect_attrs]] proves for one body: its memory class and whether

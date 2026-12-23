@@ -1,4 +1,4 @@
-/// Opt-in cooperative preemption safepoint LLVM IR emitters (Track C4).
+/// Cooperative preemption safepoint LLVM IR emitters.
 ///
 /// Hoists the worker's `ST_PREEMPT` flag pointer (`TLS_PREEMPT_PTR`, word 43 = `344`) once in the
 /// function prologue (falling back to a private read-only `@blood_preempt_zero` constant when
@@ -25,19 +25,22 @@ namespace compiler;
 /// Byte offset of `TLS_PREEMPT_PTR` inside `RtTls` (word 43; mirrors `std.rt.TLS_PREEMPT_PTR`).
 pub const PREEMPT_TLS_PTR_OFF: u64 = 344u64
 pub const PREEMPT_POLL_SYM: str = "@blood_rt_preempt_poll"
-pub const PREEMPT_DECL_POLL: str = "declare void @blood_rt_preempt_poll() cold noinline"
+pub const PREEMPT_DECL_POLL: str = "declare void @blood_rt_preempt_poll() cold noinline nounwind"
 pub const PREEMPT_ZERO_SYM: str = "@blood_preempt_zero"
 pub const PREEMPT_DEF_ZERO: str = "@blood_preempt_zero = internal constant i64 0, align 64"
 
+@derive(Copy, Eq)
+priv enum PreemptScope { User, RuntimeInternal }
+
 /// Returns `true` iff `f` may safely emit cooperative preemption safepoints.
-priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction, fe: FnEmitter, unit_name: str, is_runtime_internal: bool) -> bool {
-    (target_ptr_width(target) is PtrWidth.B64)
-        && !(rt_mode is RtMode.Library)
-        && (fe.steps is StepCount.Off)
+priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction, fe: FnEmitter, unit_name: str, scope: PreemptScope) -> bool {
+    (target_ptr_width(target) is .B64)
+        && !(rt_mode is .Library)
+        && (fe.steps is .Off)
         && !f.signal_safe
-        && (f.export_name is Option.None)
+        && (f.export_name is .None)
         && !f.uses_arena
-        && !is_runtime_internal
+        && (scope is .User)
         && !unit_name_is_step_uncounted(unit_name)
 }
 
@@ -45,7 +48,7 @@ priv fn preempt_register_decls(mut fe: FnEmitter, c: FnCtx) {
     let want: Vec<EmitRow> = [
         rt_cell_row(c.rt_mode, c.target, .Tls),
         global_row(PREEMPT_ZERO_SYM, PREEMPT_DEF_ZERO.clone(), true),
-        c_decl("blood_rt_preempt_poll", PREEMPT_DECL_POLL),
+        c_decl(RT_HOOK_PREEMPT_POLL, PREEMPT_DECL_POLL),
     ]
     for row in move want {
         let dup: bool = for i in 0u64..fe.traps.sites.len() {
@@ -79,13 +82,13 @@ priv fn preempt_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx, entry_labe
 
     out.push("pmp_ld_"); out.push_u64(n); out.push(":\n")
     out.push("  %pmp_pp_"); out.push_u64(n); out.push(" = getelementptr i8, ptr "); out.push(tp_ssa); out.push(", i64 "); out.push(off_s); push_inst_end(mut out, fe)
-    out.push("  %pmp_raw_"); out.push_u64(n); out.push(" = load ptr, ptr %pmp_pp_"); out.push_u64(n); out.push(", align 8\n")
-    out.push("  %pmp_nn_"); out.push_u64(n); out.push(" = icmp ne ptr %pmp_raw_"); out.push_u64(n); out.push(", null\n")
-    out.push("  %pmp_sel_"); out.push_u64(n); out.push(" = select i1 %pmp_nn_"); out.push_u64(n); out.push(", ptr %pmp_raw_"); out.push_u64(n); out.push(", ptr "); out.push(PREEMPT_ZERO_SYM); out.push("\n")
-    out.push("  br label %"); out.push(done_lbl); out.push("\n")
+    out.push("  %pmp_raw_"); out.push_u64(n); out.push(" = load ptr, ptr %pmp_pp_"); out.push_u64(n); out.push(", align 8"); push_inst_end(mut out, fe)
+    out.push("  %pmp_nn_"); out.push_u64(n); out.push(" = icmp ne ptr %pmp_raw_"); out.push_u64(n); out.push(", null"); push_inst_end(mut out, fe)
+    out.push("  %pmp_sel_"); out.push_u64(n); out.push(" = select i1 %pmp_nn_"); out.push_u64(n); out.push(", ptr %pmp_raw_"); out.push_u64(n); out.push(", ptr "); out.push(PREEMPT_ZERO_SYM); push_inst_end(mut out, fe)
+    out.push("  br label %"); out.push(done_lbl); push_inst_end(mut out, fe)
 
     out.push(done_lbl); out.push(":\n")
-    out.push("  "); out.push(out_ssa); out.push(" = phi ptr [ %pmp_sel_"); out.push_u64(n); out.push(", %pmp_ld_"); out.push_u64(n); out.push(" ], [ "); out.push(PREEMPT_ZERO_SYM); out.push(", %"); out.push(entry_label); out.push(" ]\n")
+    out.push("  "); out.push(out_ssa); out.push(" = phi ptr [ %pmp_sel_"); out.push_u64(n); out.push(", %pmp_ld_"); out.push_u64(n); out.push(" ], [ "); out.push(PREEMPT_ZERO_SYM); out.push(", %"); out.push(entry_label); out.push(" ]"); push_inst_end(mut out, fe)
     (out_ssa, done_lbl)
 }
 
@@ -97,11 +100,11 @@ priv fn preempt_emit_safepoint(mut out: str, mut fe: FnEmitter, ptr_ssa: str, co
     }
     let n: u64 = fresh_tmp(mut fe)
     let call_lbl: str = "pmp_call_$n"
-    out.push("  %pmp_v_"); out.push_u64(n); out.push(" = load atomic i64, ptr "); out.push(ptr_ssa); out.push(" monotonic, align 8\n")
-    out.push("  %pmp_hit_"); out.push_u64(n); out.push(" = icmp ne i64 %pmp_v_"); out.push_u64(n); out.push(", 0\n")
-    out.push("  br i1 %pmp_hit_"); out.push_u64(n); out.push(", label %"); out.push(call_lbl); out.push(", label %"); out.push(cont_label); out.push(", !prof !0\n")
+    out.push("  %pmp_v_"); out.push_u64(n); out.push(" = load atomic i64, ptr "); out.push(ptr_ssa); out.push(" monotonic, align 8"); push_inst_end(mut out, fe)
+    out.push("  %pmp_hit_"); out.push_u64(n); out.push(" = icmp ne i64 %pmp_v_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
+    out.push("  br i1 %pmp_hit_"); out.push_u64(n); out.push(", label %"); out.push(call_lbl); out.push(", label %"); out.push(cont_label); out.push(", !prof !0"); push_inst_end(mut out, fe)
     out.push(call_lbl); out.push(":\n")
     out.push("  call void "); out.push(PREEMPT_POLL_SYM); out.push("()"); push_inst_end(mut out, fe)
-    out.push("  br label %"); out.push(cont_label); out.push("\n")
+    out.push("  br label %"); out.push(cont_label); push_inst_end(mut out, fe)
     call_lbl
 }

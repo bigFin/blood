@@ -13270,3 +13270,32 @@ test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits 
         assert (st_resume & 127) == 0 && ((st_resume >> 8) & 255) == 0
     }
 }
+
+
+test "pool_preempt_poll preserves platform errno across an active yield poll" {
+    let os = std.os.target_os()
+    if (os != 0u8 && os != 1u8) || std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
+    let orig = rt_platform_err_save()
+    defer rt_platform_err_restore(orig)
+    let prev_pp = tls_get(TLS_PREEMPT_PTR)
+    let prev_exp = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let prev_mask = tls_get(TLS_MASK_DEPTH)
+    let page = pool_page()
+    if !pool_page_is_real(page) { return () }
+    let flag_box = JobEnv { cell: 1u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+    let flag_a = job_env_addr(flag_box)
+    defer {
+        tls_set(TLS_PREEMPT_PTR, prev_pp)
+        tls_set(std.sync.TLS_EXPORT_DEPTH, prev_exp)
+        tls_set(TLS_MASK_DEPTH, prev_mask)
+        let _ = std.u64.black_box(flag_a)
+    }
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    tls_set(TLS_MASK_DEPTH, prev_mask & (TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+    tls_set(TLS_PREEMPT_PTR, flag_a)
+    rt_platform_err_restore((orig.0, 1337i32))
+    assert rt_platform_err_save().1 == 1337i32
+    pool_preempt_poll()
+    assert std.rt.atomic_load_at<u64>(flag_a, .Acquire) == 0u64
+    assert rt_platform_err_save().1 == 1337i32
+}

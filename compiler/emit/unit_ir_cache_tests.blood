@@ -1917,3 +1917,113 @@ test "scan-table v19 separates os_tag keys, round-trips TargetReachScan, and pru
     assert merged_native.flags.target_dead_units.contains(u_dead_a)
     assert merged_native.flags.target_dead_units.contains(u_dead_b)
 }
+
+test "preempt: signal_safe round-trips in scan-table v19, emit_signal_cone follows C-symbol edges, and bundle_preempt_excluded catches nested generic lifted closures" {
+    let u_sig = blood.link.UnitId.Content { hash: uic_hash(996_001) }
+    let u_c_exp = blood.link.UnitId.Content { hash: uic_hash(996_002) }
+    let u_c_helper = blood.link.UnitId.Content { hash: uic_hash(996_003) }
+    let u_dead = blood.link.UnitId.Content { hash: uic_hash(996_004) }
+    let u_user = blood.link.UnitId.Content { hash: uic_hash(996_005) }
+
+    let inst = compiler.SymbolInstArgs {
+        op: .None,
+        types: compiler.SymbolTypeTree { nodes: [], args: [] },
+        impls: [],
+        bounds: [],
+        callbacks: [],
+    }
+    let base_gen = compiler.public_symbol("std.rt.gen_helper")
+    let base_gen_h = compiler.symbol_hash(base_gen)
+    let spec_gen = compiler.SymbolName.Public { qualified: "std.rt.gen_helper", inst: .Some(inst.clone()) }
+    let u_gen = blood.link.unit_id_name(spec_gen.clone())
+    let c1_base = compiler.lifted_symbol(base_gen_h, 0)
+    let c1_base_h = compiler.symbol_hash(c1_base)
+    let c1_spec = compiler.SymbolName.Lifted { parent: base_gen_h, ordinal: 0, inst: .Some(inst) }
+    let u_c1 = blood.link.unit_id_name(c1_spec.clone())
+    let c2 = compiler.lifted_symbol(c1_base_h, 0)
+    let u_c2 = blood.link.unit_id_name(c2.clone())
+    let hook_sym = compiler.public_symbol("std.rt.pool_preempt_poll")
+    let hook_uid = blood.link.unit_id_name(hook_sym.clone())
+
+    let units: Vec<blood.query.FinalUnit> = [
+        uic_merge_unit(996_001, 1),
+        uic_merge_unit(996_002, 2),
+        uic_merge_unit(996_003, 3),
+        uic_merge_unit(996_004, 4),
+        uic_merge_unit(996_005, 5),
+        blood.query.FinalUnit { id: u_gen, content: uic_hash(996_006), unit: blood.link.LinkUnit { id: uic_hash(996_006), unit: uic_unit(uic_hash(6), uic_body(1, 0)), refs: [], symbol: .Some(spec_gen) } },
+        blood.query.FinalUnit { id: u_c1, content: uic_hash(996_007), unit: blood.link.LinkUnit { id: uic_hash(996_007), unit: uic_unit(uic_hash(7), uic_body(1, 0)), refs: [], symbol: .Some(c1_spec) } },
+        blood.query.FinalUnit { id: u_c2, content: uic_hash(996_008), unit: blood.link.LinkUnit { id: uic_hash(996_008), unit: uic_unit(uic_hash(8), uic_body(1, 0)), refs: [], symbol: .Some(c2) } },
+    ]
+    let prog = blood.query.ClosedBundle {
+        entry: blood.query.BundleEntry.Main { lineage: blood.ingest.Lineage { hi: 0, lo: 1 }, name: "root", entry_unit: 0 },
+        ..uic_empty_bundle(units)
+    }
+    let empty_dead = Set.new<blood.link.UnitId>()
+    assert !emit_bundle_reaches_preempt_hook(prog, empty_dead)
+
+    let edges = Map.new<blood.link.UnitId, blood.link.UnitEdges>()
+    edges.insert(u_sig, uic_edge(u_sig, []))
+    edges.insert(u_c_exp, uic_edge(u_c_exp, [u_c_helper]))
+    edges.insert(u_c_helper, uic_edge(u_c_helper, []))
+    edges.insert(u_user, uic_edge(u_user, []))
+    let dead = Set.new<blood.link.UnitId>()
+    let _ = dead.insert(u_dead)
+    let reaches: Vec<TargetReachScan> = [
+        TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: ["sig_cb_c"], export_name: .None },
+        TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: [], export_name: .Some("sig_cb_c") },
+        TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: [], export_name: .None },
+        TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: [], export_name: .Some("sig_cb_c") },
+        TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: [], export_name: .None },
+    ]
+    let cone = emit_signal_cone(prog, edges, reaches.view_of(), dead, [u_sig])
+    assert cone.contains(u_sig) && cone.contains(u_c_exp) && cone.contains(u_c_helper)
+    assert !cone.contains(u_dead) && !cone.contains(u_user)
+
+    let excl = bundle_preempt_excluded(prog, [], cone)
+    let ex_set = Set.new<blood.link.UnitId>()
+    for e in excl { let _ = ex_set.insert(e) }
+    assert ex_set.contains(u_sig) && ex_set.contains(u_c_exp) && ex_set.contains(u_c_helper)
+    assert ex_set.contains(u_gen) && ex_set.contains(u_c1) && ex_set.contains(u_c2)
+
+    // signal_safe round-trips through scan-table v19 and toggling signal_safe updates signal_cone without changing helper body.
+    let rows_off: Vec<CachedUnitScan> = [
+        CachedUnitScan { edges: uic_edge(u_sig, [u_dead]), target_reach: TargetReachScan { pruned_callees: .Some([]), pruned_any: true, c_syms: ["sig_cb_c"], export_name: .None }, signal_safe: false, ..uic_merge_row(996_001, false, .None, .None) },
+        CachedUnitScan { edges: uic_edge(u_c_exp, [u_c_helper]), target_reach: reaches[1].clone(), ..uic_merge_row(996_002, false, .None, .None) },
+        CachedUnitScan { edges: uic_edge(u_c_helper, []), target_reach: reaches[2].clone(), ..uic_merge_row(996_003, false, .None, .None) },
+        CachedUnitScan { edges: uic_edge(u_dead, []), target_reach: TargetReachScan { pruned_callees: .None, pruned_any: false, c_syms: [], export_name: .Some("dead_sig_cb") }, ..uic_merge_row(996_004, false, .None, .None) },
+        CachedUnitScan { edges: uic_edge(u_user, []), target_reach: reaches[4].clone(), ..uic_merge_row(996_005, false, .None, .None) },
+    ]
+    let rows_on = rows_off.clone()
+    rows_on[0].signal_safe = true
+    let prog5 = blood.query.ClosedBundle {
+        entry: blood.query.BundleEntry.Main { lineage: blood.ingest.Lineage { hi: 0, lo: 1 }, name: "root", entry_unit: 0 },
+        ..uic_empty_bundle([
+            uic_merge_unit(996_001, 1), uic_merge_unit(996_002, 2), uic_merge_unit(996_003, 3),
+            uic_merge_unit(996_004, 4), uic_merge_unit(996_005, 5),
+        ])
+    }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "scan-sig")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let path = emit_scan_file_path(dir, false)
+        assert emit_scan_file_save_rows(path, rows_on.clone(), EMIT_SCAN_FILE_MAX_BYTES)
+        let loaded = emit_scan_file_load_verified(path)
+        let .Some(got) = loaded.rows.lookup(uic_hash(996_001)) else { assert false; return }
+        assert got.signal_safe
+    }
+    let cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+    let m_off = emit_scan_merge(prog5, false, ScanRows { rows: rows_off, sigs: [], all_refs: [], hits: 5, misses: 0 }, mut cache)?
+    let m_on = emit_scan_merge(prog5, false, ScanRows { rows: rows_on, sigs: [], all_refs: [], hits: 5, misses: 0 }, mut cache)?
+    assert !m_off.flags.signal_cone.contains(u_c_helper)
+    assert m_on.flags.signal_cone.contains(u_sig) && m_on.flags.signal_cone.contains(u_c_exp) && m_on.flags.signal_cone.contains(u_c_helper)
+    assert !m_on.flags.signal_cone.contains(u_dead) && !m_on.flags.signal_cone.contains(u_user)
+
+    let prog_hook = uic_empty_bundle([
+        blood.query.FinalUnit { id: hook_uid, content: uic_hash(996_009), unit: blood.link.LinkUnit { id: uic_hash(996_009), unit: uic_unit(uic_hash(9), uic_body(1, 0)), refs: [], symbol: .Some(hook_sym) } },
+    ])
+    assert emit_bundle_reaches_preempt_hook(prog_hook, empty_dead)
+    let dead_hook = Set.new<blood.link.UnitId>()
+    let _ = dead_hook.insert(hook_uid)
+    assert !emit_bundle_reaches_preempt_hook(prog_hook, dead_hook)
+}

@@ -2515,3 +2515,45 @@ test "std_archive_swap_nominals round-trips stripped and labeled ShardDepIndex i
     assert dep.nom_dig.lookup(lh) == orig_dig
     assert dep.callee_dig.len() == orig_callees
 }
+
+test "std_archive skips blood_rt_preempt_poll IR edges and blocks std.rt.pool_preempt_poll" {
+    let local_defs = Set.new<str>()
+    let sym_to_members = Map.new<str, Vec<u32>>()
+    sym_to_members.insert(compiler.RT_HOOK_PREEMPT_POLL.clone(), [7u32])
+    sym_to_members.insert("ordinary_sym", [9u32])
+    let adj = Set.new<u32>()
+    std_archive_record_ir_ref(compiler.RT_HOOK_PREEMPT_POLL, 0u32, local_defs, sym_to_members, mut adj)
+    assert !adj.contains(7u32)
+    std_archive_record_ir_ref("ordinary_sym", 0u32, local_defs, sym_to_members, mut adj)
+    assert adj.contains(9u32)
+    provide { std.os.Libc } {
+        let target = "x86_64-unknown-linux-gnu"
+        let em = sat_emitter(91u64, "")?
+        let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: sat_base_flags() }
+        let spec = emit_backing_spec_for_std_archive(cc, blood.drive_core.EmitPurpose.Release, false)
+        let table = sat_empty_table(target, em.clone())
+        let (np, up, rp) = sat_fn_unit("std.rt.pool_preempt_poll", 910u64, false)?
+        let (nk, uk, rk) = sat_fn_unit("std.sa.keep", 911u64, false)?
+        let (_, _, dep0) = sat_make_plan_and_inp(target, cc, em.clone(), table.clone(), [])
+        let nc = emit_refs_cache()
+        let digest = sat_hash(912u64)
+        let ap = "/virtual/${std_archive_file_name(digest)}"
+        let idx = StdArchiveIndex {
+            format_version: 1u8, key: sat_hash(913u64), row_key: sat_row_key("pmp"),
+            target: target.clone(), archive_name: std_archive_file_name(digest),
+            archive_digest: digest, shared_rt: dep0.shared_rt,
+            units: [
+                StdArchiveUnit { raw_sym: rp.clone(), content: up.content, member: 0u32, unit_stamp: std_archive_unit_stamp(dep0, up, mut nc) },
+                StdArchiveUnit { raw_sym: rk.clone(), content: uk.content, member: 1u32, unit_stamp: std_archive_unit_stamp(dep0, uk, mut nc) },
+            ],
+            members: [
+                StdArchiveMember { name: "pmp_0.o", raw_syms: [rp], deps: [] },
+                StdArchiveMember { name: "pmp_1.o", raw_syms: [rk], deps: [] },
+            ],
+        }
+        let ver = VerifiedStdArchive { dir: "/virtual", archive_path: ap.clone(), index: idx }
+        let (plan, inp, _) = sat_make_plan_and_inp(target, cc, em, table, [(240u8, [(np, up), (nk, uk)])])
+        assert filter_std_archive_plan(mut plan, mut inp, ver, blood.drive_core.LinkKind.Executable, true, "", spec) == .Some(ap)
+        assert inp.fn_units.contains(np) && !inp.fn_units.contains(nk)
+    }
+}

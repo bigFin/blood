@@ -16,18 +16,18 @@ test "preempt_llvm: eligibility gates target, steps, signal_safe, export_name, u
         strip_blame: true, at: Option.None, call_slots: CallSlots { block: 0u32, inst: 0u64, next: 0u64 },
         looped: false,
     }
-    assert preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe, "fn_ordinary", false)
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Library, f, fe, "fn_ordinary", false)
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe, "fn_ordinary", true)
-    assert !preempt_fn_eligible(LlvmTarget.Wasm32Unknown, RtMode.Program, f, fe, "fn_ordinary", false)
+    assert preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe, "fn_ordinary", .User)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Library, f, fe, "fn_ordinary", .User)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe, "fn_ordinary", .RuntimeInternal)
+    assert !preempt_fn_eligible(LlvmTarget.Wasm32Unknown, RtMode.Program, f, fe, "fn_ordinary", .User)
     let f_sig = f.clone(); f_sig.signal_safe = true
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_sig, fe, "fn_ordinary", false)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_sig, fe, "fn_ordinary", .User)
     let f_ar = f.clone(); f_ar.uses_arena = true
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_ar, fe, "fn_ordinary", false)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_ar, fe, "fn_ordinary", .User)
     let f_ex = f.clone(); f_ex.export_name = Option.Some("foo")
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_ex, fe, "fn_ordinary", false)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f_ex, fe, "fn_ordinary", .User)
     let fe_st = fe.clone(); fe_st.steps = StepCount.Shared
-    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe_st, "fn_ordinary", false)
+    assert !preempt_fn_eligible(LlvmTarget.Aarch64MacOs, RtMode.Program, f, fe_st, "fn_ordinary", .User)
 }
 
 test "preempt_llvm: hoisted safepoint passes clang -x ir -O2 -c on 512B/256B TLS and triggers poll cleanly" {
@@ -151,9 +151,11 @@ test "preempt_wire: emit_fn_unit instruments looping units with entry_alloca, pr
     let loop_off = emit_fn_unit(u_loop)?
     let loop_on = emit_fn_unit(UnitInput { preempt: true, ..u_loop.clone() })?
     assert !loop_off.contains("@blood_rt_preempt_poll")
-    assert loop_on.contains("@blood_rt_preempt_poll") && loop_on.contains("@blood_preempt_zero")
+    assert loop_on.contains(PREEMPT_DECL_POLL) && PREEMPT_DECL_POLL.contains("nounwind") && loop_on.contains("@blood_preempt_zero")
     assert loop_on.contains("load atomic i64, ptr %pmp_ptr_") && loop_on.contains(", %entry_alloca ]")
     assert !loop_on.contains("memory(none)")
+    let loop_stale = emit_fn_unit(UnitInput { preempt: true, decl_attrs: "memory(none) ", ..u_loop.clone() })?
+    assert !loop_stale.contains("memory(none)")
     let loop_loc = emit_fn_unit(UnitInput { preempt: true, locate: LocateMode.Lines, source: Option.Some(UnitSource { file: "spin.blood", name: "spin", line: 1u32 }), ..u_loop.clone() })?
     let loop_wasm = emit_fn_unit(UnitInput { target: "wasm32-unknown-unknown", preempt: true, rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Unknown), ..u_loop })?
     assert !loop_wasm.contains("@blood_rt_preempt_poll")

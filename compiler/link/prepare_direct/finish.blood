@@ -291,7 +291,7 @@ priv fn db_unit_fn_syms(id: UnitId, fail_lay: Option<LayoutId>, fail_owner: Opti
     syms
 }
 
-priv fn db_finish_callees(b: DirectState, env: DirectEmitEnv, self_id: UnitId, mut lk: DbTyLookup) -> Vec<compiler.UnitCallee> fails { compiler.BodyGap } {
+priv fn db_finish_callees(b: DirectState, env: DirectEmitEnv, self_id: UnitId, mut lk: DbTyLookup, preempt: bool = false) -> Vec<compiler.UnitCallee> fails { compiler.BodyGap } {
     let callees: Vec<compiler.UnitCallee> = Vec.with_capacity(b.callees.len())
     for i in 0u64..b.callees.len() {
         let ch = b.callees[i]
@@ -318,7 +318,8 @@ priv fn db_finish_callees(b: DirectState, env: DirectEmitEnv, self_id: UnitId, m
             for pi in 0u64..np { cparams.push(compiler.BirFnParam { ty: db_req_ty(b, ca.types, ca_defs, ca.params[pi].ty, mut lk)?, convention: ca.params[pi].convention }) }
             db_req_ty(b, ca.types, ca_defs, ca.return_type, mut lk)?
         }
-        callees.push(compiler.UnitCallee { def: lid, syms: db_unit_fn_syms(ch, cfail_lay, cowner, env.label_by_id.get_cloned(ch))?, params: cparams, return_type: cret, fails: cfails, caller_site: ca.caller_site, body_nocapture: ca.body_nocapture, cold: ca.cold, memory: ca.memory, willreturn: ca.willreturn, switch_arm_inline: env.switch_arm_inline_ids.contains(ch) })
+        let pe = compiler.preempt_effect_of(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }, preempt && !env.no_preempt.contains(ch))
+        callees.push(compiler.UnitCallee { def: lid, syms: db_unit_fn_syms(ch, cfail_lay, cowner, env.label_by_id.get_cloned(ch))?, params: cparams, return_type: cret, fails: cfails, caller_site: ca.caller_site, body_nocapture: ca.body_nocapture, cold: ca.cold, memory: pe.memory, willreturn: pe.willreturn, switch_arm_inline: env.switch_arm_inline_ids.contains(ch) })
     }
     callees
 }

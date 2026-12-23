@@ -453,25 +453,42 @@ priv struct UncachedScanRow {
     priv leaf: Option<LeafCandSummary>
 }
 
-priv fn emit_signal_cone(edges: Map<blood.link.UnitId, blood.link.UnitEdges>, move roots: Vec<blood.link.UnitId>) -> Set<blood.link.UnitId> {
-    if roots.len() == 0u64 { return Set.new<blood.link.UnitId>() }
-    let cone = Set.with_capacity<blood.link.UnitId>(roots.len() * 2u64)
-    let vals = edges.values_view()
-    let indirect_expanded = false
-    let todo = move roots
-    loop {
-        let cur = todo.pop() ?? break
-        if !cone.insert(cur) { continue }
-        if edges.get_view(cur) is Option.Some(ue) {
-            for ce in ue.callees { if !cone.contains(ce) { todo.push(ce) } }
-            for mf in ue.make_fn_targets { if !cone.contains(mf) { todo.push(mf) } }
-            if !indirect_expanded && ue.indirect_calls is blood.link.IndirectCallUse.CallsClosures {
-                indirect_expanded = true
-                for i in 0u64..vals.len { for t in vals[i].make_fn_targets { if !cone.contains(t) { todo.push(t) } } }
+/// Closed-bundle forward cone reachable from `signal_safe` `roots`, traversing `callees`,
+/// `make_fn_targets`, `CallsClosures`, and same-image C-symbol edges (`reaches[i].c_syms`
+/// resolved against live `export_name`s) via the shared [[blood.link.forward_cone_ids]] helper.
+priv fn emit_signal_cone(
+    prog: blood.query.ClosedBundle,
+    edges: Map<blood.link.UnitId, blood.link.UnitEdges>,
+    reaches: [TargetReachScan],
+    dead: Set<blood.link.UnitId>,
+    move roots: Vec<blood.link.UnitId>,
+) -> Set<blood.link.UnitId> {
+    if roots.len() == 0 { return Set.new<blood.link.UnitId>() }
+    let n = std.num.min<u64>(prog.units.len(), reaches.len)
+    let has_dead = dead.len() > 0
+    let export_by_c_name = Map.new<str, Vec<blood.link.UnitId>>()
+    for i in 0..n {
+        let uid = prog.units[i].id
+        if has_dead && dead.contains(uid) { continue }
+        if reaches[i].export_name is .Some(cname) {
+            let slot = export_by_c_name.ensure_str(cname, Vec.new<blood.link.UnitId>())
+            export_by_c_name.push_at(slot, uid)
+        }
+    }
+    let c_edges = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    if export_by_c_name.len() > 0 {
+        for i in 0..n {
+            let uid = prog.units[i].id
+            if (has_dead && dead.contains(uid)) || reaches[i].c_syms.len() == 0 { continue }
+            for cs in reaches[i].c_syms {
+                if export_by_c_name.get_view(cs) is .Some(targets) {
+                    let slot = c_edges.ensure_default<blood.link.UnitId, Vec<blood.link.UnitId>>(uid)
+                    for t in targets.view_of() { c_edges.push_at(slot, t) }
+                }
             }
         }
     }
-    cone
+    blood.link.forward_cone_ids(edges, move roots, c_edges, true, false, dead)
 }
 
 /// Decode every unit exactly once and read all it says: arena and process use, its call edges
@@ -564,7 +581,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         i += 1u64
     }
     let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
-    let signal_cone = emit_signal_cone(edges, move signal_roots)
+    let signal_cone = emit_signal_cone(prog, edges, reaches.view_of(), dead, move signal_roots)
     (EmitFlags {
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
@@ -771,37 +788,44 @@ priv fn symbol_is_preempt_excluded_base(sym: compiler.SymbolName) -> bool {
     }
 }
 
+priv fn record_preempt_base_hash(sym_name: compiler.SymbolName, mut seen_hash: Set<compiler.SymbolHash>) {
+    match sym_name {
+        .Public { qualified, inst: .Some(_) } => {
+            let _ = seen_hash.insert(compiler.symbol_hash(compiler.public_symbol(qualified)))
+        }
+        .Private { file, name, inst: .Some(_) } => {
+            let _ = seen_hash.insert(compiler.symbol_hash(compiler.private_symbol(file, name)))
+        }
+        .Lifted { parent, ordinal, inst: .Some(_) } => {
+            let _ = seen_hash.insert(compiler.symbol_hash(compiler.lifted_symbol(parent, ordinal)))
+        }
+        _ => ()
+    }
+}
+
 priv fn bundle_preempt_excluded(prog: blood.query.ClosedBundle, rt_callees: Vec<blood.link.CalleeAbi>, signal_cone: Set<blood.link.UnitId>) -> Vec<blood.link.UnitId> {
     let seen_uid = Set.new<blood.link.UnitId>()
     let seen_hash = Set.new<compiler.SymbolHash>()
     let out: Vec<blood.link.UnitId> = []
     for rc in rt_callees {
         if seen_uid.insert(rc.id) { out.push(rc.id) }
-        if rc.id is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+        if rc.id is .Symbol { sym } { let _ = seen_hash.insert(sym) }
     }
     for su in signal_cone.items_view() {
         if seen_uid.insert(su) { out.push(su) }
-        if su is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+        if su is .Symbol { sym } { let _ = seen_hash.insert(sym) }
     }
-    for i in 0u64..prog.units.len() {
+    for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         match prog.units[i].unit.symbol {
-            Option.None => {
+            .None => {
                 if seen_uid.insert(uid) { out.push(uid) }
             }
-            Option.Some(sym_name) => {
-                if symbol_is_preempt_excluded_base(sym_name) {
+            .Some(sym_name) => {
+                if seen_uid.contains(uid) || symbol_is_preempt_excluded_base(sym_name) {
                     if seen_uid.insert(uid) { out.push(uid) }
-                    if uid is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
-                    match sym_name {
-                        compiler.SymbolName.Public { qualified, inst: Option.Some(_) } => {
-                            let _ = seen_hash.insert(compiler.symbol_hash(compiler.public_symbol(qualified)))
-                        }
-                        compiler.SymbolName.Private { file, name, inst: Option.Some(_) } => {
-                            let _ = seen_hash.insert(compiler.symbol_hash(compiler.private_symbol(file, name)))
-                        }
-                        _ => ()
-                    }
+                    if uid is .Symbol { sym } { let _ = seen_hash.insert(sym) }
+                    record_preempt_base_hash(sym_name, mut seen_hash)
                 }
             }
         }
@@ -809,19 +833,29 @@ priv fn bundle_preempt_excluded(prog: blood.query.ClosedBundle, rt_callees: Vec<
     // Propagate exclusion to closures lifted from any excluded parent (fixed point over nesting).
     loop {
         let grew = false
-        for i in 0u64..prog.units.len() {
+        for i in 0..prog.units.len() {
             let uid = prog.units[i].id
             if seen_uid.contains(uid) { continue }
-            if prog.units[i].unit.symbol is Option.Some(compiler.SymbolName.Lifted { parent, .. }) && seen_hash.contains(parent) {
+            if prog.units[i].unit.symbol is .Some(sym_name) && sym_name is .Lifted { parent, .. } && seen_hash.contains(parent) {
                 let _ = seen_uid.insert(uid)
                 out.push(uid)
-                if uid is blood.link.UnitId.Symbol { sym } { let _ = seen_hash.insert(sym) }
+                if uid is .Symbol { sym } { let _ = seen_hash.insert(sym) }
+                record_preempt_base_hash(sym_name, mut seen_hash)
                 grew = true
             }
         }
         if !grew { break }
     }
     out
+}
+
+/// Whether `prog` contains a live `std.rt.pool_preempt_poll` definition (reached only by builds
+/// pulling in `PoolTasks` / `pool_hook_addr`), so non-pool binaries keep zero safepoints.
+priv fn emit_bundle_reaches_preempt_hook(prog: blood.query.ClosedBundle, dead: Set<blood.link.UnitId>) -> bool {
+    let hook_id = blood.link.unit_id_name(compiler.public_symbol("std.rt.pool_preempt_poll"))
+    if dead.contains(hook_id) { return false }
+    for u in prog.units { if u.id == hook_id { return true } }
+    false
 }
 
 priv fn target_supports_preempt(triple: str, rt_mode: compiler.RtMode) -> bool {
@@ -832,21 +866,23 @@ priv fn target_supports_preempt(triple: str, rt_mode: compiler.RtMode) -> bool {
     }
 }
 
-priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, step_cone: Set<blood.link.UnitId>, signal_cone: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
+priv fn emit_build_frozen_table(prog: blood.query.ClosedBundle, move consts: Vec<FrozenConstEntry>, const_by_hash: Map<blood.Hash, blood.link.UnitId>, simd_isa: compiler.SimdIsa, move target_attrs: compiler.TargetCpuAttrs, move emitter: compiler.UnitEmitterId, move rt_bindings: Vec<blood.link.UnitRtBinding>, move rt_callees: Vec<blood.link.CalleeAbi>, move rt_failures: Vec<blood.link.CalleeFailure>, move nominals: Vec<blood.link.NominalLayout>, move nom_label_rows: Vec<(blood.link.LayoutId, str)>, move labels: Vec<(blood.link.UnitId, str)>, apple_objc: bool, step_cone: Set<blood.link.UnitId>, signal_cone: Set<blood.link.UnitId>, dead: Set<blood.link.UnitId>, drain_cache: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> EmitFrozenTable fails { EmitFault } {
     let rt_by_name: Vec<FrozenRtNameEntry> = Vec.with_capacity(prog.rt_by_name.len())
-    for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
-    let preempt_on = target_supports_preempt(prog.target, prog.rt_mode)
-    let no_preempt: Vec<blood.link.UnitId> = if preempt_on { bundle_preempt_excluded(prog, rt_callees, signal_cone) } else { [] }
-    let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len()); let has_step = step_cone.len() > 0u64
+    for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is .Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
+    let preempt_enabled = target_supports_preempt(prog.target, prog.rt_mode) && emit_bundle_reaches_preempt_hook(prog, dead)
+    let no_preempt: Vec<blood.link.UnitId> = if preempt_enabled { bundle_preempt_excluded(prog, rt_callees, signal_cone) } else { [] }
+    let no_preempt_set = Set.with_capacity<blood.link.UnitId>(no_preempt.len())
+    for u in no_preempt { let _ = no_preempt_set.insert(u) }
+    let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len()); let has_step = step_cone.len() > 0
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }
         let abi = rc.abi
-        if has_step && step_cone.contains(uid) { abi.memory = compiler.FnMemory.Impure; abi.willreturn = false }
-        if preempt_on && !abi.willreturn { abi.memory = compiler.FnMemory.Impure }
+        if has_step && step_cone.contains(uid) { abi.memory = .Impure; abi.willreturn = false }
+        let pe = compiler.preempt_effect_of(compiler.FnEffect { memory: abi.memory, willreturn: abi.willreturn }, preempt_enabled && !no_preempt_set.contains(uid))
+        abi.memory = pe.memory; abi.willreturn = pe.willreturn
         callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline })
     }
-    if has_step { for rc in mut rt_callees { if step_cone.contains(rc.id) { rc.memory = compiler.FnMemory.Impure; rc.willreturn = false } } }
-    if preempt_on { for rc in mut rt_callees { if !rc.willreturn { rc.memory = compiler.FnMemory.Impure } } }
-    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs, no_preempt }
+    if has_step { for rc in mut rt_callees { if step_cone.contains(rc.id) { rc.memory = .Impure; rc.willreturn = false } } }
+    EmitFrozenTable { target: prog.target.clone(), emitter, unchecked_bounds: false, recoverable_handles: false, rt_mode: prog.rt_mode, rt_bindings, rt_callees, rt_failures, rt_by_name, callees, consts, nominals, labels, nominal_labels: nom_label_rows, apple_objc, simd_isa, target_attrs, preempt_enabled, no_preempt }
 }

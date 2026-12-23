@@ -588,8 +588,8 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
         "__b2_stage_ids_ptr",
     ]
     if target_ptr_width(target) is PtrWidth.B64 {
-        ensure_rt_decl(mut out, "@blood_rt_preempt_poll", PREEMPT_DECL_POLL)
-        out.push("define void @__blood_default_blood_rt_preempt_poll() cold noinline #0 {\nret void\n}\n")
+        ensure_rt_decl(mut out, PREEMPT_POLL_SYM, PREEMPT_DECL_POLL)
+        out.push("define void @__blood_default_${RT_HOOK_PREEMPT_POLL}() cold noinline #0 {\nret void\n}\n")
         hooks.push(RT_HOOK_PREEMPT_POLL.clone())
     }
     if mode is TrapBodyMode.Library { hooks.push(RT_HOOK_SCOPE_UNWIND.clone()) }

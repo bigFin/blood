@@ -36,9 +36,13 @@ pub struct EmitFrozenTable {
     apple_objc: bool = false
     simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic
     target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}
+    /// Whether cooperative preemption safepoints are enabled for this emit (64-bit `Program`
+    /// binaries reaching `std.rt.pool_preempt_poll`).
+    pub preempt_enabled: bool = false
     /// Unit ids excluded from cooperative preemption safepoints (`std.rt`, `std.sync`, `std.hot`,
-    /// `$$own`, runtime callees, anonymous units, signal-safe cones, and lifted closures).
-    no_preempt: Vec<blood.link.UnitId> = []
+    /// `$$own`, runtime callees, anonymous units, signal-safe cones, and closures lifted from
+    /// excluded parents).
+    pub no_preempt: Vec<blood.link.UnitId> = []
 }
 
 /// Build deterministic `(UnitId, label)` pairs for every named unit in `prog.units`, resolving

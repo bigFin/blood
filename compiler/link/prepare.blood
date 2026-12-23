@@ -99,7 +99,7 @@ pub struct DirectEmitEnv {
     rt_by_name: Map<str, UnitId> = Map.new(), rt_index: Map<str, u64> = Map.new(),
     rt_type_deps: Vec<Vec<u64>> = [], label_by_id: Map<UnitId, str> = Map.new(),
     nominal_label_by_id: Map<LayoutId, str> = Map.new(),
-    no_preempt: Set<UnitId> = Set.new(),
+    pub no_preempt: Set<UnitId> = Set.new(),
     /// Optional closed structural hashes derived from `nominal_by_id` once it is finalized
     /// ([[direct_env_build_nominal_hashes]]). Missing entries fall back per unit.
     nominal_hash_by_id: Map<LayoutId, compiler.LayoutHash> = Map.new(),
@@ -112,7 +112,7 @@ pub struct DirectEmitEnv {
 /// The env a constant's unit input reads: only its nominal layouts.
 pub fn DirectEmitEnv.of_nominals(nominals: Map<LayoutId, NominalLayout>) -> DirectEmitEnv { DirectEmitEnv { nominal_by_id: nominals.clone() } }
 
-pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}, preempt: bool = false }
+pub struct UnitDirectOptions { target: str, located: bool, unchecked_bounds: bool, recoverable_handles: bool, apple_objc: bool = false, simd_isa: compiler.SimdIsa = compiler.SimdIsa.Generic, rt_mode: compiler.RtMode = compiler.RtMode.Program, target_attrs: compiler.TargetCpuAttrs = compiler.TargetCpuAttrs {}, pub preempt: bool = false }
 
 pub struct DirectUnitInputDefs { input: compiler.UnitInput, folded: Vec<DefRef> }
 
@@ -194,27 +194,52 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
     UnitEdges { id, step_budget, callees, indirect_calls, make_fn_targets: make_fns }
 }
 
+/// Forward reachability cone from `roots` over `edges` (plus optional `extra_edges`),
+/// optionally traversing `make_fn_targets` and skipping `UnitStepBudget.Excluded` units.
+pub fn forward_cone_ids(
+    edges: Map<UnitId, UnitEdges>,
+    move roots: Vec<UnitId>,
+    extra_edges: Map<UnitId, Vec<UnitId>>,
+    include_make_fn: bool,
+    skip_step_excluded: bool,
+    dead: Set<UnitId> = Set.new<UnitId>(),
+) -> Set<UnitId> {
+    if roots.len() == 0 { return Set.new<UnitId>() }
+    let vals = edges.values_view()
+    let seen = Set.with_capacity<UnitId>(roots.len() * 2)
+    let indirect_expanded = false
+    let todo = move roots
+    let has_extra = extra_edges.len() > 0
+    let has_dead = dead.len() > 0
+    loop {
+        let cur = todo.pop() ?? break
+        if has_dead && dead.contains(cur) { continue }
+        if skip_step_excluded && edges.get_view(cur) is .Some(e) && e.step_budget is .Excluded { continue }
+        if !seen.insert(cur) { continue }
+        if edges.get_view(cur) is .Some(e) {
+            for c in e.callees { if !seen.contains(c) { todo.push(c) } }
+            if include_make_fn {
+                for t in e.make_fn_targets { if !seen.contains(t) { todo.push(t) } }
+            }
+            if !indirect_expanded && e.indirect_calls is .CallsClosures {
+                indirect_expanded = true
+                for i in 0..vals.len { for t in vals[i].make_fn_targets { if !seen.contains(t) { todo.push(t) } } }
+            }
+        }
+        if has_extra && extra_edges.get_view(cur) is .Some(xs) {
+            for x in xs.view_of() { if !seen.contains(x) { todo.push(x) } }
+        }
+    }
+    seen
+}
+
 pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
     let vals = edges.values_view()
     let todo: Vec<UnitId> = []
     for i in 0..vals.len {
-        if vals[i].step_budget is UnitStepBudget.Limit { todo.push(vals[i].id) }
+        if vals[i].step_budget is .Limit { todo.push(vals[i].id) }
     }
-    if todo.len() == 0 { return Set.new<UnitId>() }
-    let seen = Set.with_capacity<UnitId>(todo.len() * 2); let indirect_expanded = false
-    loop {
-        let cur = todo.pop() ?? break
-        if edges.get_view(cur) is Option.Some(e) && e.step_budget is UnitStepBudget.Excluded { continue }
-        if seen.insert(cur) && edges.get_view(cur) is Option.Some(e) {
-            for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is IndirectCallUse.CallsClosures {
-                indirect_expanded = true
-                for i in 0..vals.len { for t in vals[i].make_fn_targets { todo.push(t) } }
-            }
-        }
-        continue
-    }
-    seen
+    forward_cone_ids(edges, move todo, Map.new<UnitId, Vec<UnitId>>(), false, true)
 }
 
 /// Whether `ty` owns or drops storage that needs the export frame. Mirrors

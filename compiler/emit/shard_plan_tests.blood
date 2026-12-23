@@ -2515,7 +2515,7 @@ test "emit_row_stamps_impl matches domain digests and serial order across cold, 
         bind.Pack.pack(units[i].unit.hash, mut mbuf.items)
         if dep.label_by_id.get_view(units[i].id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut mbuf.items) }
         bind.Pack.pack(r1[i].2, mut mbuf.items)
-        assert s1[i].eq(blood.digest("b2.shard.member.v1", mbuf.view_of()))
+        assert s1[i].eq(blood.digest("b2.shard.member.v2", mbuf.view_of()))
         assert s1[i].eq(emit_member_stamp_ref(dep.label_by_id, units[i].id, units[i].unit.hash, r1[i].2))
         held.insert(r1[i].0, (r1[i].1, r1[i].2))
     }
@@ -2668,17 +2668,17 @@ test "dep digests with reused scratch buffers, precomputed CVs, and parallel con
         failure: Option.None,
     }
     let cb: Vec<u8> = Vec.filled(512u64, 0xaau8)
-    let (cd_long, cn_long) = emit_callee_dep_digest_into(ce_long, labels_map, false, mut cb)
+    let (cd_long, cn_long) = emit_callee_dep_digest_into(ce_long, labels_map, .Uninstrumented, mut cb)
     let ref_cb_long = blood.codec.pack(ce_long)
     bind.Pack.pack("pkg.very.long.module.path.callee_with_failure_set_and_extra_label_bytes", mut ref_cb_long.items)
-    assert cd_long.eq(blood.digest("b2.shard.callee.v2", ref_cb_long.view_of()))
+    assert cd_long.eq(blood.digest("b2.shard.callee.v3", ref_cb_long.view_of()))
     spt_assert_layouts_eq(cn_long.view_of(), [l1, l2, l3, l4, l5])
     let empty_labels = Map.new<blood.link.UnitId, str>()
     assert !cd_long.eq(emit_callee_dep_digest_ref(ce_long, empty_labels).0)
 
-    let (cd_short, cn_short) = emit_callee_dep_digest_into(ce_short, labels_map, false, mut cb)
+    let (cd_short, cn_short) = emit_callee_dep_digest_into(ce_short, labels_map, .Uninstrumented, mut cb)
     let ref_cb_short = blood.codec.pack(ce_short)
-    assert cd_short.eq(blood.digest("b2.shard.callee.v2", ref_cb_short.view_of()))
+    assert cd_short.eq(blood.digest("b2.shard.callee.v3", ref_cb_short.view_of()))
     assert cn_short.len() == 0u64
     assert cd_short.eq(emit_callee_dep_digest_ref(ce_short, labels_map).0)
 
@@ -3437,4 +3437,31 @@ test "four-class LTO shard partitioning activates for Release ThinLTO only while
     assert spt_has_hub_shard(p_thin) && i_thin.export_units == [exp_uid]
     assert !spt_has_hub_shard(p_full) && i_full.export_units == [exp_uid]
     assert p_full.shards == p_off.shards
+}
+
+test "preempt stamp distinguishes Instrumented from Uninstrumented and maps excluded to Uninstrumented" {
+    let uid = blood.link.UnitId.Content { hash: blood.Hash { a: 77, b: 0, c: 0, d: 0 } }
+    let none = Set.new<blood.link.UnitId>()
+    let excl = Set.new<blood.link.UnitId>()
+    let _ = excl.insert(uid)
+    assert preempt_stamp_for(false, none, uid) == .Uninstrumented
+    assert preempt_stamp_for(true, excl, uid) == .Uninstrumented
+    assert preempt_stamp_for(true, none, uid) == .Instrumented
+
+    let ce = FrozenCalleeEntry {
+        id: uid,
+        abi: blood.link.CalleeAbi { id: uid, params: [], return_type: 0, caller_site: false, types: [compiler.BirTypeNode.Unit], defs: [] },
+        failure: .None,
+    }
+    let labels = Map.new<blood.link.UnitId, str>()
+    let cb: Vec<u8> = Vec.with_capacity_u8(128)
+    let c_un = emit_callee_dep_digest_into(ce, labels, .Uninstrumented, mut cb).0
+    let c_in = emit_callee_dep_digest_into(ce, labels, .Instrumented, mut cb).0
+    assert !c_un.eq(c_in)
+
+    let uh = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let rd = blood.Hash { a: 5, b: 6, c: 7, d: 8 }
+    let m_un = emit_member_stamp_ref_into(labels, uid, uh, rd, .Uninstrumented, mut cb)
+    let m_in = emit_member_stamp_ref_into(labels, uid, uh, rd, .Instrumented, mut cb)
+    assert !m_un.eq(m_in)
 }

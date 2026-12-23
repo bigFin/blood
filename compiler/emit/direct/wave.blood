@@ -102,7 +102,7 @@ priv fn emit_empty_frozen_table(table: EmitFrozenTable) -> EmitFrozenTable {
         unchecked_bounds: table.unchecked_bounds, recoverable_handles: table.recoverable_handles, rt_mode: table.rt_mode,
         rt_bindings: [], rt_callees: [], rt_failures: [], rt_by_name: [],
         callees: [], consts: [], nominals: [], labels: [], nominal_labels: [],
-        apple_objc: table.apple_objc, simd_isa: table.simd_isa, target_attrs: table.target_attrs.clone(), no_preempt: [],
+        apple_objc: table.apple_objc, simd_isa: table.simd_isa, target_attrs: table.target_attrs.clone(), preempt_enabled: table.preempt_enabled, no_preempt: [],
     }
 }
 
@@ -171,6 +171,7 @@ priv fn emit_direct_wave_slim(table: EmitFrozenTable, need_u: Set<blood.link.Uni
         callees, consts, nominals, labels, nominal_labels,
         debug_labels: [(id, name.clone()) for (id, name) in table.debug_labels if need_n.contains(id)], apple_objc: table.apple_objc, simd_isa: table.simd_isa,
         target_attrs: table.target_attrs.clone(),
+        preempt_enabled: table.preempt_enabled,
         no_preempt: [u for u in table.no_preempt if need_u.contains(u)],
     }
 }

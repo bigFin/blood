@@ -281,7 +281,7 @@ priv fn emit_scan_keys(
 /// v16 adds each Release row's `inline_class` (`ScanInlineClass`) for LTO shard classification,
 /// v17 adds `target_reach` (`TargetReachScan`) for target-pruned reachability, and v18 adds
 /// `switch_arm_inline` to `ResolvedCallee` and `BodyMarks` (invalidating packed `CachedUnitScan`
-/// rows).
+/// rows), and v19 adds `signal_safe` (bumping `EMIT_SCAN_ROW_MIN_WIRE_BYTES` to 33).
 ///
 /// Binary layout (header magic `"BLST"`, version byte `EMIT_SCAN_FORMAT_VERSION` in
 /// `unit_ir_cache/file.blood`, 3 reserved zero bytes):

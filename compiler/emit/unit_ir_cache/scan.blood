@@ -342,6 +342,7 @@ priv fn emit_scan_merge(
     let local_alloc = Map.with_capacity<blood.link.UnitId, bool>(n)
     let heap_budget_units = Set.new<blood.link.UnitId>()
     let signal_roots: Vec<blood.link.UnitId> = []
+    let reaches: Vec<TargetReachScan> = Vec.with_capacity(n)
     let arena = ArenaUse.Absent
     let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
@@ -360,8 +361,9 @@ priv fn emit_scan_merge(
             key: _, uses_arena: ua, arena_pre_adopt: apa, local_arena: la, local_frame: lf,
             local_may_alloc: lma, has_heap_budget: hhb, signal_safe: ss,
             process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
-            marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: _,
+            marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: tr,
         } = move row
+        reaches.push(move tr)
         // Keep ABI cache populated for every unit (including target-dead units) so unpruned
         // callers still verify against `EmitFrozenTable` before `prune_target_blocks` cuts them.
         if rr.take() is Option.Some(rc) {
@@ -414,7 +416,7 @@ priv fn emit_scan_merge(
     }
     if i < n { fail EmitFault.BodyGap { item: "#${prog.units[i].content.a}", reason: "missing scan row" } }
     let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
-    let signal_cone = emit_signal_cone(edges, move signal_roots)
+    let signal_cone = emit_signal_cone(prog, edges, reaches.view_of(), dead, move signal_roots)
     // For duplicate UnitIds, only the final edges row retained in `edges` supplies `make_fns`.
     let make_fns: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = if collect_leaves {
         let mf = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
