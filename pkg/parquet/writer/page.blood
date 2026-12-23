@@ -1,0 +1,141 @@
+/// Bounded V1 data page planning, PLAIN values, and raw Snappy compression.
+namespace parquet
+
+@derive(Copy)
+priv struct WritePage {
+    priv end: u64,
+    priv body_size: u64,
+    priv levels_size: u64,
+}
+
+priv fn sized_value(array: arrow.Array, row: u64) -> u64 {
+    match array {
+        .Boolean(_) => 0, // accounted for separately, one bit per non-null value
+        .Binary(values) => 4 + values.bytes_at(row).len(),
+        _ => 8, // validated Int64/Float64
+    }
+}
+
+priv fn plan_write_page(field: arrow.Field, array: arrow.Array, start: u64, rows: u64, limit: u64) -> WritePage fails { Error } {
+    let stop = std.num.min(array.len(), start + rows)
+    let boolean = field.data_type is .Boolean
+    let end = start
+    let values: u64 = 0
+    let non_null: u64 = 0
+    let body_size: u64 = 0
+    let levels = LevelRuns {}
+    for row in start..stop {
+        let valid = !field.nullable || array.is_valid(row)
+        let next_levels = if field.nullable { extend_levels(levels, valid) } else { levels }
+        let next_values = if valid { values + sized_value(array, row) } else { values }
+        let next_non_null = non_null + if valid { 1 } else { 0 }
+        let plain = if boolean { (next_non_null + 7) / 8 } else { next_values }
+        let total = plain + if field.nullable { 4 + next_levels.bytes } else { 0 }
+        if total > limit { break }
+        values = next_values
+        non_null = next_non_null
+        levels = next_levels
+        body_size = total
+        end = row + 1
+    }
+    if end == start { fail .SizeLimit }
+    WritePage { end, body_size, levels_size: levels.bytes }
+}
+
+priv fn put_plain_values(mut body: std.bytes.Bytes, array: arrow.Array, start: u64, end: u64) {
+    match array {
+        .Primitive(values) => {
+            let bytes = values.raw_values()
+            for i in start..end {
+                if values.is_valid(i) { body.push_bytes(bytes[i * 8..i * 8 + 8]) }
+            }
+        },
+        .Boolean(values) => {
+            let packed: u8 = 0
+            let bit: u8 = 0
+            for i in start..end {
+                if values.is_valid(i) {
+                    if values.value(i) { packed |= 1u8 << bit }
+                    bit += 1
+                    if bit == 8 {
+                        body.push_byte(packed)
+                        packed = 0
+                        bit = 0
+                    }
+                }
+            }
+            if bit != 0 { body.push_byte(packed) }
+        },
+        .Binary(values) => {
+            for i in start..end {
+                if values.is_valid(i) {
+                    let bytes = values.bytes_at(i)
+                    body.push_u32_le(bytes.len().to_u32())
+                    body.push_bytes(bytes)
+                }
+            }
+        },
+        _ => (), // sealed by writer schema and the Arrow batch constructor
+    }
+}
+
+priv fn put_page_header(mut header: std.bytes.Bytes, rows: u64, plain: u64, compressed: u64) {
+    let last: i16 = 0
+    put_int(mut header, 1, mut last, CT_I32, 0) // DATA_PAGE
+    put_int(mut header, 2, mut last, CT_I32, plain.to_i64())
+    put_int(mut header, 3, mut last, CT_I32, compressed.to_i64())
+    put_field(mut header, 5, mut last, CT_STRUCT)
+    last = 0
+    put_int(mut header, 1, mut last, CT_I32, rows.to_i64())
+    put_int(mut header, 2, mut last, CT_I32, encoding_code(.Plain).to_i64())
+    put_int(mut header, 3, mut last, CT_I32, encoding_code(.Rle).to_i64())
+    put_int(mut header, 4, mut last, CT_I32, encoding_code(.Rle).to_i64())
+    put_stop(mut header)
+    put_stop(mut header)
+}
+
+priv fn append_write_page(mut data: std.bytes.Bytes, header: [u8], payload: [u8], available: u64) fails { Error } {
+    if header.len() + payload.len() > available { fail .SizeLimit }
+    data.push_bytes(header)
+    data.push_bytes(payload)
+}
+
+priv fn write_column(field: arrow.Field, array: arrow.Array, options: Writer.Options, mut data: std.bytes.Bytes) -> u64 fails { Error } {
+    let body = std.bytes.Bytes.new()
+    let compressed: Vec<u8> = []
+    let scratch = snappy.CompressScratch.new()
+    let header = std.bytes.Bytes.new()
+    let uncompressed: u64 = 0
+    let start: u64 = 0
+    let page_rows = options.max_rows_per_page
+    while start < array.len() {
+        let page = plan_write_page(field, array, start, page_rows, options.max_page_bytes)?
+        let available = options.max_buffered_bytes - data.len()
+        let work = page.body_size + if options.codec == .Snappy { 2 * snappy.compress_bound(page.body_size) } else { 0 }
+        if work > available { fail .SizeLimit }
+        body.clear()
+        header.clear()
+        if field.nullable { put_definition_levels(mut body, array, start, page.end, page.levels_size) }
+        put_plain_values(mut body, array, start, page.end)
+        if options.codec == .Snappy {
+            compressed.clear()
+            let size = snappy.compress_into(body.view_of(), mut scratch, mut compressed) catch { _ => fail .InvalidSnappy }
+            if size > MAX_PAGE_BYTES {
+                // Retry with fewer rows. A single row cannot be split between pages.
+                let rows = page.end - start
+                if rows == 1 { fail .SizeLimit }
+                page_rows = rows / 2
+                continue
+            }
+            put_page_header(mut header, page.end - start, body.len(), size)
+            append_write_page(mut data, header.view_of(), compressed.view_of(), available - body.len() - size)?
+        } else {
+            put_page_header(mut header, page.end - start, body.len(), body.len())
+            append_write_page(mut data, header.view_of(), body.view_of(), available - body.len())?
+        }
+        uncompressed = add_file_size(uncompressed, header.len() + body.len())?
+        start = page.end
+        page_rows = options.max_rows_per_page
+    }
+    uncompressed
+}

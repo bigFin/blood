@@ -1,0 +1,137 @@
+/// Drainable writer for a flat subset of Arrow and Parquet.
+namespace parquet
+
+@derive(Copy, Eq, Show)
+pub enum Writer.Codec {
+    Uncompressed,
+    Snappy,
+}
+
+@derive(Copy)
+pub struct Writer.Options {
+    pub codec: Writer.Codec = .Uncompressed,
+    /// Maximum uncompressed page body bytes, including definition levels.
+    pub max_page_bytes: u64 = 1_048_576,
+    /// Maximum logical rows per data page, including nulls.
+    pub max_rows_per_page: u64 = 65_536,
+    /// Logical byte budget for staged row-group data and page work buffers.
+    pub max_buffered_bytes: u64 = 67_108_864,
+    /// Maximum encoded footer bytes, not including the eight-byte trailer.
+    pub max_footer_bytes: u64 = 16_777_216,
+}
+
+pub struct Writer {
+    priv schema: arrow.Schema,
+    priv options: Writer.Options,
+    priv footer: WriteFooter,
+    priv offset: u64,
+    priv rows: u64,
+    priv groups: u64,
+}
+
+priv fn write_physical(dt: arrow.DataType) -> PhysicalType fails { Error } {
+    match dt {
+        .Int64 => .Int64,
+        .Float64 => .Double,
+        .Boolean => .Boolean,
+        .Utf8 | .Binary => .ByteArray,
+        _ => fail .UnsupportedSchema { msg: "Parquet writer requires Int64, Float64, Boolean, Utf8, or Binary" },
+    }
+}
+
+priv fn write_codec(codec: Writer.Codec) -> CompressionCodec {
+    match codec {
+        .Uncompressed => .Uncompressed,
+        .Snappy => .Snappy,
+    }
+}
+
+priv fn add_file_size(base: u64, more: u64) -> u64 fails { Error } {
+    if more > std.i64.MAX.to_u64() - base { fail .Overflow }
+    base + more
+}
+
+/// Append the leading magic. Offsets are relative to that magic, not to the caller's buffer.
+pub fn Writer.new(move schema: arrow.Schema, options: Writer.Options, mut out: std.bytes.Bytes) -> Writer fails { Error } {
+    if options.max_page_bytes == 0 || options.max_page_bytes > MAX_PAGE_BYTES
+        || options.max_rows_per_page == 0 || options.max_rows_per_page > MAX_PAGE_VALUES
+        || options.max_buffered_bytes == 0 || options.max_footer_bytes == 0
+        || options.max_footer_bytes > MAX_FOOTER_BYTES
+    {
+        fail .SizeLimit
+    }
+    if schema.fields.is_empty() {
+        fail .UnsupportedSchema { msg: "Parquet writer requires at least one column" }
+    }
+    if schema.fields.len() >= MAX_SCHEMA_ELEMENTS { fail .SizeLimit }
+    let names: Set<str> = Set.new()
+    let footer = new_write_footer(schema, options.max_footer_bytes)?
+    for field in schema.fields {
+        if field.name.is_empty() || field.dict_id.is_some() {
+            fail .UnsupportedSchema { msg: "Parquet writer requires named, non-dictionary columns" }
+        }
+        if !names.insert(field.name.clone()) {
+            fail .UnsupportedSchema { msg: "Parquet writer requires distinct column names" }
+        }
+    }
+    out.push_str("PAR1")
+    Writer { schema: move schema, options, footer: move footer, offset: 4, rows: 0, groups: 0 }
+}
+
+priv fn check_write_batch(schema: arrow.Schema, batch: arrow.RecordBatch) fails { Error } {
+    let actual = batch.schema()
+    if actual.fields.len() != schema.fields.len() {
+        fail .UnsupportedSchema { msg: "row group does not match writer schema" }
+    }
+    for i in 0..schema.fields.len() {
+        let expected = schema.fields[i]
+        let field = actual.fields[i]
+        if expected.name != field.name || expected.data_type != field.data_type
+            || expected.nullable != field.nullable || field.dict_id.is_some()
+        {
+            fail .UnsupportedSchema { msg: "row group does not match writer schema" }
+        }
+    }
+}
+
+/// Append one complete row group. An error leaves both writer and output unchanged.
+/// An empty batch with a matching schema is a no-op.
+pub fn Writer.write_row_group(mut w: Writer, batch: arrow.RecordBatch, mut out: std.bytes.Bytes) fails { Error } {
+    check_write_batch(w.schema, batch)?
+    let rows = batch.num_rows()
+    if rows == 0 { return }
+    if rows > MAX_RG_ROWS || w.groups == MAX_ROW_GROUPS { fail .SizeLimit }
+    let next_rows = add_file_size(w.rows, rows)?
+    let available = footer_group_budget(w.footer, next_rows, w.groups + 1)?
+    let group = CompactOutput { bytes: std.bytes.Bytes.new(), limit: available, last: 0 }
+    let data = std.bytes.Bytes.new()
+    let uncompressed: u64 = 0
+    compact_list(mut group, 1, CT_STRUCT, w.schema.fields.len())?
+    for i in 0..w.schema.fields.len() {
+        let field = w.schema.fields[i]
+        let array = batch.column(i)
+        let offset = add_file_size(w.offset, data.len())?
+        let start = data.len()
+        let plain_bytes = write_column(field, array, w.options, mut data)?
+        uncompressed = add_file_size(uncompressed, plain_bytes)?
+        write_chunk_metadata(field, array, w.options.codec, ChunkSpan {
+            offset, compressed: data.len() - start, uncompressed: plain_bytes,
+        }, mut group)?
+    }
+    compact_int(mut group, 2, CT_I64, uncompressed.to_i64())?
+    compact_int(mut group, 3, CT_I64, rows.to_i64())?
+    compact_int(mut group, 5, CT_I64, w.offset.to_i64())?
+    compact_int(mut group, 6, CT_I64, data.len().to_i64())?
+    compact_stop(mut group)?
+    let next_offset = add_file_size(w.offset, data.len())?
+    w.footer.groups.push_bytes(group.bytes.view_of())
+    w.rows = next_rows
+    w.groups += 1
+    w.offset = next_offset
+    out.push_bytes(data.view_of())
+}
+
+/// Append the footer, its little-endian u32 length, and trailing magic.
+pub fn Writer.finish(move w: Writer, mut out: std.bytes.Bytes) fails { Error } {
+    finish_write_footer(w.footer, w.rows, w.groups, mut out)?
+}

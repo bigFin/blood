@@ -1,0 +1,109 @@
+/// Schema and chunk metadata, with a bounded buffer of encoded row groups.
+namespace parquet
+
+priv struct WriteFooter {
+    priv schema: std.bytes.Bytes,
+    priv groups: std.bytes.Bytes,
+    priv orders: std.bytes.Bytes,
+    priv limit: u64,
+}
+
+@derive(Copy)
+priv struct ChunkSpan {
+    priv offset: u64,
+    priv compressed: u64,
+    priv uncompressed: u64,
+}
+
+priv fn write_schema_field(field: arrow.Field, mut out: CompactOutput) fails { Error } {
+    out.last = 0
+    compact_int(mut out, 1, CT_I32, physical_type_code(write_physical(field.data_type)?).to_i64())?
+    compact_int(mut out, 3, CT_I32, if field.nullable { 1 } else { 0 })?
+    compact_field(mut out, 4, CT_BINARY)?
+    compact_text(mut out, field.name)?
+    if field.data_type is .Utf8 {
+        compact_int(mut out, 6, CT_I32, 0)? // ConvertedType.UTF8
+        compact_field(mut out, 10, CT_STRUCT)? // LogicalType
+        out.last = 0
+        compact_field(mut out, 1, CT_STRUCT)? // STRING
+        compact_stop(mut out)?
+        compact_stop(mut out)?
+    }
+    compact_stop(mut out)?
+}
+
+priv fn new_write_footer(schema: arrow.Schema, limit: u64) -> WriteFooter fails { Error } {
+    let columns = schema.fields.len()
+    let head = CompactOutput { bytes: std.bytes.Bytes.new(), limit, last: 0 }
+    compact_int(mut head, 1, CT_I32, 1)? // version
+    compact_list(mut head, 2, CT_STRUCT, columns + 1)?
+    head.last = 0
+    compact_field(mut head, 4, CT_BINARY)?
+    compact_text(mut head, "schema")?
+    compact_int(mut head, 5, CT_I32, columns.to_i64())?
+    compact_stop(mut head)?
+    for field in schema.fields { write_schema_field(field, mut head)? }
+
+    let tail = CompactOutput { bytes: std.bytes.Bytes.new(), limit: limit - head.bytes.len(), last: 4 }
+    compact_list(mut tail, 7, CT_STRUCT, columns)? // column_orders
+    for _ in 0..columns {
+        tail.last = 0
+        compact_field(mut tail, 1, CT_STRUCT)? // TYPE_ORDER
+        compact_stop(mut tail)?
+        compact_stop(mut tail)?
+    }
+    compact_stop(mut tail)?
+    let footer = WriteFooter {
+        schema: move head.bytes, groups: std.bytes.Bytes.new(), orders: move tail.bytes, limit,
+    }
+    let _ = footer_group_budget(footer, 0, 0)?
+    footer
+}
+
+priv fn footer_group_budget(footer: WriteFooter, rows: u64, groups: u64) -> u64 fails { Error } {
+    // Fields 3 (num_rows) and 4 (row_groups) each have a one-byte delta header.
+    let middle = 2 + uvarint_size(zigzag_signed(rows.to_i64())) + list_header_size(groups)
+    let used = footer.schema.len() + footer.groups.len() + footer.orders.len() + middle
+    if used > footer.limit { fail .SizeLimit }
+    footer.limit - used
+}
+
+priv fn finish_write_footer(footer: WriteFooter, rows: u64, groups: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let remaining = footer_group_budget(footer, rows, groups)?
+    let length = footer.limit - remaining
+    if length > std.u32.MAX.to_u64() { fail .InvalidFooterLength }
+    let last: i16 = 2
+    out.push_bytes(footer.schema.view_of())
+    put_int(mut out, 3, mut last, CT_I64, rows.to_i64())
+    put_field(mut out, 4, mut last, CT_LIST)
+    put_list(mut out, CT_STRUCT, groups)
+    out.push_bytes(footer.groups.view_of())
+    out.push_bytes(footer.orders.view_of())
+    out.push_u32_le(length.to_u32())
+    out.push_str("PAR1")
+}
+
+priv fn write_chunk_metadata(field: arrow.Field, array: arrow.Array, codec: Writer.Codec, span: ChunkSpan, mut out: CompactOutput) fails { Error } {
+    let parent = out.last
+    out.last = 0
+    // ColumnChunk.file_offset (deprecated): no separately stored ColumnMetaData.
+    compact_int(mut out, 2, CT_I64, 0)?
+    compact_field(mut out, 3, CT_STRUCT)?
+    out.last = 0
+    compact_int(mut out, 1, CT_I32, physical_type_code(write_physical(field.data_type)?).to_i64())?
+    compact_list(mut out, 2, CT_I32, if field.nullable { 2 } else { 1 })?
+    compact_value(mut out, encoding_code(.Plain).to_i64())?
+    if field.nullable { compact_value(mut out, encoding_code(.Rle).to_i64())? }
+    compact_list(mut out, 3, CT_BINARY, 1)?
+    compact_text(mut out, field.name)?
+    compact_int(mut out, 4, CT_I32, codec_code(write_codec(codec)).to_i64())?
+    compact_int(mut out, 5, CT_I64, array.len().to_i64())?
+    compact_int(mut out, 6, CT_I64, span.uncompressed.to_i64())?
+    compact_int(mut out, 7, CT_I64, span.compressed.to_i64())?
+    compact_int(mut out, 9, CT_I64, span.offset.to_i64())?
+    compact_field(mut out, 12, CT_STRUCT)?
+    write_chunk_statistics(field, array, mut out)?
+    compact_stop(mut out)?
+    compact_stop(mut out)?
+    out.last = parent
+}
