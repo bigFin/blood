@@ -129,9 +129,10 @@ pub struct FactsSig {
     /// impure, because Law S3/S4 keeps every one of those ops unnameable from Realm.User.
     worker_sync: bool = false
     transient: Vec<u32> = []
-    /// The sorted inputs the body never keeps a copy of (no `CopiedStrParam` taint, capture or
-    /// `mut` binder): each leaves, if at all, only as a borrow its `result_origins` or `escapes`
-    /// name. `transient` is the subset that does not leave; empty means unknown.
+    /// The sorted inputs the body never keeps a copy of (no `CopiedStrParam` taint or `mut`
+    /// binder, and no capture by a closure that may keep it): each leaves, if at all, only as a
+    /// borrow its `result_origins` or `escapes` name. `transient` is the subset that does not
+    /// leave; empty means unknown.
     lent_only: Vec<u32> = []
     slot_bounds: Vec<SlotBound> = []
     result_origins: Vec<Vec<ResultOrigin>> = []

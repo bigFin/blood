@@ -2309,6 +2309,199 @@ test "own audit 49: a text formal handed to an open callback is kept, through ev
     assert plain.transient.contains(0u32)
 }
 
+priv const CAPTURE_PRE: str = """
+namespace std
+pub fn std.text.len(s: str) -> u64 = @intrinsic("str_len")
+pub fn std.slice.len<T>(xs: [T]) -> u64 = @intrinsic("slice_len")
+namespace p
+priv struct Slot { pub v: view str }
+priv struct Boom { pub msg: str }
+priv fn apply(n: u64, f: u64 -> bool from { f }) -> bool { f(n) }
+priv fn apply_text(n: u64, f: u64 -> str) -> str { f(n) }
+priv fn apply_view(n: u64, f: u64 -> view str) -> view str { f(n) }
+priv fn apply_try(n: u64, f: u64 -> bool fails E) -> bool fails E { f(n)? }
+priv fn mark(key: str, n: u64, mut out: buf<str>) -> bool { std.buf_push<str>(mut out, "x"); key.len() > n }
+priv fn mark_view(key: view str, n: u64, mut out: buf<str>) -> bool { std.buf_push<str>(mut out, "x"); key.len() > n }
+priv fn mark_bytes(key: view [u8], n: u64, mut out: buf<u8>) -> bool { std.buf_push<u8>(mut out, 1); key.len() > n }
+priv fn keep(key: str, n: u64, mut out: buf<str>) -> bool { std.buf_push<str>(mut out, key.clone()); n > 0 }
+priv fn mk() -> str { std.text.concat("ab", "cd") }
+"""
+
+/// Regression for https://github.com/anomalyco/blood/issues/459.
+/// Every captured formal read as kept, so a slice lent to one was refused at the caller.
+/// A closure keeps what its body keeps, as a call keeps what its callee does.
+test "own issue 459: a captured text formal is kept only when the closure's body keeps it" {
+    for body in [
+        "apply(1) { n => mark(key, n, mut out) }",
+        "apply(1) { n => key.len() > n }",
+        "apply(1) { n => apply(n) { m => mark(key, m, mut out) } }",
+        "apply(1) { n => mark(key, n, mut out) } && apply(2) { n => key.len() > n }",
+        "let k: view str = key; apply(1) { n => std.buf_push<str>(mut out, k.to_owned()); n > 0 }",
+    ] {
+        let add = "${CAPTURE_PRE}priv fn add(key: str, mut out: buf<str>) -> bool { ${body} }\n"
+        let p = compile_probe(add, ".add")?
+        assert "${p.verdict}: $body" == "accepted: $body" && p.cfg.closures.rows.len() >= 1
+        let sig = probe_summary(p)?
+        assert "${sig.transient.contains(0) && sig.lent_only.contains(0)}: $body" == "true: $body"
+        let run = probe_actual(compile_probe("${add}priv fn run(item: str, mut out: buf<str>) -> bool { add(item[2..], mut out) }", ".run")?)
+        assert "$run: $body" == "accepted: $body"
+    }
+    let with_bits = "${CAPTURE_PRE}priv fn add(key: str, limit: u64) -> bool { apply(1) { n => key.len() > n + limit } }\n"
+    let bits_p = compile_probe(with_bits, ".add")?
+    assert bits_p.verdict == "accepted" && bits_p.cfg.closures.rows.len() == 1
+    let bits_sig = probe_summary(bits_p)?
+    assert bits_sig.transient.contains(0) && bits_sig.lent_only.contains(0)
+    assert probe_actual(compile_probe("${with_bits}priv fn run(item: str, limit: u64) -> bool { add(item[2..], limit) }", ".run")?) == "accepted"
+    let ok_try = "${CAPTURE_PRE}priv fn add(key: str) -> bool fails { Boom } { apply_try(1, { n => if key.len() > n { fail Boom { msg: \"x\" } }; false })? }\n"
+    let ok_try_p = compile_probe_expanded(ok_try, ".add")?
+    assert ok_try_p.verdict == "accepted" && ok_try_p.cfg.closures.rows.len() == 1
+    let ok_try_sig = probe_summary(ok_try_p)?
+    assert ok_try_sig.transient.contains(0) && ok_try_sig.lent_only.contains(0)
+    let views = "${CAPTURE_PRE}priv fn add(key: view str, mut out: buf<str>) -> bool { apply(1) { n => mark_view(key, n, mut out) } }\npriv fn run(item: str, mut out: buf<str>) -> bool { add(item[2..], mut out) }"
+    assert probe_actual(compile_probe(views, ".run")?) == "accepted"
+    let bytes = "${CAPTURE_PRE}priv fn add(key: view [u8], mut out: buf<u8>) -> bool { apply(1) { n => mark_bytes(key, n, mut out) } }\npriv fn run(item: view [u8], mut out: buf<u8>) -> bool { add(item[2..], mut out) }"
+    assert probe_actual(compile_probe(bytes, ".run")?) == "accepted"
+    // A `worker_sync` non-deterministic helper returning a text-holding struct keeps the wrapper
+    // transient when the wrapper inspects only a plain `u64` field and drops the struct.
+    let ws_src = """
+${CAPTURE_PRE}
+priv trait Lookup { fn tag(s: Self, k: str) -> str from {} }
+priv struct Parsed { pub tag: str, pub n: u64 }
+priv fn parse<L: Lookup>(lx: L, k: str) -> Parsed {
+    let items = std.buf_new<str>()
+    std.buf_push<str>(mut items, k.clone())
+    Parsed { tag: Lookup.tag(lx, k), n: std.buf_len<str>(items) }
+}
+priv fn wrap<L: Lookup>(lx: L, key: str) -> u64 { let out = parse<L>(lx, key); out.n }
+impl Lookup for u64 { fn tag(s: u64, k: str) -> str { let _ = s; k.clone() } }
+priv fn call_wrap() -> u64 { let l = mk(); wrap<u64>(0, l[1..]) }
+"""
+    let parse_p = compile_probe_closed(ws_src, ".parse")?
+    assert "${parse_p.verdict}: parse" == "accepted: parse"
+    let parse_sig = probe_summary(parse_p)?
+    assert !parse_sig.deterministic && parse_sig.worker_sync
+    let wrap_p = compile_probe_closed(ws_src, ".wrap")?
+    assert "${wrap_p.verdict}: wrap" == "accepted: wrap"
+    let wrap_sig = probe_summary(wrap_p)?
+    assert wrap_sig.transient.contains(1) && wrap_sig.lent_only.contains(1)
+    assert probe_actual(compile_probe_closed(ws_src, ".call_wrap")?) == "accepted"
+}
+
+test "own issue 459 soundness: a closure that copies or stores a captured formal still keeps it" {
+    // A copy in another capture, at any depth, in one of two closures, in the closure's result,
+    // or passed to an opaque callback (including one returning `str` or taking a `mut` text local).
+    for body in [
+        "apply(1) { n => keep(key, n, mut out) }",
+        "apply(1) { n => apply(n) { m => keep(key, m, mut out) } }",
+        "apply(1) { n => key.len() > n } && apply(2) { n => keep(key, n, mut out) }",
+        "apply_text(1) { _ => key.clone() }.len() > 0",
+        "apply(1) { n => g(key) > n }",
+        "apply(1) { n => gt(key).len() > n }",
+        "gt(key).len() > 0",
+        "apply(1) { n => let tmp = std.buf_new<str>(); gm(key, mut tmp); n > 0 }",
+    ] {
+        let add = "${CAPTURE_PRE}priv fn add(key: str, mut out: buf<str>, g: str -> u64, gt: str -> str, gm: (str, mut buf<str>) -> ()) -> bool { ${body} }\n"
+        let p = compile_probe(add, ".add")?
+        assert "${p.verdict}: $body" == "accepted: $body"
+        let sig = probe_summary(p)?
+        assert "${sig.transient.contains(0) || sig.lent_only.contains(0)}: $body" == "false: $body"
+    }
+    // Passing a borrowed slice to a wrapper whose closure invokes a `str`-returning opaque
+    // callback or a non-`worker_sync` `str -> str` service op (with discarded return) escapes.
+    let cb_wrap = "${CAPTURE_PRE}priv fn add(key: str, gt: str -> str) -> bool { apply(1) { n => gt(key).len() > n } }\n"
+    assert probe_actual(compile_probe("${cb_wrap}priv fn bad(gt: str -> str) -> bool { let l = mk(); add(l[1..], gt) }", ".bad")?) == "view_escapes"
+    let svc_src = """
+${CAPTURE_PRE}
+priv service Store { fn intern(s: str) -> str }
+priv fn wrap_svc(s: str) -> str needs { Store } { Store.intern(s) }
+priv fn direct(key: str) -> bool needs { Store } { Store.intern(key).len() > 0 }
+priv fn wrapped(key: str) -> bool needs { Store } { wrap_svc(key).len() > 0 }
+priv fn closed(key: str) -> bool needs { Store } { apply(1) { n => Store.intern(key).len() > n } }
+priv fn closed_wrap(key: str) -> bool needs { Store } { apply(1) { n => wrap_svc(key).len() > n } }
+"""
+    for name in [".direct", ".wrapped", ".closed", ".closed_wrap"] {
+        let sp = compile_probe(svc_src, name)?
+        assert "${sp.verdict}: $name" == "accepted: $name"
+        let ssig = probe_summary(sp)?
+        assert "${ssig.transient.contains(0) || ssig.lent_only.contains(0)}: $name" == "false: $name"
+        if name == ".direct" { assert !ssig.worker_sync }
+    }
+    // A closure that raises a copy of a captured formal keeps it.
+    let bad_try = "${CAPTURE_PRE}priv fn add(key: str) -> bool fails { Boom } { apply_try(1, { n => if n > 0 { fail Boom { msg: key.clone() } }; false })? }\n"
+    let bad_try_p = compile_probe_expanded(bad_try, ".add")?
+    assert bad_try_p.verdict == "accepted" && bad_try_p.cfg.closures.rows.len() == 1
+    let bad_try_sig = probe_summary(bad_try_p)?
+    assert !bad_try_sig.transient.contains(0) && !bad_try_sig.lent_only.contains(0)
+    // Generic `T` captures have no `CopiedStrParam` loan, so they stay kept even with a sibling `str`.
+    let gen_only = "${CAPTURE_PRE}priv fn add<T>(x: T, g: T -> u64) -> bool { apply(1) { n => g(x) > n } }\n"
+    let gen_only_p = compile_probe(gen_only, ".add")?
+    assert gen_only_p.verdict == "accepted" && gen_only_p.cfg.closures.rows.len() == 1
+    let gen_only_sig = probe_summary(gen_only_p)?
+    assert !gen_only_sig.transient.contains(0) && !gen_only_sig.lent_only.contains(0)
+    let gen_sib = "${CAPTURE_PRE}priv fn add<T>(key: str, x: T, g: T -> u64) -> bool { apply(1) { n => key.len() > n && g(x) > n } }\n"
+    let gen_sib_p = compile_probe(gen_sib, ".add")?
+    assert gen_sib_p.verdict == "accepted" && gen_sib_p.cfg.closures.rows.len() == 1
+    let gen_sib_sig = probe_summary(gen_sib_p)?
+    assert gen_sib_sig.transient.contains(0)
+    assert !gen_sib_sig.transient.contains(1) && !gen_sib_sig.lent_only.contains(1)
+    let gen_cb = "${CAPTURE_PRE}priv fn add<T>(key: str, x: T, g: T -> T) -> bool { apply(1) { n => let _ = g(x); key.len() > n } }\n"
+    let gen_cb_p = compile_probe(gen_cb, ".add")?
+    assert gen_cb_p.verdict == "accepted" && gen_cb_p.cfg.closures.rows.len() == 1
+    let gen_cb_sig = probe_summary(gen_cb_p)?
+    assert !gen_cb_sig.transient.contains(1) && !gen_cb_sig.lent_only.contains(1)
+    // A borrow stored in a capture that can hold one is refused where the closure is made.
+    for key in ["str", "view str"] {
+        let store = "${CAPTURE_PRE}priv fn bad(key: ${key}, mut out: Slot) -> bool { apply(1) { n => out.v = key; n > 0 } }"
+        assert "$key: ${probe_actual(compile_probe(store, ".bad")?)}" == "$key: view_escapes"
+    }
+    // A borrow the closure hands back ties the result to the lender.
+    let back = "${CAPTURE_PRE}priv fn tail(key: str) -> view str { apply_view(1) { n => key[n..] } }\n"
+    assert !probe_summary(compile_probe(back, ".tail")?)?.transient.contains(0)
+    assert probe_actual(compile_probe("${back}priv fn bad() -> view str { let l = mk(); tail(l[1..]) }", ".bad")?) == "view_escapes"
+    // `.Move`, `.Copy`, non-bits `.Value`, mismatched capture length, no-drop `kept`, duplicate
+    // `dst` def, and unreachable closure rows all fail closed to keeping every capture.
+    let base_src = "${CAPTURE_PRE}priv fn add(key: str, mut out: buf<str>) -> bool { apply(1) { n => mark(key, n, mut out) } }\n"
+    let base = compile_probe(base_src, ".add")?
+    assert base.verdict == "accepted"
+    let cl_oi = for oi in 0..base.cfg.ops.rows.len() {
+        if base.cfg.ops.rows[oi] is .Closure { .. } { break oi }
+    } else { std.u64.MAX }
+    assert cl_oi != std.u64.MAX
+    let .Closure { dst: cl_dst, captures: cl_caps, .. } = base.cfg.ops.rows[cl_oi] else { assert false; return }
+    assert cl_caps.len() == 2
+    let key_uid = cl_caps[0]
+    let d0 = build_body_domains_with(base.cfg, base.env, base.callees)?
+    assert sg_captures_kept(base.cfg, d0, cl_caps, cl_caps.len() + 1, [0]) is .None
+    assert sg_captures_kept(base.cfg, d0, cl_caps, cl_caps.len(), []) is .None
+    assert sg_captures_kept(base.cfg, d0, cl_caps, cl_caps.len(), [1]) is .None
+    let bad_uses: [blood.cfg.Use; 3] = [.Move, .Copy, .Value]
+    for how in bad_uses {
+        let mut_p = base.clone()
+        let site = mut_p.cfg.use_site(key_uid)
+        site.how = how
+        blood.put(mut mut_p.cfg.uses, key_uid, site)?
+        let dm = build_body_domains_with(mut_p.cfg, mut_p.env, mut_p.callees)?
+        assert sg_captures_kept(mut_p.cfg, dm, cl_caps, cl_caps.len(), [0]) is .None
+        let sig_m = probe_summary(mut_p)?
+        assert !sig_m.transient.contains(0) && !sig_m.lent_only.contains(0)
+    }
+    // Duplicate `TempId` def of `Op.Closure.dst` disables `closure_kept` for that temp.
+    let dup_p = base.clone()
+    let _ = blood.push_id(mut dup_p.cfg.ops, base.cfg.ops.rows[cl_oi].clone())
+    let dd = build_body_domains_with(dup_p.cfg, dup_p.env, dup_p.callees)?
+    let dup_o = build_callee_oracle(dup_p.cfg, dup_p.env, mut dd, dup_p.callees, .None, [])?
+    assert oracle_closure_kept(dup_o, cl_dst) is .None
+    let dup_sig = probe_summary(dup_p)?
+    assert !dup_sig.transient.contains(0) && !dup_sig.lent_only.contains(0)
+    // An unreachable closure row in `g.closures.rows` capturing `key` keeps `key` even when another
+    // closure in `g.ops.rows` captures `key` transiently.
+    let orphan_p = base.clone()
+    let orphan = base.cfg.closures.rows[0].clone()
+    let _ = blood.push_id(mut orphan_p.cfg.closures, orphan)
+    let orphan_sig = probe_summary(orphan_p)?
+    assert !orphan_sig.transient.contains(0) && !orphan_sig.lent_only.contains(0)
+}
+
 test "own S3: remapping a closure body keeps a nested block literal's exits" {
     // `check_remap_cfg` rebuilt each nested `CfgClosure` without `inline`, so a block literal inside
     // a closure read as a lifted closure once its parent's locals were put in entry order:

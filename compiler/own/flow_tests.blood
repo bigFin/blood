@@ -2110,3 +2110,82 @@ test "flow_record_call_effects non-exact fallbacks do not populate call_writes.d
     flow_record_call_effects(ctx_boundary, loans, cur, id, oi, args, mut boundary_cw, mut boundary_reads, mut boundary_changes2)?
     assert boundary_changes2.rows[0].len() == 0u64
 }
+
+test "flow_call copy retention separates opaque, non-worker_sync, and worker_sync non-det calls" {
+    let parse_src = """
+namespace p
+priv struct Parsed { pub tag: str, pub n: u64 }
+priv fn parse(s: str) -> Parsed { Parsed { tag: s.clone(), n: 1 } }
+priv fn wrap(key: str) -> u64 { parse(key).n }
+"""
+    let pp = compile_probe_closed(parse_src, ".wrap")?
+    let dp = build_body_domains_with(pp.cfg, pp.env, pp.callees)?
+    let s_nws = empty_sig(1)
+    s_nws.deterministic = false
+    s_nws.worker_sync = false
+    let o_svc = ft_call_oracle(pp.cfg, s_nws)
+    o_svc.op_needs_service = Vec.filled(pp.cfg.ops.rows.len(), true)
+    let m_svc = build_mode_with(pp.cfg, pp.env, dp, o_svc)?
+    let f_svc = solve_flow(pp.cfg, pp.env, dp, m_svc, o_svc)?
+    assert f_svc.copy_lost[0]
+    let sig_svc = summarize_body(pp.cfg, pp.env, dp, m_svc, f_svc, o_svc, [])?
+    assert !sig_svc.transient.contains(0) && !sig_svc.lent_only.contains(0)
+
+    let s_ext = empty_sig(1)
+    s_ext.deterministic = false
+    s_ext.worker_sync = false
+    s_ext.unshared_extern = .Some(blood.NominalOrigin { a: 1, b: 1 })
+    let o_ext = ft_call_oracle(pp.cfg, s_ext)
+    let m_ext = build_mode_with(pp.cfg, pp.env, dp, o_ext)?
+    let f_ext = solve_flow(pp.cfg, pp.env, dp, m_ext, o_ext)?
+    assert f_ext.copy_lost[0]
+
+    // A non-`worker_sync` helper without service `needs` or `unshared_extern` (such as one calling
+    // `std.rt` allocation/reserve helpers) still keeps landed taint when the result is dropped.
+    let o_nws = ft_call_oracle(pp.cfg, s_nws)
+    let m_nws = build_mode_with(pp.cfg, pp.env, dp, o_nws)?
+    let f_nws = solve_flow(pp.cfg, pp.env, dp, m_nws, o_nws)?
+    assert !f_nws.copy_lost[0]
+    let sig_nws = summarize_body(pp.cfg, pp.env, dp, m_nws, f_nws, o_nws, [])?
+    assert sig_nws.transient.contains(0) && sig_nws.lent_only.contains(0)
+
+    let s_ws = empty_sig(1)
+    s_ws.deterministic = false
+    s_ws.worker_sync = true
+    let o_ws = ft_call_oracle(pp.cfg, s_ws)
+    let m_ws = build_mode_with(pp.cfg, pp.env, dp, o_ws)?
+    let f_ws = solve_flow(pp.cfg, pp.env, dp, m_ws, o_ws)?
+    assert !f_ws.copy_lost[0]
+    let sig_ws = summarize_body(pp.cfg, pp.env, dp, m_ws, f_ws, o_ws, [])?
+    assert sig_ws.transient.contains(0) && sig_ws.lent_only.contains(0)
+
+    let sink_src = """
+namespace p
+priv fn sink(s: str) -> u64 { let _ = s; 1 }
+priv fn wrap(key: str) -> u64 { sink(key) }
+"""
+    let ps = compile_probe_closed(sink_src, ".wrap")?
+    let ds = build_body_domains_with(ps.cfg, ps.env, ps.callees)?
+    let o_sink = ft_call_oracle(ps.cfg, s_ws)
+    let m_sink = build_mode_with(ps.cfg, ps.env, ds, o_sink)?
+    let f_sink = solve_flow(ps.cfg, ps.env, ds, m_sink, o_sink)?
+    assert f_sink.copy_lost[0]
+    let sig_sink = summarize_body(ps.cfg, ps.env, ds, m_sink, f_sink, o_sink, [])?
+    assert !sig_sink.transient.contains(0) && !sig_sink.lent_only.contains(0)
+
+    let cb_src = """
+namespace p
+priv fn wrap(key: str, g: str -> str) -> u64 { let _ = g(key); 0 }
+"""
+    let pc = compile_probe_closed(cb_src, ".wrap")?
+    let dc = build_body_domains_with(pc.cfg, pc.env, pc.callees)?
+    let s_det = empty_sig(1)
+    s_det.deterministic = true
+    s_det.worker_sync = true
+    let o_cb = ft_call_oracle(pc.cfg, s_det)
+    let m_cb = build_mode_with(pc.cfg, pc.env, dc, o_cb)?
+    let f_cb = solve_flow(pc.cfg, pc.env, dc, m_cb, o_cb)?
+    assert f_cb.copy_lost[0]
+    let sig_cb = summarize_body(pc.cfg, pc.env, dc, m_cb, f_cb, o_cb, [])?
+    assert !sig_cb.transient.contains(0) && !sig_cb.lent_only.contains(0)
+}

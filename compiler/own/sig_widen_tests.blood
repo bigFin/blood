@@ -3720,8 +3720,18 @@ priv fn sw_oracle_eq(a: CalleeOracle, b: CalleeOracle) -> bool {
     if a.summaries.len() != b.summaries.len() { return false }
     for k in 0..a.summaries.len() { if !a.summaries[k].hash.eq(b.summaries[k].hash) { return false } }
     if a.op_sig_idx != b.op_sig_idx { return false }
-    if a.op_joins_task != b.op_joins_task { return false }
+    if a.op_joins_task != b.op_joins_task || a.op_needs_service != b.op_needs_service { return false }
     if a.op_args.len() != b.op_args.len() || a.call_captures.len() != b.call_captures.len() || a.closure_changes.len() != b.closure_changes.len() { return false }
+    if a.closure_kept.len() != b.closure_kept.len() { return false }
+    for k in a.closure_kept.keys_view() {
+        match (a.closure_kept.get_view(k), b.closure_kept.get_view(k)) {
+            (.Some(x), .Some(y)) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if x[i] != y[i] { return false } }
+            }
+            _ => return false
+        }
+    }
     if a.slot_sigs.len() != b.slot_sigs.len() || a.group_sigs.len() != b.group_sigs.len() { return false }
     for k in 0..a.slot_sigs.len() {
         match (a.slot_sigs[k], b.slot_sigs[k]) {

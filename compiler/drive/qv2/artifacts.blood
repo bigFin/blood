@@ -1151,7 +1151,7 @@ fn qv2_artifacts(
                     }
                     if need.len() != 0 {
                         let fb_lib = env.lib.to_owned()
-                        closure_ok = qv2_lazy_ensure_or_restore(mut lazy, mut disk, env.checkout, env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, need, mut sites)
+                        closure_ok = qv2_lazy_ensure_or_restore(mut lazy, mut disk, env.checkout.to_owned(), env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, need, mut sites)
                         sources_complete = false
                     }
                 }
@@ -1160,9 +1160,9 @@ fn qv2_artifacts(
             if closure_ok {
                 let empty_paths = Map.new<blood_core.DefName, str>()
                 if lazy.active && lazy.paths is .Some(map) {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, map, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout.to_owned(), env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, map, move pre_closure)
                 } else {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, empty_paths, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout.to_owned(), env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, env.program, link, prog, env.digests, empty_paths, move pre_closure)
                 }
             } else {
                 product.slot = .None

@@ -182,9 +182,16 @@ pub struct CalleeOracle {
     op_sig_idx: Vec<u32> = []
     summaries: Vec<blood.FactsSig> = []
     op_joins_task: Vec<bool> = []
+    /// Lazily populated when a non-`worker_sync` call targets a callee whose `needs` names a
+    /// service other than `std.mem.Arena`, so `flow_call` treats hidden retention independently of
+    /// visible text-holding destinations.
+    priv op_needs_service: Vec<bool> = []
     /// Per closure in the enclosing flat table (when any `Op.Closure` has a `mut` capture):
     /// the closure's projected `param_changes` rows for its captures (`0..captures.len()`).
     closure_changes: Vec<Option<Vec<Vec<blood.ParamPath>>>> = []
+    /// By the temp an `Op.Closure` fills: the captures its body may keep, or hand out in its
+    /// result. A closure whose body is not summarized has no row, and may keep every capture.
+    priv closure_kept: Map<u64, Vec<blood.cfg.UseId>> = Map.new()
     /// Active OS bitmask (`blood.TARGET_OS_WORDS`, `255` = all OSes) for `@target`-filtering `host_reach`.
     target_os_mask: u8 = 255u8
     /// Empty backing vector returned as a borrowed slice by `oracle_op_args` for non-arg ops.
@@ -193,6 +200,10 @@ pub struct CalleeOracle {
 @inline
 priv fn oracle_sig_idx(o: CalleeOracle, oi: u64) -> u32 {
     if oi < o.op_sig_idx.len() { o.op_sig_idx[oi] } else { std.u32.MAX }
+}
+@inline
+priv fn oracle_op_needs_service(o: CalleeOracle, oi: u64) -> bool {
+    oi < o.op_needs_service.len() && o.op_needs_service[oi]
 }
 /// Resolved arguments for op `oi`: `oracle.op_args[oi]` when the call prepends closure captures,
 /// otherwise the op's own arguments in `g.ops.rows[oi]`.
@@ -335,6 +346,13 @@ priv fn oracle_closure_changes(o: CalleeOracle, closure: blood.ClosureId, captur
         }
     }
     []
+}
+/// The captures the closure in `temp` may keep, when its body's summary is known.
+priv fn oracle_closure_kept(
+    o: CalleeOracle,
+    temp: blood.cfg.TempId,
+) -> Option<view Vec<blood.cfg.UseId>> {
+    o.closure_kept.get_view(blood.Ordinal.index(temp))
 }
 /// Whether result loan `li` borrows its lender's own slot, not what the lender refers to: a
 /// `Lend` (`&place`), a call's argument that lends its slot, or a seeded `Storage` loan whose

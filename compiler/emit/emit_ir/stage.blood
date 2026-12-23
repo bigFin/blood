@@ -402,13 +402,17 @@ priv fn emit_ir_rewrite_flags(raw: Vec<str>, include_dirs: Vec<str>, local_roots
             i = i + 2u64
             continue
         }
-        if f.starts_with("-I") && f.len > 2u64 && emit_ir_is_local_inc(f[2u64..f.len], local_roots, include_dirs, is_system_disk)? {
-            let id = emit_ir_intern_root(f[2u64..f.len].clone(), mut inc_roots, mut by_path)
-            flags.push("-Inative/inc-${emit_ir_pad4(id)}")
-            if !rids.contains(id) { rids.push(id) }
-        } else {
-            flags.push(f.clone())
+        if f.starts_with("-I") && f.len > 2u64 {
+            let dir = f[2u64..f.len].clone()
+            if emit_ir_is_local_inc(dir, local_roots, include_dirs, is_system_disk)? {
+                let id = emit_ir_intern_root(dir, mut inc_roots, mut by_path)
+                flags.push("-Inative/inc-${emit_ir_pad4(id)}")
+                if !rids.contains(id) { rids.push(id) }
+                i = i + 1u64
+                continue
+            }
         }
+        flags.push(f.clone())
         i = i + 1u64
     }
     emit_ir_check_native_cflags(flags)?

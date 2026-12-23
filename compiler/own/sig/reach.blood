@@ -396,6 +396,41 @@ priv fn sg_is_task_join(env: blood.Sigs, callee: blood.Callee) -> bool {
     }
 }
 
+/// Whether `needs` names a service other than `std.mem.Arena`, resolved from `home`.
+priv fn sg_needs_non_arena(env: blood.Sigs, home: u32, needs: Vec<blood.SlotPath>) -> bool {
+    needs.any { np =>
+        let is_arena = blood.row_from(env, home, np) is .Some(row)
+            && row.to_u64() < env.sig_count()
+            && env.sig_view(row.to_u64()).node is .Service { origin, .. }
+            && origin == STD_MEM_ARENA_ORIGIN
+        !is_arena
+    }
+}
+
+/// Whether `callee` takes a non-`Arena` service in its `needs` row (so a non-`worker_sync` call
+/// may retain copied text in that service's state even when it also returns text or writes a
+/// `mut` text argument). Helpers that are non-`worker_sync` solely because of `std.rt` memory
+/// or runtime-probe primitives have empty `needs`.
+priv fn sg_callee_needs_service(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    callee: blood.Callee,
+) -> bool {
+    match callee {
+        .Slot { slot } => match blood.row_at(env, blood.SlotPath { slots: [slot] }) {
+            .Some(r) => {
+                let ru = r.to_u64()
+                ru < env.sig_count()
+                    && env.sig_view(ru).node is .Fn { needs, .. }
+                    && sg_needs_non_arena(env, r, needs)
+            }
+            .None => false
+        }
+        .SelfRef | .Member { .. } => sg_needs_non_arena(env, std.u32.MAX, g.header.needs)
+        .Op { .. } | .Local { .. } => false
+    }
+}
+
 /// The `std.sys.Fs` ops that only read the machine by path, and the `std.sys.Stdio` writes the
 /// kernel makes one at a time. An op on a descriptor (`read_some`, `read_at`, `size`, `close`)
 /// is not: a pure `std.os.from_raw` names any descriptor, so one worker may close what another

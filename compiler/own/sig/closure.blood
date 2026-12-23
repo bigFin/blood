@@ -87,7 +87,82 @@ priv fn sg_closure_cap_formal_sites(g: blood.cfg.Cfg, cap_formal: Vec<bool>, cap
     out
 }
 
-priv fn sg_closure_changes_in(cl_tbl: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>) -> Vec<Vec<blood.ParamPath>> fails { blood.Unsupported } {
+/// Whether to summarize a closure's body for transient captures alongside its `param_changes`.
+@derive(Copy)
+priv enum CaptureFactsMode { ChangesOnly, WithTransient }
+
+/// What a closure's body does with its captures.
+priv struct CaptureFacts {
+    /// Each capture's `param_changes` rows.
+    priv changes: Vec<Vec<blood.ParamPath>>
+    /// Capture indices (`< cl.captures.len()`) the body never keeps or hands out; empty when not
+    /// asked for, or when the body has no summary.
+    priv transient: Vec<u32> = []
+}
+
+/// Whether a closure's captures include concrete text a caller lent (`has_str && !has_param`):
+/// generic `TyNode.Param` formals have no `CopiedStrParam` loan, so only concrete text is tracked.
+priv fn sg_captures_view_text(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    captures: Vec<blood.cfg.UseId>,
+) -> bool {
+    captures.any { s =>
+        let site = g.use_site(s)
+        let ti = blood.Ordinal.index(g.place(site.place).ty)
+        ti < d.type_own.len()
+            && site.how is .View
+            && d.type_own[ti].has_str
+            && !d.type_own[ti].has_param
+    }
+}
+
+/// The captures a closure may keep: every one its body's summary does not prove `transient`.
+/// Returns `.None` when no capture can be dropped, when `captures.len() != expected`, or when any
+/// capture is `.Move`, `.Copy`, or non-plain-bits `.Value`. Plain-bits `.Value` and generic
+/// (`has_param`) `.View` captures are kept rather than dropped.
+priv fn sg_captures_kept(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    captures: Vec<blood.cfg.UseId>,
+    expected: u64,
+    transient: Vec<u32>,
+) -> Option<Vec<blood.cfg.UseId>> {
+    if transient.len() == 0 || captures.len() != expected { return .None }
+    let kept: Vec<blood.cfg.UseId> = []
+    for k in 0..captures.len() {
+        let site_id = captures[k]
+        let site = g.use_site(site_id)
+        let ti = blood.Ordinal.index(g.place(site.place).ty)
+        if ti >= d.type_own.len() { return .None }
+        let own = d.type_own[ti]
+        match site.how {
+            .View => if own.has_param || !transient.contains(k.to_u32()) { kept.push(site_id) }
+            .Mut => kept.push(site_id)
+            .Value => {
+                if needs_leaf_tracking(own) || own.has_param || own.has_str { return .None }
+                kept.push(site_id)
+            }
+            .Move | .Copy => return .None
+        }
+    }
+    if kept.len() == captures.len() { return .None }
+    .Some(kept)
+}
+
+priv fn sg_capture_facts_in(
+    cl_tbl: blood.cfg.Cfg,
+    cl: blood.cfg.CfgClosure,
+    owner: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>,
+    cap_formal: Vec<bool>,
+    mode: CaptureFactsMode,
+    mut seen: Vec<u8>,
+) -> CaptureFacts fails { blood.Unsupported } {
     let body = check_closure_input(cl_tbl, cl)?
     let type_memo = type_memo_new()
     let d = build_body_domains_with_memo(body, env, slot_sigs, [], mut type_memo)?
@@ -96,9 +171,24 @@ priv fn sg_closure_changes_in(cl_tbl: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, o
     let f = solve_flow(body, env, d, m, co)?
     let out: Vec<Vec<blood.ParamPath>> = []
     for i: u64 in 0..cl.captures.len() {
-        out.push(if i < f.param_changes.len() { f.param_changes[i].clone() } else { Vec.new<blood.ParamPath>() })
+        out.push(if i < f.param_changes.len() { f.param_changes[i].clone() } else { [] })
     }
-    out
+    let cap_count = cl.captures.len()
+    let transient: Vec<u32> = if mode is .WithTransient {
+        try {
+            let sig = summarize_body(body, env, d, m, f, co, [])?
+            let kept_t: Vec<u32> = []
+            for i in sig.transient {
+                if i.to_u64() < cap_count { kept_t.push(i) }
+            }
+            kept_t
+        } catch {
+            blood.Unsupported { .. } => []
+        }
+    } else {
+        []
+    }
+    CaptureFacts { changes: out, transient }
 }
 
 priv fn sg_closure_sig_in(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>) -> blood.FactsSig fails { blood.Unsupported } {
