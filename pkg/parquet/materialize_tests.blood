@@ -205,3 +205,16 @@ test "positioned materialization joins nullable pages within a column" {
     assert a.get(2) == .Some(false)
     assert a.get(8).is_none()
 }
+
+test "bulk range validity and lazy allocation preserve exact bit masks across byte boundaries" {
+    let bits = std.bytes.Bytes.zeroed(5)
+    set_scan_bits_range(mut bits, 0, 11)
+    set_scan_bits_range(mut bits, 12, 13)
+    set_scan_bits_range(mut bits, 26, 7)
+    let raw = bits.view_of()
+    for i in 0..35u64 {
+        let bit = ((raw[i / 8] >> (i % 8).to_u8()) & 1) != 0
+        let want = i < 11 || (i >= 12 && i < 25) || (i >= 26 && i < 33)
+        assert bit == want
+    }
+}
