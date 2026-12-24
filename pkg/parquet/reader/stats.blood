@@ -106,6 +106,7 @@ priv fn eval_cmp_bytes(a: [u8], op: CmpOp, b: [u8]) -> bool {
 /// - Floating-point `!=` never prunes because `Statistics` carries no `nan_count == 0`
 ///   (and `x != NaN` is true for every non-null row).
 pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Predicate) -> bool {
+    if leaf.schema_path.len() > 1 || leaf.annotation is .Decimal { .. } { return true }
     if num_rows <= 0 {
         return false
     }

@@ -1,0 +1,189 @@
+/// Bind physical leaf projections to their Arrow parent nodes.
+namespace parquet
+
+@derive(Copy, Eq)
+priv enum ScanKind { Leaf, Struct, List }
+
+priv struct ScanNode {
+    priv schema_index: u64,
+    priv kind: ScanKind,
+    priv field: arrow.Field,
+    priv children: Vec<u64> = [],
+}
+
+@derive(Copy)
+priv struct ScanStep {
+    priv node: u64,
+    priv levels: SchemaLevels,
+    priv kind: ScanKind,
+    priv nullable: bool,
+}
+
+priv struct ScanPath {
+    priv steps: Vec<ScanStep>,
+    priv field: arrow.Field,
+    priv physical: PhysicalType,
+    priv type_length: u64,
+    priv levels: SchemaLevels,
+    priv seconds: bool,
+}
+
+priv fn arrow_schema_hint(meta: FileMetaData) -> arrow.Schema {
+    for kv in meta.key_value_metadata {
+        if kv.key != "ARROW:schema" { continue }
+        if kv.value is .Some(text) {
+            let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) else { break }
+            let .Ok(reader) = try arrow.StreamReader.new(bytes.view_of()) else { break }
+            return reader.schema().to_owned()
+        }
+    }
+    arrow.Schema.new([])
+}
+
+priv fn hint_named(fields: [arrow.Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ProjectedStep {
+    priv schema_index: u64,
+    priv kind: ScanKind,
+    priv levels: SchemaLevels,
+    priv nullable: bool,
+}
+
+priv fn find_hint_field(field: arrow.Field, meta: FileMetaData, path: [ProjectedStep], depth: u64) -> Option<arrow.Field> {
+    if depth + 1 == path.len() {
+        return .Some(arrow.Field.new(field.name, if field.data_type is .Timestamp { .. } { field.data_type.clone() } else { .Null }, field.nullable))
+    }
+    match field.data_type {
+        .Struct { fields } => {
+            let .Some(i) = hint_named(fields.view_of(), meta.schema[path[depth + 1].schema_index].name) else { return .None }
+            find_hint_field(fields[i], meta, path, depth + 1)
+        },
+        .List { item } | .LargeList { item } => find_hint_field(item.view(), meta, path, depth + 1),
+        _ => .None,
+    }
+}
+
+priv fn leaf_hint(meta: FileMetaData, hint: arrow.Schema, path: [ProjectedStep]) -> Option<arrow.Field> {
+    let .Some(i) = hint_named(hint.fields.view_of(), meta.schema[path[0].schema_index].name) else { return .None }
+    find_hint_field(hint.fields[i], meta, path, 0)
+}
+
+priv fn projected_steps(meta: FileMetaData, path: [u64]) -> Vec<ProjectedStep> fails { Error } {
+    let steps: Vec<ProjectedStep> = []
+    let def: u64 = 0
+    let rep: u64 = 0
+    let i: u64 = 0
+    let repeated_item = false
+    while i < path.len() {
+        let element = meta.schema[path[i]]
+        let repetition = schema_repetition(element)
+        let nullable = repetition == .Optional
+        if nullable { def += 1 }
+        if repetition == .Repeated && !repeated_item { fail .InvalidThrift }
+        repeated_item = false
+        let kind: ScanKind = if element.phys_type.is_some() { .Leaf } else {
+            match resolve_annotation(element) {
+                .Absent => ScanKind.Struct,
+                .List => ScanKind.List,
+                _ => fail .UnsupportedSchema { msg: "projected group annotation is not supported (omit MAP leaves)" },
+            }
+        }
+        steps.push(ProjectedStep { schema_index: path[i], kind, levels: SchemaLevels { def, rep }, nullable })
+        i += 1
+        if kind == .List {
+            if element.num_children != .Some(1) || i >= path.len() { fail .InvalidThrift }
+            let wrapper = meta.schema[path[i]]
+            if schema_repetition(wrapper) != .Repeated { fail .InvalidThrift }
+            if wrapper.phys_type.is_some() {
+                // Legacy two-level LIST with a repeated primitive (non-null items).
+                repeated_item = true
+            } else if wrapper.num_children == .Some(1) && wrapper.name != "array" && wrapper.name != "${element.name}_tuple" {
+                i += 1
+                if i >= path.len() { fail .InvalidThrift }
+            } else {
+                // A multi-field (or legacy named) repeated group is itself a struct item.
+                repeated_item = true
+            }
+            def += 1
+            rep += 1
+        }
+    }
+    steps
+}
+
+priv fn leaf_scan_type(leaf: LeafColumn, nested: bool) -> arrow.DataType fails { Error } {
+    if leaf.is_unsigned { fail .UnsupportedSchema { msg: "projected unsigned type is not supported" } }
+    match leaf.annotation {
+        .Date if leaf.phys_type == .Int32 => .Date32,
+        .Timestamp { unit, adjusted } if leaf.phys_type == .Int64 => .Timestamp {
+            unit, timezone: if adjusted { .Some("UTC") } else { .None },
+        },
+        .Decimal { precision, scale } if precision >= 1 && precision <= 38 && scale >= 0 && scale <= precision => {
+            let ok = match leaf.phys_type {
+                .FixedLenByteArray => leaf.type_length > 0 && leaf.type_length <= 16,
+                .ByteArray => true,
+                .Int32 => precision <= 9,
+                .Int64 => precision <= 18,
+                _ => false,
+            }
+            if !ok { fail .UnsupportedSchema { msg: "invalid DECIMAL physical type" } }
+            .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
+        },
+        .String if leaf.phys_type == .ByteArray && !leaf.is_non_lex_bytes => .Utf8,
+        .SignedInt32 if leaf.phys_type == .Int32 && nested => .Int32,
+        .SignedInt64 if leaf.phys_type == .Int64 => .Int64,
+        .Absent if !leaf.is_non_lex_bytes => match leaf.phys_type {
+            .Int32 if nested => .Int32,
+            .Int64 => .Int64,
+            .Double => .Float64,
+            .Boolean => .Boolean,
+            .ByteArray => .Binary,
+            pt => fail .UnsupportedType { code: physical_type_code(pt) },
+        },
+        _ => fail .UnsupportedSchema { msg: "unsupported projected column annotation" },
+    }
+}
+
+priv fn insert_scan_path(meta: FileMetaData, leaf: LeafColumn, hint: arrow.Schema, mut roots: Vec<u64>,
+    mut nodes: Vec<ScanNode>, mut bound: Map<u64, u64>) -> ScanPath fails { Error } {
+    if leaf.schema_path.is_empty() { fail .InvalidThrift }
+    let projected = projected_steps(meta, leaf.schema_path.view_of())?
+    let data_type = leaf_scan_type(leaf, projected.len() > 1)?
+    let seconds = false
+    if data_type is .Timestamp { unit, timezone } && leaf_hint(meta, hint, projected.view_of()) is .Some(f) {
+        if f.data_type is .Timestamp { unit: hinted, timezone: zone } && timezone.is_some() == zone.is_some() {
+            seconds = unit == .Millisecond && hinted == .Second
+            if seconds || hinted == unit { data_type = .Timestamp { unit: hinted, timezone: zone.clone() } }
+        }
+    }
+    let steps: Vec<ScanStep> = []
+    let parent: Option<u64> = .None
+    for i in 0..projected.len() {
+        let step = projected[i]
+        let element = meta.schema[step.schema_index]
+        let child = bound.lookup(step.schema_index)
+        let id = nodes.len()
+        if child is .Some(found) { id = found } else {
+            bound.insert(step.schema_index, id)
+            let name = element.name.clone()
+            if i > 0 && projected[i - 1].kind == .List {
+                if leaf_hint(meta, hint, projected.view_of()[..i + 1]) is .Some(f) { name = f.name.clone() }
+            }
+            if parent is .Some(p) { nodes[p].children.push(id) } else { roots.push(id) }
+            nodes.push(ScanNode { schema_index: step.schema_index, kind: step.kind,
+                field: arrow.Field.new(name, if step.kind == .Leaf { data_type.clone() } else { .Null }, step.nullable) })
+        }
+        steps.push(ScanStep { node: id, levels: step.levels, kind: step.kind, nullable: step.nullable })
+        parent = .Some(id)
+    }
+    let last = steps[steps.len() - 1]
+    if last.levels.def != leaf.max_def_level || last.levels.rep != leaf.max_rep_level { fail .InvalidThrift }
+    ScanPath { steps: move steps, field: nodes[last.node].field.clone(), physical: leaf.phys_type,
+        type_length: std.num.max(0i32, leaf.type_length).to_u64(), levels: last.levels, seconds }
+}
