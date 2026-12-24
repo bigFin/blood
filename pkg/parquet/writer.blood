@@ -1,4 +1,4 @@
-/// Drainable writer for a flat subset of Arrow and Parquet.
+/// Drainable writer from Arrow to Parquet.
 namespace parquet
 
 @derive(Copy, Eq, Show)
@@ -23,6 +23,7 @@ pub struct Writer.Options {
 pub struct Writer {
     priv schema: arrow.Schema,
     priv options: Writer.Options,
+    priv leaves: Vec<WriteLeaf>,
     priv footer: WriteFooter,
     priv offset: u64,
     priv rows: u64,
@@ -31,11 +32,13 @@ pub struct Writer {
 
 priv fn write_physical(dt: arrow.DataType) -> PhysicalType fails { Error } {
     match dt {
-        .Int64 => .Int64,
+        .Int64 | .Timestamp { .. } => .Int64,
+        .Int32 | .Date32 => .Int32,
+        .Decimal128 { .. } => .FixedLenByteArray,
         .Float64 => .Double,
         .Boolean => .Boolean,
         .Utf8 | .Binary => .ByteArray,
-        _ => fail .UnsupportedSchema { msg: "Parquet writer requires Int64, Float64, Boolean, Utf8, or Binary" },
+        _ => fail .UnsupportedSchema { msg: "unsupported Arrow type for Parquet writer" },
     }
 }
 
@@ -64,18 +67,9 @@ pub fn Writer.new(move schema: arrow.Schema, options: Writer.Options, mut out: s
         fail .UnsupportedSchema { msg: "Parquet writer requires at least one column" }
     }
     if schema.fields.len() >= MAX_SCHEMA_ELEMENTS { fail .SizeLimit }
-    let names: Set<str> = Set.new()
-    let footer = new_write_footer(schema, options.max_footer_bytes)?
-    for field in schema.fields {
-        if field.name.is_empty() || field.dict_id.is_some() {
-            fail .UnsupportedSchema { msg: "Parquet writer requires named, non-dictionary columns" }
-        }
-        if !names.insert(field.name.clone()) {
-            fail .UnsupportedSchema { msg: "Parquet writer requires distinct column names" }
-        }
-    }
+    let (footer, leaves) = new_write_footer(schema, options.max_footer_bytes)?
     out.push_str("PAR1")
-    Writer { schema: move schema, options, footer: move footer, offset: 4, rows: 0, groups: 0 }
+    Writer { schema: move schema, options, leaves: move leaves, footer: move footer, offset: 4, rows: 0, groups: 0 }
 }
 
 priv fn check_write_batch(schema: arrow.Schema, batch: arrow.RecordBatch) fails { Error } {
@@ -106,15 +100,21 @@ pub fn Writer.write_row_group(mut w: Writer, batch: arrow.RecordBatch, mut out: 
     let group = CompactOutput { bytes: std.bytes.Bytes.new(), limit: available, last: 0 }
     let data = std.bytes.Bytes.new()
     let uncompressed: u64 = 0
-    compact_list(mut group, 1, CT_STRUCT, w.schema.fields.len())?
-    for i in 0..w.schema.fields.len() {
-        let field = w.schema.fields[i]
-        let array = batch.column(i)
+    compact_list(mut group, 1, CT_STRUCT, w.leaves.len())?
+    for leaf in w.leaves {
+        let field = w.schema.fields[leaf.steps[0].index]
+        let array = batch.column(leaf.steps[0].index)
         let offset = add_file_size(w.offset, data.len())?
         let start = data.len()
-        let plain_bytes = write_column(field, array, w.options, mut data)?
+        let flat = leaf.steps.len() == 1 && (field.data_type is .Int64 | .Float64 | .Boolean | .Utf8 | .Binary)
+        let chunk = if flat {
+            WrittenColumn { bytes: write_column(field, array, w.options, mut data)?, values: rows, nulls: array.null_count() }
+        } else {
+            write_nested_column(leaf, array, w.options, mut data)?
+        }
+        let plain_bytes = chunk.bytes
         uncompressed = add_file_size(uncompressed, plain_bytes)?
-        write_chunk_metadata(field, array, w.options.codec, ChunkSpan {
+        write_chunk_metadata(leaf, field, array, flat, chunk, w.options.codec, ChunkSpan {
             offset, compressed: data.len() - start, uncompressed: plain_bytes,
         }, mut group)?
     }

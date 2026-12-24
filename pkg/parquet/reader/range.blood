@@ -25,12 +25,16 @@ priv struct PlannedColumn {
     priv codec: CompressionCodec,
     priv data_offset: i64,
     priv dictionary_offset: Option<i64>,
-    priv field: arrow.Field,
+    priv path: ScanPath,
+    priv expected: u64,
+    priv flat: bool,
 }
 
 pub struct RowGroupPlan {
     priv rows: u64,
     priv columns: Vec<PlannedColumn>,
+    priv nodes: Vec<ScanNode>,
+    priv roots: Vec<u64>,
 }
 
 priv struct PendingPage {
@@ -50,7 +54,10 @@ pub struct RowGroupReader {
     priv output_left: u64,
     priv current: ColumnOutput,
     priv scratch: QueryScratch,
-    priv arrays: Vec<arrow.Array>,
+    priv arrays: Vec<Option<arrow.Array>>,
+    priv shapes: Vec<Option<NestedShape>>,
+    priv nested: NestedColumn,
+    priv nest_scratch: NestedScratch,
 }
 
 /// Locate the footer from the final eight bytes of the same object version.
@@ -127,7 +134,8 @@ priv fn check_chunk_overlaps(meta: FileMetaData, footer_start: u64, group: u64, 
     }
 }
 
-/// Plan a flat row group in caller projection order. Prune groups before planning them.
+/// Plan selected leaf indices, grouping nested fields by their first projected leaf.
+/// Within a group the selected children retain schema order. Prune groups before planning them.
 pub fn plan_row_group(meta: FileMetaData, footer: ByteRange, group: u64, columns: [u64]) -> RowGroupPlan fails { Error } {
     validate_footer_range(footer)?
     if group >= meta.row_groups.len() { fail .InvalidQuery { msg: "row group index out of bounds" } }
@@ -145,35 +153,52 @@ pub fn plan_row_group(meta: FileMetaData, footer: ByteRange, group: u64, columns
     check_chunk_overlaps(meta, footer.offset, group, mut nonempty)?
     let planned: Vec<PlannedColumn> = Vec.with_capacity(columns.len())
     let seen: Set<u64> = Set.new()
+    let nodes: Vec<ScanNode> = []
+    let roots: Vec<u64> = []
+    let bound: Map<u64, u64> = Map.new()
+    let hint = if columns.is_empty() { arrow.Schema.new([]) } else { arrow_schema_hint(meta) }
     for index in columns {
         check_col_index(meta, index)?
         if !seen.insert(index) { fail .InvalidQuery { msg: "duplicate projection index" } }
         let leaf = meta.leaves[index]
         let .Some(cm) = rg.columns[index].meta_data else { fail .InvalidPage }
-        if cm.num_values != rg.num_rows || cm.phys_type != leaf.phys_type ||
-            cm.path_in_schema.len() != 1 || cm.path_in_schema[0] != leaf.name {
+        if cm.phys_type != leaf.phys_type || cm.path_in_schema.len() != leaf.schema_path.len() ||
+            (leaf.max_rep_level == 0 && cm.num_values != rg.num_rows) || cm.num_values < rg.num_rows {
             fail .InvalidPage
         }
-        let field = arrow.Field.new(leaf.name, scan_type(leaf)?, leaf.repetition == .Optional)
+        for j in 0..leaf.schema_path.len() {
+            let i = leaf.schema_path[j]
+            if i >= meta.schema.len() || cm.path_in_schema[j] != meta.schema[i].name { fail .InvalidPage }
+        }
+        let path = insert_scan_path(meta, leaf, hint, mut roots, mut nodes, mut bound)?
+        let flat = path.steps.len() == 1 && (path.field.data_type is .Int64 | .Float64 | .Boolean | .Utf8 | .Binary)
         planned.push(PlannedColumn {
             span: spans[index], codec: cm.codec, data_offset: cm.data_page_offset,
-            dictionary_offset: cm.dictionary_page_offset, field: move field,
+            dictionary_offset: cm.dictionary_page_offset, path: move path, expected: cm.num_values.to_u64(), flat,
         })
     }
-    RowGroupPlan { rows, columns: move planned }
+    // Node insertion order comes from projection order; use schema order for siblings.
+    let order: Vec<u64> = Vec.with_capacity(nodes.len())
+    for node in nodes { order.push(node.schema_index) }
+    for node in mut nodes { node.children.sort_by { a, b => order[a].cmp(order[b]) } }
+    RowGroupPlan { rows, columns: move planned, nodes: move nodes, roots: move roots }
 }
 
 pub fn RowGroupReader.new(move plan: RowGroupPlan, limits: ScanLimits) -> RowGroupReader fails { Error } {
     if plan.rows > limits.max_rows || plan.columns.len() > limits.max_columns { fail .SizeLimit }
     let output_left = limits.max_output_bytes
     for col in plan.columns {
-        charge_scan(mut output_left, fixed_output_bytes(col.field, plan.rows))?
+        if col.flat { charge_scan(mut output_left, fixed_output_bytes(col.path.field, plan.rows))? }
         if col.span.length > 0 && (limits.max_header_bytes == 0 || limits.max_pages == 0) { fail .SizeLimit }
     }
+    let arrays: Vec<Option<arrow.Array>> = Vec.with_capacity(plan.nodes.len())
+    let shapes: Vec<Option<NestedShape>> = Vec.with_capacity(plan.nodes.len())
+    for _ in plan.nodes { arrays.push(.None); shapes.push(.None) }
     let r = RowGroupReader {
         column: 0, position: 0, prefix: 0, pending: .None, pages: 0, failed: false,
         output_left, current: empty_column(), scratch: QueryScratch.new(),
-        arrays: Vec.with_capacity(plan.columns.len()), plan: move plan, limits,
+        arrays: move arrays, shapes: move shapes, nested: NestedColumn {}, nest_scratch: NestedScratch {},
+        plan: move plan, limits,
     }
     start_columns(mut r)?
     r
@@ -195,31 +220,71 @@ priv fn prefix_limit(r: RowGroupReader) -> u64 {
 priv fn start_columns(mut r: RowGroupReader) fails { Error } {
     while r.column < r.plan.columns.len() {
         let col = r.plan.columns[r.column]
-        r.current = new_column(col.field, r.plan.rows)
+        if col.flat { r.current = new_column(col.path.field, r.plan.rows) } else {
+            r.current = empty_column()
+            r.nested = NestedColumn {}
+            for _ in 1..col.path.steps.len() { r.nested.shapes.push(NestedShape {}) }
+            if col.path.field.data_type is .Utf8 | .Binary {
+                charge_scan(mut r.output_left, 4)?
+                r.current.offsets.push_u32_le(0)
+            }
+        }
         if col.span.length > 0 {
             r.position = col.span.offset
             r.prefix = std.num.min(16, prefix_limit(r))
             return
         }
-        let output = std.mem.replace(mut r.current, empty_column())
-        r.arrays.push(finish_column(move output, col.field, r.plan.rows)?)
+        finish_scan_column(mut r)?
         r.column += 1
     }
+}
+
+priv fn finish_scan_column(mut r: RowGroupReader) fails { Error } {
+    let col = r.plan.columns[r.column]
+    let steps = col.path.steps
+    let depth = steps.len() - 1
+    let id = steps[depth].node
+    let output = std.mem.replace(mut r.current, empty_column())
+    if col.flat {
+        r.arrays[id] = .Some(finish_column(move output, col.path.field, r.plan.rows)?)
+        return
+    }
+    let root_rows = if depth == 0 { output.rows } else { r.nested.shapes[0].rows }
+    if root_rows != r.plan.rows || r.nested.entries != col.expected { fail .InvalidPage }
+    let nested = std.mem.replace(mut r.nested, NestedColumn {})
+    let i: u64 = 0
+    for shape in move nested.shapes {
+        if steps[i].kind == .List {
+            charge_scan(mut r.output_left, 4)?
+            shape.offsets.push_u32_le(shape.items.to_u32())
+        }
+        merge_nested_shape(mut r.shapes[steps[i].node], move shape, mut r.output_left)?
+        i += 1
+    }
+    r.arrays[id] = .Some(finish_nested_leaf(move output, col.path.field)?)
 }
 
 priv fn accept_page(mut r: RowGroupReader, page: PendingPage, body: [u8]) fails { Error } {
     let col = r.plan.columns[r.column]
     if page.header.page_type == .DictionaryPage {
-        let count = load_dictionary_page(page.header, body, col.codec, scan_physical(col.field), mut r.scratch)?
-        validate_scan_dictionary(page.header, col.field, count, r.scratch)?
+        let count = if col.flat {
+            let n = load_dictionary_page(page.header, body, col.codec, col.path.physical, mut r.scratch)?
+            validate_scan_dictionary(page.header, col.path.field, n, r.scratch)?
+            n
+        } else {
+            load_nested_dictionary(page.header, body, col.path, col.codec, mut r.scratch, mut r.nest_scratch)?
+        }
         r.current.dictionary_count = .Some(count)
     } else if page.header.page_type != .IndexPage {
-        append_page(page.header, body, col, mut r.scratch, mut r.current, mut r.output_left)?
+        if col.flat { append_page(page.header, body, col, mut r.scratch, mut r.current, mut r.output_left)? }
+        else {
+            append_nested_page(page.header, body, col, mut r.scratch, mut r.nest_scratch,
+                mut r.current, mut r.nested, r.plan.rows, mut r.output_left)?
+        }
     }
     r.position = page.body.offset + page.body.length
     if r.position == col.span.offset + col.span.length {
-        let output = std.mem.replace(mut r.current, empty_column())
-        r.arrays.push(finish_column(move output, col.field, r.plan.rows)?)
+        finish_scan_column(mut r)?
         r.column += 1
         start_columns(mut r)?
     } else {
@@ -241,13 +306,15 @@ priv fn check_page(r: RowGroupReader, hdr: PageHeader) fails { Error } {
         let .Some(d) = hdr.dictionary else { fail .InvalidDictionary }
         if r.current.dictionary_count.is_some() ||
             hdr.data_v1.is_some() || hdr.data_v2.is_some() { fail .InvalidDictionary }
-        check_dictionary_limits(hdr, d, col.field, r.limits)?
+        if col.flat { check_dictionary_limits(hdr, d, col.path.field, r.limits)? }
+        else { check_nested_dictionary(hdr, d, col.path, r.limits)? }
     } else if hdr.page_type == .IndexPage {
         if hdr.data_v1.is_some() || hdr.data_v2.is_some() || hdr.dictionary.is_some() { fail .InvalidPage }
     } else {
         let n = data_page_num_values(hdr)?
         if n > r.limits.max_page_values || n > MAX_PAGE_VALUES { fail .SizeLimit }
-        if n > r.plan.rows - r.current.rows || hdr.dictionary.is_some() ||
+        let done = if col.flat { r.current.rows } else { r.nested.entries }
+        if n > col.expected - done || hdr.dictionary.is_some() ||
             (hdr.data_v1.is_some() && hdr.data_v2.is_some()) { fail .InvalidPage }
         if !r.current.saw_data && col.data_offset.to_u64() != r.position { fail .InvalidPage }
     }
@@ -294,8 +361,15 @@ pub fn RowGroupReader.push_range(mut r: RowGroupReader, range: ByteRange, bytes:
 
 pub fn RowGroupReader.finish(move r: RowGroupReader) -> arrow.RecordBatch fails { Error } {
     if r.failed || r.column != r.plan.columns.len() { fail .InvalidPage }
-    let fields: Vec<arrow.Field> = Vec.with_capacity(r.plan.columns.len())
-    for col in move r.plan.columns { fields.push(move col.field) }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(r.plan.roots.len())
+    let columns: Vec<arrow.Array> = Vec.with_capacity(r.plan.roots.len())
+    let arrays = r.arrays
+    let shapes = r.shapes
+    for root in r.plan.roots {
+        let (field, array) = finish_scan_field(root, r.plan, mut arrays, mut shapes)?
+        fields.push(move field)
+        columns.push(move array)
+    }
     let schema = arrow.Schema.new(move fields)
-    arrow.RecordBatch.with_row_count(move schema, move r.arrays, r.plan.rows) catch { _ => fail .InvalidPage }
+    arrow.RecordBatch.with_row_count(move schema, move columns, r.plan.rows) catch { _ => fail .InvalidPage }
 }

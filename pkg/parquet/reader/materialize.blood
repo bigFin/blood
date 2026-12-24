@@ -11,33 +11,6 @@ priv struct ColumnOutput {
     priv offsets: std.bytes.Bytes,
 }
 
-priv fn scan_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
-    if leaf.repetition == .Repeated || leaf.is_unsigned || leaf.is_non_lex_bytes {
-        fail .UnsupportedSchema { msg: "unsupported projected column annotation or repetition" }
-    }
-    if leaf.annotation == .String && leaf.phys_type == .ByteArray { return .Utf8 }
-    if leaf.annotation == .SignedInt64 && leaf.phys_type == .Int64 { return .Int64 }
-    if leaf.annotation != .Absent {
-        fail .UnsupportedSchema { msg: "unsupported projected column annotation" }
-    }
-    match leaf.phys_type {
-        .Int64 => .Int64,
-        .Double => .Float64,
-        .Boolean => .Boolean,
-        .ByteArray => .Binary,
-        pt => fail .UnsupportedType { code: physical_type_code(pt) },
-    }
-}
-
-priv fn scan_physical(field: arrow.Field) -> PhysicalType {
-    match field.data_type {
-        .Int64 => .Int64,
-        .Float64 => .Double,
-        .Boolean => .Boolean,
-        _ => .ByteArray,
-    }
-}
-
 priv fn charge_scan(mut left: u64, bytes: u64) fails { Error } {
     if bytes > left { fail .SizeLimit }
     left -= bytes
@@ -122,14 +95,14 @@ priv fn append_page(
     hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch,
     mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
-    let page = prepare_data_page(hdr, body, col.codec, col.field.nullable, mut sc)?
+    let page = prepare_data_page(hdr, body, col.codec, col.path.field.nullable, mut sc)?
     let payload = if page.in_page_buf {
         sc.page_buf.view_of()[page.val_start..page.val_start + page.val_len]
     } else {
         body[page.val_start..page.val_start + page.val_len]
     }
     let dict = page.encoding is .PlainDictionary | .RleDictionary
-    let bool_rle = col.field.data_type is .Boolean && page.encoding == .Rle
+    let bool_rle = col.path.field.data_type is .Boolean && page.encoding == .Rle
     if dict && page.non_null > 0 {
         if out.dictionary_count.is_none() { fail .InvalidDictionary }
         decode_dict_codes(payload, page.non_null, mut sc.codes)?
@@ -141,7 +114,7 @@ priv fn append_page(
     } else if !dict && !bool_rle && page.encoding != .Plain {
         fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
     }
-    append_page_values(payload, page, col.field, sc, mut out, mut left)?
+    append_page_values(payload, page, col.path.field, sc, mut out, mut left)?
     out.saw_data = true
 }
 

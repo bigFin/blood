@@ -1,0 +1,339 @@
+namespace parquet
+
+priv fn test_nulls(flags: [bool]) -> arrow.NullBuffer {
+    let builder = arrow.NullBuilder.new()
+    for flag in flags {
+        if flag { builder.append_valid() } else { builder.append_null() }
+    }
+    arrow.NullBuilder.finish(move builder)
+}
+
+priv fn test_primitive(dt: arrow.DataType, move bytes: std.bytes.Bytes, flags: [bool]) -> arrow.Array fails { arrow.Error } {
+    let a = arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move bytes), test_nulls(flags), 0, flags.len())?
+    .Primitive(move a)
+}
+
+priv fn test_list(move item: arrow.Field, move values: arrow.Array, offsets: [u32], flags: [bool]) -> arrow.Array fails { arrow.Error } {
+    let bytes = std.bytes.Bytes.new()
+    for off in offsets { bytes.push_u32_le(off) }
+    let a = arrow.ListArray.from_parts(move item, false, arrow.Buffer.from_bytes(move bytes), move values, test_nulls(flags), 0, flags.len())?
+    .List(move a)
+}
+
+priv fn test_struct(move fields: Vec<arrow.Field>, move columns: Vec<arrow.Array>, flags: [bool]) -> arrow.Array fails { arrow.Error } {
+    let a = arrow.StructArray.from_parts(move fields, move columns, test_nulls(flags), flags.len())?
+    .Struct(move a)
+}
+
+priv fn nested_test_field(name: str, col: arrow.Array) -> arrow.Field { arrow.Field.new(name, col.data_type(), true) }
+
+priv fn assert_nested_value(a: arrow.Array, ai: u64, b: arrow.Array, bi: u64) {
+    assert a.is_valid(ai) == b.is_valid(bi)
+    if !a.is_valid(ai) { return }
+    match (a, b) {
+        (.Primitive(x), .Primitive(y)) => {
+            let w = x.byte_width()
+            assert std.slice.eq(x.raw_values()[ai * w..(ai + 1) * w], y.raw_values()[bi * w..(bi + 1) * w])
+        },
+        (.Binary(x), .Binary(y)) => assert std.slice.eq(x.bytes_at(ai), y.bytes_at(bi)),
+        (.Boolean(x), .Boolean(y)) => assert x.value(ai) == y.value(bi),
+        (.List(x), .List(y)) => {
+            let (xs, xe) = x.value_range(ai)
+            let (ys, ye) = y.value_range(bi)
+            assert xe - xs == ye - ys
+            for j in 0..xe - xs { assert_nested_value(x.values(), xs + j, y.values(), ys + j) }
+        },
+        (.Struct(x), .Struct(y)) => {
+            for i in 0..x.num_fields() { assert_nested_value(x.column(i), ai, y.column(i), bi) }
+        },
+        _ => assert false,
+    }
+}
+
+priv fn assert_nested_batch(actual: arrow.RecordBatch, expected: arrow.RecordBatch) {
+    assert actual.schema() == expected.schema()
+    assert actual.num_rows() == expected.num_rows()
+    for i in 0..actual.num_columns() {
+        for row in 0..actual.num_rows() { assert_nested_value(actual.column(i), row, expected.column(i), row) }
+    }
+}
+
+priv fn test_nested_write(batch: arrow.RecordBatch, options: Writer.Options) -> std.bytes.Bytes fails { Error } {
+    let file = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(batch.schema().to_owned(), options, mut out)?
+    file.push_bytes(out.view_of())
+    out.clear()
+    w.write_row_group(batch, mut out)?
+    file.push_bytes(out.view_of())
+    out.clear()
+    w.finish(mut out)?
+    file.push_bytes(out.view_of())
+    file
+}
+
+priv fn assert_nested_roundtrip(batch: arrow.RecordBatch) fails { Error } {
+    for codec in [Writer.Codec.Uncompressed, Writer.Codec.Snappy] {
+        let file = test_nested_write(batch, Writer.Options { codec, max_rows_per_page: 2 })?
+        let meta = read_metadata_slice(file)?
+        let projection: Vec<u64> = []
+        for i in 0..meta.leaves.len() { projection.push(i) }
+        let actual = read_written_group(file, meta, 0, projection.view_of())?
+        assert_nested_batch(actual, batch)
+    }
+}
+
+priv fn logical_test_batch() -> arrow.RecordBatch fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    let columns: Vec<arrow.Array> = []
+    let dates = std.bytes.Bytes.new()
+    for day in [-50_000i32, -1, 0, 82_000, 0, 1] { dates.push_u32_le(day.to_u32()) }
+    let date = test_primitive(.Date32, move dates, [true, true, true, true, false, true])?
+    fields.push(nested_test_field("date", date))
+    columns.push(move date)
+    for unit in [arrow.TimeUnit.Second, .Millisecond, .Microsecond, .Nanosecond] {
+        for zone in [Option<str>.None, .Some("UTC"), .Some("America/New_York")] {
+            let name = "ts_${fields.len()}"
+            let bytes = std.bytes.Bytes.new()
+            for x in [-1_234_567i64, -1, 0, 123_459, 0, 8] { bytes.push_u64_le(x.to_u64()) }
+            let time = test_primitive(.Timestamp { unit, timezone: zone.clone() }, move bytes, [true, true, true, true, false, true])?
+            fields.push(nested_test_field(name, time))
+            columns.push(move time)
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    // -(10^38 - 1), -1, 0, 10^38 - 1, null, 1 (signed little-endian).
+    for (lo, hi) in [(0xf675ddc000000001u64, 0xb4c4b357a5793b85u64), (std.u64.MAX, std.u64.MAX),
+        (0, 0), (0x098a223fffffffff, 0x4b3b4ca85a86c47a), (0, 0), (1, 0)] {
+        bytes.push_u64_le(lo)
+        bytes.push_u64_le(hi)
+    }
+    let dec = test_primitive(.Decimal128 { precision: 38, scale: 7 }, move bytes, [true, true, true, true, false, true])?
+    fields.push(nested_test_field("decimal", dec))
+    columns.push(move dec)
+    arrow.RecordBatch.new(arrow.Schema.new(move fields), move columns)?
+}
+
+test "Parquet logical values roundtrip signed dates, all timestamp units and zones, and precision 38 decimals" {
+    let batch = logical_test_batch()?
+    assert_nested_roundtrip(batch)?
+}
+
+priv fn nested_list_batch() -> arrow.RecordBatch fails { arrow.Error } {
+    let inner = test_struct([arrow.Field.new("required", .Int64, false), arrow.Field.new("optional", .Int64, true)],
+        [arrow.Array.from_i64s([1, 2, 3, 4, 5, 6]), arrow.Array.from_i64_options([.None, .None, .None, .Some(9), .None, .Some(11)])],
+        [true, false, true, false, true, true])?
+    let txt = test_list(arrow.Field.new("item", .Utf8, true), arrow.Array.from_str_options([.None, .Some("a"), .None, .Some("b")])?,
+        [0, 0, 0, 1, 4, 4, 4], [false, true, true, true, false, true])?
+    let ints = test_list(arrow.Field.new("element", .Int64, false), arrow.Array.from_i64s([5, 8, 13]),
+        [0, 0, 1, 2, 3, 3, 3], [true, true, true, true, true, true])?
+    let floats = test_list(arrow.Field.new("element", .Float64, true), arrow.Array.from_f64_options([.None, .Some(-0.0), .Some(1.5)]),
+        [0, 0, 0, 1, 3, 3, 3], [false, true, true, true, true, false])?
+    let items = test_struct([arrow.Field.new("x", .Int64, true), arrow.Field.new("y", .Boolean, false)],
+        [arrow.Array.from_i64_options([.Some(3), .None, .Some(4), .None]), arrow.Array.from_bools([true, false, true, true])],
+        [true, false, true, true])?
+    let structs = test_list(nested_test_field("element", items), move items, [0, 0, 0, 1, 4, 4, 4],
+        [true, false, true, true, false, true])?
+    let matrix = test_list(nested_test_field("element", ints), move ints, [0, 1, 2, 4, 6, 6, 6],
+        [true, true, true, true, false, true])?
+    let outer = test_struct([nested_test_field("inner", inner), nested_test_field("strings", txt)], [move inner, move txt],
+        [false, true, true, true, true, true])?
+    let schema = arrow.Schema.new([nested_test_field("outer", outer), nested_test_field("floats", floats),
+        nested_test_field("structs", structs), nested_test_field("matrix", matrix)])
+    arrow.RecordBatch.new(move schema, [move outer, move floats, move structs, move matrix])?
+}
+
+test "Parquet distinguishes nested struct nulls, null and empty lists, and null elements at several repetition depths" {
+    let batch = nested_list_batch()?
+    assert_nested_roundtrip(batch)?
+}
+
+priv fn classic_checkpoint_batch() -> arrow.RecordBatch fails { arrow.Error } {
+    let txn = test_struct([arrow.Field.new("appId", .Utf8, true), arrow.Field.new("version", .Int64, true), arrow.Field.new("lastUpdated", .Int64, true)],
+        [arrow.Array.from_str_options([.Some("stream-1"), .None, .None, .None, .None])?, arrow.Array.from_i64s([9, 0, 0, 0, 0]), arrow.Array.from_i64s([1710000000, 0, 0, 0, 0])], [true, false, false, false, false])?
+    let add = test_struct([arrow.Field.new("path", .Utf8, true), arrow.Field.new("size", .Int64, true), arrow.Field.new("modificationTime", .Int64, true),
+        arrow.Field.new("dataChange", .Boolean, true), arrow.Field.new("stats", .Utf8, true)],
+        [arrow.Array.from_str_options([.None, .Some("part-000.parquet"), .None, .None, .None])?, arrow.Array.from_i64s([0, 1024, 0, 0, 0]),
+            arrow.Array.from_i64s([0, 1710000000, 0, 0, 0]), arrow.Array.from_bools([false, true, false, false, false]),
+            arrow.Array.from_str_options([.None, .Some("{\"numRecords\":12}"), .None, .None, .None])?], [false, true, false, false, false])?
+    let remove = test_struct([arrow.Field.new("path", .Utf8, true), arrow.Field.new("deletionTimestamp", .Int64, true), arrow.Field.new("dataChange", .Boolean, true)],
+        [arrow.Array.from_str_options([.None, .None, .Some("old.parquet"), .None, .None])?, arrow.Array.from_i64s([0, 0, 1710000001, 0, 0]),
+            arrow.Array.from_bools([false, false, true, false, false])], [false, false, true, false, false])?
+    let partitions = test_list(arrow.Field.new("element", .Utf8, true), arrow.Array.from_strs(["country"])?, [0, 0, 0, 0, 1, 1], [false, false, false, true, false])?
+    let description = arrow.Array.from_str_options([.None, .None, .None, .None, .None])?
+    let id = arrow.Array.from_str_options([.None, .None, .None, .Some("table-id"), .None])?
+    let name = arrow.Array.from_str_options([.None, .None, .None, .Some("events"), .None])?
+    let json = arrow.Array.from_str_options([.None, .None, .None, .Some("{\"type\":\"struct\",\"fields\":[]}"), .None])?
+    let md = test_struct([nested_test_field("id", id), nested_test_field("name", name), nested_test_field("description", description), nested_test_field("schemaString", json),
+        nested_test_field("partitionColumns", partitions), arrow.Field.new("createdTime", .Int64, true)],
+        [move id, move name, move description, move json, move partitions, arrow.Array.from_i64s([0, 0, 0, 1710000000, 0])], [false, false, false, true, false])?
+    let rf = test_list(arrow.Field.new("element", .Utf8, true), arrow.Array.from_strs(["deletionVectors"])?, [0, 0, 0, 0, 0, 1], [false, false, false, false, true])?
+    let wf = test_list(arrow.Field.new("element", .Utf8, true), arrow.Array.from_strs(["deletionVectors", "appendOnly"])?, [0, 0, 0, 0, 0, 2], [false, false, false, false, true])?
+    let protocol = test_struct([arrow.Field.new("minReaderVersion", .Int32, false), arrow.Field.new("minWriterVersion", .Int32, false),
+        nested_test_field("readerFeatures", rf), nested_test_field("writerFeatures", wf)],
+        [arrow.Array.from_i32s([0, 0, 0, 0, 3]), arrow.Array.from_i32s([0, 0, 0, 0, 7]), move rf, move wf], [false, false, false, false, true])?
+    let schema = arrow.Schema.new([nested_test_field("txn", txn), nested_test_field("add", add), nested_test_field("remove", remove),
+        nested_test_field("metaData", md), nested_test_field("protocol", protocol)])
+    arrow.RecordBatch.new(move schema, [move txn, move add, move remove, move md, move protocol])?
+}
+
+test "classic Delta checkpoint actions roundtrip and can project selected nested leaves" {
+    let batch = classic_checkpoint_batch()?
+    assert_nested_roundtrip(batch)?
+    let f = test_nested_write(batch, Writer.Options {})?
+    let m = read_metadata_slice(f)?
+    let projected = read_written_group(f, m, 0, [m.leaves.len() - 1, 1, 0])?
+    assert projected.schema().fields[0].name == "protocol"
+    assert projected.schema().fields[1].name == "txn"
+    let .Struct(txn) = projected.column(1) else { assert false; return }
+    assert txn.fields()[0].name == "appId" && txn.fields()[1].name == "version"
+}
+
+test "nested page and Arrow output limits fail without emitting or exposing a partial group" {
+    let batch = nested_list_batch()?
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(batch.schema().to_owned(), Writer.Options { max_page_bytes: 12 }, mut out)?
+    assert (try w.write_row_group(batch, mut out)) is .Err(Error.SizeLimit)
+    assert out.len() == 4
+    w.finish(mut out)?
+    assert read_metadata_slice(out)?.num_rows == 0
+    let f = test_nested_write(batch, Writer.Options {})?
+    let meta = read_metadata_slice(f)?
+    let plan = plan_row_group(meta, fixture_footer(f)?, 0, [2])?
+    let source = RecordingSource { bytes: f.view_of(), reads: [] }
+    assert (try scan_test_plan(move plan, ScanLimits { max_output_bytes: 5 }, mut source)) is .Err(Error.SizeLimit)
+    let recovered = read_written_group(f, meta, 0, [2])?
+    assert recovered.num_rows() == batch.num_rows()
+}
+
+test "Parquet reads signed variable-width decimals and validates declared precision" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(1)
+    body.push_byte(0x80)
+    body.push_u32_le(2)
+    body.push_bytes([0, 0x80])
+    body.push_u32_le(17)
+    for _ in 0..16u64 { body.push_byte(0xff) }
+    body.push_byte(0xfe)
+    let f = plain_fixture(6, 3, body.view_of())
+    // Legacy converted_type DECIMAL, scale = 2 and precision = 3.
+    let decimal = attach_annotation(f, [0x25, 10, 0x15, 4, 0x15, 6])?
+    let physical_stats = stats_column_slice(decimal, read_metadata_slice(decimal)?, 0)?
+    assert physical_stats.count == 3
+    assert std.slice.eq(physical_stats.min_bytes, [0, 0x80])
+    let batch = scan_fixture(decimal, ScanLimits {})?
+    assert batch.schema().fields[0].data_type == arrow.DataType.Decimal128 { precision: 3, scale: 2 }
+    let .Primitive(col) = batch.column(0) else { assert false; return }
+    assert col.decimal128_at(0) == ((-128i64).to_u64(), -1i64)
+    assert col.decimal128_at(1) == (128u64, 0i64)
+    assert col.decimal128_at(2) == ((-2i64).to_u64(), -1i64)
+    let invalid = attach_annotation(f, [0x25, 10, 0x15, 2, 0x15, 4])?
+    assert (try scan_fixture(invalid, ScanLimits {})) is .Err(Error.InvalidPage)
+}
+
+test "overflow scaling seconds is atomic and the writer accepts a later valid row group" {
+    let ty = arrow.DataType.Timestamp { unit: .Second, timezone: .None }
+    let schema = arrow.Schema.new([arrow.Field.new("s", ty.clone(), false)])
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(std.i64.MIN.to_u64())
+    let invalid = arrow.RecordBatch.new(schema.clone(), [test_primitive(ty, move bytes, [true])?])?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le((-100i64).to_u64())
+    let valid = arrow.RecordBatch.new(schema.clone(), [test_primitive(ty, move bytes, [true])?])?
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(move schema, Writer.Options {}, mut out)?
+    assert (try w.write_row_group(invalid, mut out)) is .Err(Error.Overflow)
+    assert out.len() == 4
+    w.write_row_group(valid, mut out)?
+    w.finish(mut out)?
+    let m = read_metadata_slice(out)?
+    assert_nested_batch(read_written_group(out, m, 0, [0])?, valid)
+}
+
+test "sibling leaf levels must agree on whether the parent struct is null" {
+    let structure = test_struct([arrow.Field.new("x", .Int64, true), arrow.Field.new("y", .Int64, true)],
+        [arrow.Array.from_i64_options([.Some(3), .None]), arrow.Array.from_i64_options([.None, .None])], [true, false])?
+    let source = arrow.RecordBatch.new(arrow.Schema.new([nested_test_field("s", structure)]), [move structure])?
+    let f = test_nested_write(source, Writer.Options {})?
+    let m = read_metadata_slice(f)?
+    let .Some(cm) = m.row_groups[0].columns[1].meta_data else { assert false; return }
+    let start = cm.data_page_offset.to_u64()
+    let (_, body) = parse_page_header_prefix(f, start)?
+    let defined = body + 5 // definition length, RLE run header, then its level
+    let byte = f.slice_mut(defined, defined + 1)
+    assert byte[0] == 1
+    byte[0] = 0 // both physical values remain absent, but the first struct no longer agrees
+    assert (try read_written_group(f, m, 0, [0, 1])) is .Err(Error.InvalidPage)
+    let partial = read_written_group(f, m, 0, [0])?
+    assert partial.column(0).is_valid(0)
+    assert partial.column(0).is_null(1)
+}
+
+priv fn legacy_list_file() -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PAR1")
+    // Events (rep, def): (0,0) null, (0,1) empty, (0,2) one item, (0,2) new row;
+    // the final (1,2) is on the next V1 page and continues the last row.
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(2)
+    body.push_bytes([8, 0])
+    body.push_u32_le(6)
+    body.push_bytes([2, 0, 2, 1, 4, 2])
+    body.push_u64_le(1)
+    body.push_u64_le(2)
+    put_page_header(mut out, 4, body.len(), body.len())
+    out.push_bytes(body.view_of())
+    body.clear()
+    body.push_u32_le(2)
+    body.push_bytes([2, 1])
+    body.push_u32_le(2)
+    body.push_bytes([2, 2])
+    body.push_u64_le(3)
+    put_page_header(mut out, 1, body.len(), body.len())
+    out.push_bytes(body.view_of())
+    let span = ChunkSpan { offset: 4, compressed: out.len() - 4, uncompressed: out.len() - 4 }
+    let limit: u64 = 2048
+    let head = CompactOutput { bytes: std.bytes.Bytes.new(), last: 0, limit }
+    compact_int(mut head, 1, CT_I32, 1)?
+    compact_list(mut head, 2, CT_STRUCT, 3)?
+    head.last = 0
+    compact_field(mut head, 4, CT_BINARY)?
+    compact_text(mut head, "schema")?
+    compact_int(mut head, 5, CT_I32, 1)?
+    compact_stop(mut head)?
+    head.last = 0
+    write_schema_name("items", 1, mut head)?
+    compact_int(mut head, 5, CT_I32, 1)?
+    compact_int(mut head, 6, CT_I32, 3)?
+    compact_stop(mut head)?
+    head.last = 0
+    compact_int(mut head, 1, CT_I32, 2)?
+    write_schema_name("item", 2, mut head)?
+    compact_stop(mut head)?
+    let group = CompactOutput { bytes: std.bytes.Bytes.new(), last: 0, limit }
+    let leaf = WriteLeaf { steps: [], path: ["items", "item"], physical: .Int64,
+        levels: SchemaLevels { rep: 1, def: 2 }, seconds: false }
+    compact_list(mut group, 1, CT_STRUCT, 1)?
+    write_chunk_metadata(leaf, arrow.Field.new("item", .Int64, false), arrow.Array.from_i64s([]), false,
+        WrittenColumn { bytes: span.uncompressed, values: 5, nulls: 2 }, .Uncompressed, span, mut group)?
+    compact_int(mut group, 2, CT_I64, span.uncompressed.to_i64())?
+    compact_int(mut group, 3, CT_I64, 4)?
+    compact_stop(mut group)?
+    let tail = std.bytes.Bytes.new()
+    put_stop(mut tail)
+    let footer = WriteFooter { schema: move head.bytes, groups: move group.bytes, orders: move tail, limit }
+    finish_write_footer(footer, 4, 1, mut out)?
+    out
+}
+
+test "Parquet reads legacy two-level lists and joins a repeated row across V1 pages" {
+    let file = legacy_list_file()?
+    let meta = read_metadata_slice(file)?
+    assert meta.leaves[0].max_def_level == 2
+    assert meta.leaves[0].max_rep_level == 1
+    let batch = read_written_group(file, meta, 0, [0])?
+    let expected = test_list(arrow.Field.new("item", .Int64, false), arrow.Array.from_i64s([1, 2, 3]),
+        [0, 0, 0, 1, 3], [false, true, true, true])?
+    assert batch.schema().fields[0] == nested_test_field("items", expected)
+    for i in 0..4u64 { assert_nested_value(batch.column(0), i, expected, i) }
+}
