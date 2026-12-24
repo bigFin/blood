@@ -3,6 +3,7 @@ namespace parquet
 
 priv struct ColumnOutput {
     priv rows: u64 = 0,
+    priv total_rows: u64 = 0,
     priv nulls: u64 = 0,
     priv saw_data: bool = false,
     priv dictionary_count: Option<u64> = .None,
@@ -34,7 +35,7 @@ priv fn empty_column() -> ColumnOutput {
 
 priv fn new_column(field: arrow.Field, rows: u64) -> ColumnOutput {
     let out = empty_column()
-    if field.nullable { out.validity = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)) }
+    out.total_rows = rows
     match field.data_type {
         .Int64 | .Float64 => out.values = std.bytes.Bytes.with_capacity(rows * 8),
         .Boolean => out.values = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)),
@@ -85,6 +86,30 @@ priv fn set_scan_bit(mut bits: std.bytes.Bytes, i: u64) {
     byte[0] |= 1u8 << (i % 8).to_u8()
 }
 
+priv fn set_scan_bits_range(mut bits: std.bytes.Bytes, start: u64, count: u64) {
+    if count == 0 { return }
+    let end = start + count
+    let first_byte = start / 8
+    let last_byte = (end - 1) / 8
+    let low_mask = (0xFFu16 << (start % 8).to_u16()).to_u8()
+    let end_rem = end % 8
+    let high_mask: u8 = if end_rem == 0 { 0xFF } else { ((1u16 << end_rem.to_u16()) - 1).to_u8() }
+    let slice = bits.slice_mut(first_byte, last_byte + 1)
+    if first_byte == last_byte {
+        slice[0] |= low_mask & high_mask
+        return
+    }
+    slice[0] |= low_mask
+    for idx in 1..slice.len() - 1 { slice[idx] = 0xFF }
+    slice[slice.len() - 1] |= high_mask
+}
+
+priv fn ensure_scan_validity(mut out: ColumnOutput, valid_prefix: u64) {
+    if !out.validity.is_empty() { return }
+    out.validity = std.bytes.Bytes.zeroed(scan_bitmap_bytes(out.total_rows))
+    set_scan_bits_range(mut out.validity, 0, valid_prefix)
+}
+
 priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails { Error } {
     if bytes.len() > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
     charge_scan(mut left, bytes.len())?
@@ -131,12 +156,66 @@ priv fn append_page_values(
         if payload.len() < n { fail .Truncated }
         if payload.len() != n { fail .InvalidPage }
     }
+    if page.all_valid {
+        if !out.validity.is_empty() { set_scan_bits_range(mut out.validity, out.rows, page.num_values) }
+        if !boolean && !binary {
+            if plain {
+                out.values.push_bytes(payload)
+                out.rows += page.num_values
+                return
+            }
+            let dict_count = out.dictionary_count ?? 0
+            if field.data_type is .Int64 {
+                for i in 0..page.num_values {
+                    let index = sc.codes[i].to_u64()
+                    if index >= dict_count { fail .InvalidDictionary }
+                    out.values.push_u64_le(sc.dict_i64[index].to_u64())
+                }
+            } else {
+                for i in 0..page.num_values {
+                    let index = sc.codes[i].to_u64()
+                    if index >= dict_count { fail .InvalidDictionary }
+                    out.values.push_u64_le(sc.dict_f64[index].to_bits())
+                }
+            }
+            out.rows += page.num_values
+            return
+        }
+        if binary {
+            if dict {
+                let dict_count = out.dictionary_count ?? 0
+                for i in 0..page.num_values {
+                    let index = sc.codes[i].to_u64()
+                    if index >= dict_count { fail .InvalidDictionary }
+                    copy_scan_bytes(mut out, mut left, sc.dict_str_data[sc.dict_str_off[index]..sc.dict_str_off[index + 1]])?
+                    out.offsets.push_u32_le(out.values.len().to_u32())
+                }
+            } else {
+                let utf8 = field.data_type is .Utf8
+                let position: u64 = 0
+                for _ in 0..page.num_values {
+                    if payload.len() - position < 4 { fail .Truncated }
+                    let len = std.bytes.load_u32_le(payload, position).to_u64()
+                    position += 4
+                    if len > payload.len() - position { fail .Truncated }
+                    let bytes = payload[position..position + len]
+                    if utf8 { validate_scan_text(bytes)? }
+                    copy_scan_bytes(mut out, mut left, bytes)?
+                    out.offsets.push_u32_le(out.values.len().to_u32())
+                    position += len
+                }
+                if position != payload.len() { fail .InvalidPage }
+            }
+            out.rows += page.num_values
+            return
+        }
+    }
     let value_index: u64 = 0
     let position: u64 = 0
     for i in 0..page.num_values {
         let row = out.rows + i
         if page.all_valid || bitset_test(sc.def_bits, i) {
-            if field.nullable { set_scan_bit(mut out.validity, row) }
+            if !out.validity.is_empty() { set_scan_bit(mut out.validity, row) }
             let index = value_index
             if dict {
                 index = sc.codes[value_index].to_u64()
@@ -145,6 +224,7 @@ priv fn append_page_values(
             append_value(payload, field, sc, dict, plain, index, row, mut position, mut out, mut left)?
             value_index += 1
         } else {
+            ensure_scan_validity(mut out, row)
             out.nulls += 1
             if !boolean && !binary { out.values.push_u64_le(0) }
         }
