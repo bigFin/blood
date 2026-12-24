@@ -15,49 +15,191 @@ priv struct ChunkSpan {
     priv uncompressed: u64,
 }
 
-priv fn write_schema_field(field: arrow.Field, mut out: CompactOutput) fails { Error } {
-    out.last = 0
-    compact_int(mut out, 1, CT_I32, physical_type_code(write_physical(field.data_type)?).to_i64())?
-    compact_int(mut out, 3, CT_I32, if field.nullable { 1 } else { 0 })?
+@derive(Copy)
+priv struct WriteStep {
+    priv index: u64,
+    priv nullable: bool,
+}
+
+priv struct WriteLeaf {
+    priv steps: Vec<WriteStep>,
+    priv path: Vec<str>,
+    priv physical: PhysicalType,
+    priv levels: SchemaLevels,
+    priv seconds: bool,
+}
+
+priv struct WriteSchema {
+    priv entries: CompactOutput,
+    priv count: u64 = 1,
+    priv arrow_hint: bool = false,
+    priv leaves: Vec<WriteLeaf> = [],
+    priv steps: Vec<WriteStep> = [],
+    priv path: Vec<str> = [],
+}
+
+priv fn count_schema_entry(mut tree: WriteSchema) fails { Error } {
+    if tree.count == MAX_SCHEMA_ELEMENTS || tree.path.len() > arrow.MAX_NESTING_DEPTH { fail .SizeLimit }
+    tree.count += 1
+    tree.entries.last = 0
+}
+
+priv fn write_schema_name(name: str, repetition: i64, mut out: CompactOutput) fails { Error } {
+    compact_int(mut out, 3, CT_I32, repetition)?
     compact_field(mut out, 4, CT_BINARY)?
-    compact_text(mut out, field.name)?
-    if field.data_type is .Utf8 {
-        compact_int(mut out, 6, CT_I32, 0)? // ConvertedType.UTF8
-        compact_field(mut out, 10, CT_STRUCT)? // LogicalType
-        out.last = 0
-        compact_field(mut out, 1, CT_STRUCT)? // STRING
-        compact_stop(mut out)?
-        compact_stop(mut out)?
-    }
+    compact_text(mut out, name)?
+}
+
+priv fn put_empty_logical(id: i16, mut out: CompactOutput) fails { Error } {
+    compact_field(mut out, 10, CT_STRUCT)?
+    out.last = 0
+    compact_field(mut out, id, CT_STRUCT)?
+    compact_stop(mut out)?
     compact_stop(mut out)?
 }
 
-priv fn new_write_footer(schema: arrow.Schema, limit: u64) -> WriteFooter fails { Error } {
-    let columns = schema.fields.len()
+priv fn put_primitive_logical(dt: arrow.DataType, mut out: CompactOutput) fails { Error } {
+    match dt {
+        .Utf8 => {
+            compact_int(mut out, 6, CT_I32, 0)?
+            put_empty_logical(1, mut out)?
+        },
+        .Date32 => {
+            compact_int(mut out, 6, CT_I32, 6)?
+            put_empty_logical(6, mut out)?
+        },
+        .Decimal128 { precision, scale } => {
+            if precision == 0 || precision > 38 || scale < 0 || scale.to_u8() > precision {
+                fail .UnsupportedSchema { msg: "invalid Parquet decimal precision or scale" }
+            }
+            compact_int(mut out, 6, CT_I32, 5)?
+            compact_int(mut out, 7, CT_I32, scale.to_i64())?
+            compact_int(mut out, 8, CT_I32, precision.to_i64())?
+            compact_field(mut out, 10, CT_STRUCT)?
+            out.last = 0
+            compact_field(mut out, 5, CT_STRUCT)?
+            out.last = 0
+            compact_int(mut out, 1, CT_I32, scale.to_i64())?
+            compact_int(mut out, 2, CT_I32, precision.to_i64())?
+            compact_stop(mut out)?
+            compact_stop(mut out)?
+        },
+        .Timestamp { unit, timezone } => {
+            let adjusted = timezone.is_some()
+            if adjusted && unit != .Nanosecond {
+                compact_int(mut out, 6, CT_I32, if unit == .Microsecond { 10 } else { 9 })?
+            }
+            compact_field(mut out, 10, CT_STRUCT)?
+            out.last = 0
+            compact_field(mut out, 8, CT_STRUCT)?
+            out.last = 0
+            compact_field(mut out, 1, if adjusted { CT_BOOL_TRUE } else { CT_BOOL_FALSE })?
+            compact_field(mut out, 2, CT_STRUCT)?
+            out.last = 0
+            compact_field(mut out, match unit { .Microsecond => 2, .Nanosecond => 3, _ => 1 }, CT_STRUCT)?
+            for _ in 0..4u64 { compact_stop(mut out)? }
+        },
+        _ => (),
+    }
+}
+
+priv fn write_schema_fields(fields: [arrow.Field], levels: SchemaLevels, mut tree: WriteSchema) fails { Error } {
+    let names: Set<str> = Set.new()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if !names.insert(field.name.clone()) { fail .UnsupportedSchema { msg: "duplicate Parquet field name" } }
+        write_schema_node(field, field.name, i, levels, mut tree)?
+    }
+}
+
+priv fn write_schema_node(field: arrow.Field, name: str, index: u64, levels: SchemaLevels, mut tree: WriteSchema) fails { Error } {
+    if name.is_empty() || field.dict_id.is_some() { fail .UnsupportedSchema { msg: "Parquet requires named, non-dictionary fields" } }
+    tree.path.push(name.clone())
+    tree.steps.push(WriteStep { index, nullable: field.nullable })
+    count_schema_entry(mut tree)?
+    let repetition: i64 = if field.nullable { 1 } else { 0 }
+    let here = SchemaLevels { def: levels.def + repetition.to_u64(), rep: levels.rep }
+    match field.data_type {
+        .Struct { fields } => {
+            if fields.is_empty() { fail .UnsupportedSchema { msg: "Parquet cannot encode an empty struct" } }
+            write_schema_name(name, repetition, mut tree.entries)?
+            compact_int(mut tree.entries, 5, CT_I32, fields.len().to_i64())?
+            compact_stop(mut tree.entries)?
+            write_schema_fields(fields.view_of(), here, mut tree)?
+        },
+        .List { item } => {
+            write_schema_name(name, repetition, mut tree.entries)?
+            compact_int(mut tree.entries, 5, CT_I32, 1)?
+            compact_int(mut tree.entries, 6, CT_I32, 3)?
+            put_empty_logical(3, mut tree.entries)?
+            compact_stop(mut tree.entries)?
+            tree.path.push("list")
+            count_schema_entry(mut tree)?
+            write_schema_name("list", 2, mut tree.entries)?
+            compact_int(mut tree.entries, 5, CT_I32, 1)?
+            compact_stop(mut tree.entries)?
+            if item.view().name != "element" { tree.arrow_hint = true }
+            write_schema_node(item.view(), "element", 0, SchemaLevels { def: here.def + 1, rep: here.rep + 1 }, mut tree)?
+            let _ = tree.path.pop() catch { _ => fail .InvalidThrift }
+        },
+        dt => {
+            // Keep the existing flat writer subset; INT32 is also used in checkpoint structs.
+            if tree.steps.len() == 1 && dt is .Int32 { fail .UnsupportedSchema { msg: "unannotated flat Arrow Int32" } }
+            let physical = write_physical(dt)?
+            let seconds = if dt is .Timestamp { unit, .. } { unit == .Second } else { false }
+            if dt is .Timestamp { tree.arrow_hint = true }
+            compact_int(mut tree.entries, 1, CT_I32, physical_type_code(physical).to_i64())?
+            if physical == .FixedLenByteArray { compact_int(mut tree.entries, 2, CT_I32, 16)? }
+            write_schema_name(name, repetition, mut tree.entries)?
+            put_primitive_logical(dt, mut tree.entries)?
+            compact_stop(mut tree.entries)?
+            tree.leaves.push(WriteLeaf { steps: tree.steps.clone(), path: tree.path.clone(), physical, levels: here, seconds })
+        },
+    }
+    let _ = tree.steps.pop() catch { _ => fail .InvalidThrift }
+    let _ = tree.path.pop() catch { _ => fail .InvalidThrift }
+}
+
+priv fn new_write_footer(schema: arrow.Schema, limit: u64) -> (WriteFooter, Vec<WriteLeaf>) fails { Error } {
+    let tree = WriteSchema { entries: CompactOutput { bytes: std.bytes.Bytes.new(), limit, last: 0 } }
+    write_schema_fields(schema.fields.view_of(), SchemaLevels {}, mut tree)?
+    let columns = tree.leaves.len()
     let head = CompactOutput { bytes: std.bytes.Bytes.new(), limit, last: 0 }
-    compact_int(mut head, 1, CT_I32, 1)? // version
-    compact_list(mut head, 2, CT_STRUCT, columns + 1)?
+    compact_int(mut head, 1, CT_I32, 1)?
+    compact_list(mut head, 2, CT_STRUCT, tree.count)?
     head.last = 0
     compact_field(mut head, 4, CT_BINARY)?
     compact_text(mut head, "schema")?
-    compact_int(mut head, 5, CT_I32, columns.to_i64())?
+    compact_int(mut head, 5, CT_I32, schema.fields.len().to_i64())?
     compact_stop(mut head)?
-    for field in schema.fields { write_schema_field(field, mut head)? }
-
+    compact_room(head, tree.entries.bytes.len())?
+    head.bytes.push_bytes(tree.entries.bytes.view_of())
     let tail = CompactOutput { bytes: std.bytes.Bytes.new(), limit: limit - head.bytes.len(), last: 4 }
-    compact_list(mut tail, 7, CT_STRUCT, columns)? // column_orders
+    if tree.arrow_hint {
+        let hint = arrow.Schema.new(schema.fields.clone())
+        let ipc = arrow.StreamWriter.new(move hint) catch { _ => fail .UnsupportedSchema { msg: "invalid Arrow schema" } }
+        let framed = arrow.StreamWriter.finish(move ipc)
+        let encoded = std.enc.base64_str(framed.view_of()[..framed.len() - 8], .Standard)
+        compact_list(mut tail, 5, CT_STRUCT, 1)?
+        tail.last = 0
+        compact_field(mut tail, 1, CT_BINARY)?
+        compact_text(mut tail, "ARROW:schema")?
+        compact_field(mut tail, 2, CT_BINARY)?
+        compact_text(mut tail, encoded)?
+        compact_stop(mut tail)?
+        tail.last = 5
+    }
+    compact_list(mut tail, 7, CT_STRUCT, columns)?
     for _ in 0..columns {
         tail.last = 0
-        compact_field(mut tail, 1, CT_STRUCT)? // TYPE_ORDER
+        compact_field(mut tail, 1, CT_STRUCT)?
         compact_stop(mut tail)?
         compact_stop(mut tail)?
     }
     compact_stop(mut tail)?
-    let footer = WriteFooter {
-        schema: move head.bytes, groups: std.bytes.Bytes.new(), orders: move tail.bytes, limit,
-    }
+    let footer = WriteFooter { schema: move head.bytes, groups: std.bytes.Bytes.new(), orders: move tail.bytes, limit }
     let _ = footer_group_budget(footer, 0, 0)?
-    footer
+    (move footer, move tree.leaves)
 }
 
 priv fn footer_group_budget(footer: WriteFooter, rows: u64, groups: u64) -> u64 fails { Error } {
@@ -83,26 +225,30 @@ priv fn finish_write_footer(footer: WriteFooter, rows: u64, groups: u64, mut out
     out.push_str("PAR1")
 }
 
-priv fn write_chunk_metadata(field: arrow.Field, array: arrow.Array, codec: Writer.Codec, span: ChunkSpan, mut out: CompactOutput) fails { Error } {
+priv fn write_chunk_metadata(leaf: WriteLeaf, field: arrow.Field, array: arrow.Array, flat: bool, chunk: WrittenColumn, codec: Writer.Codec, span: ChunkSpan, mut out: CompactOutput) fails { Error } {
     let parent = out.last
     out.last = 0
     // ColumnChunk.file_offset (deprecated): no separately stored ColumnMetaData.
     compact_int(mut out, 2, CT_I64, 0)?
     compact_field(mut out, 3, CT_STRUCT)?
     out.last = 0
-    compact_int(mut out, 1, CT_I32, physical_type_code(write_physical(field.data_type)?).to_i64())?
-    compact_list(mut out, 2, CT_I32, if field.nullable { 2 } else { 1 })?
+    compact_int(mut out, 1, CT_I32, physical_type_code(leaf.physical).to_i64())?
+    compact_list(mut out, 2, CT_I32, if leaf.levels.def > 0 { 2 } else { 1 })?
     compact_value(mut out, encoding_code(.Plain).to_i64())?
-    if field.nullable { compact_value(mut out, encoding_code(.Rle).to_i64())? }
-    compact_list(mut out, 3, CT_BINARY, 1)?
-    compact_text(mut out, field.name)?
+    if leaf.levels.def > 0 { compact_value(mut out, encoding_code(.Rle).to_i64())? }
+    compact_list(mut out, 3, CT_BINARY, leaf.path.len())?
+    for name in leaf.path { compact_text(mut out, name)? }
     compact_int(mut out, 4, CT_I32, codec_code(write_codec(codec)).to_i64())?
-    compact_int(mut out, 5, CT_I64, array.len().to_i64())?
+    compact_int(mut out, 5, CT_I64, chunk.values.to_i64())?
     compact_int(mut out, 6, CT_I64, span.uncompressed.to_i64())?
     compact_int(mut out, 7, CT_I64, span.compressed.to_i64())?
     compact_int(mut out, 9, CT_I64, span.offset.to_i64())?
     compact_field(mut out, 12, CT_STRUCT)?
-    write_chunk_statistics(field, array, mut out)?
+    if flat { write_chunk_statistics(field, array, mut out)? } else {
+        out.last = 0
+        compact_int(mut out, 3, CT_I64, chunk.nulls.to_i64())?
+        compact_stop(mut out)?
+    }
     compact_stop(mut out)?
     compact_stop(mut out)?
     out.last = parent

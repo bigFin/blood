@@ -1,0 +1,186 @@
+/// Level-aware V1/V2 page preparation. V2 compresses only the values stream.
+namespace parquet
+
+priv struct NestedScratch {
+    priv definitions: Vec<u32> = [],
+    priv repetitions: Vec<u32> = [],
+    priv dictionary: Vec<u8> = [],
+    priv offsets: Vec<u64> = [],
+}
+
+priv fn level_width(maximum: u64) -> u64 { 64 - maximum.leading_zeros() }
+
+priv fn decode_page_levels(src: [u8], maximum: u64, count: u64, encoding: Encoding, mut values: Vec<u32>) fails { Error } {
+    if maximum == 0 {
+        if !src.is_empty() { fail .InvalidPage }
+        values.clear()
+        return
+    }
+    let width = level_width(maximum)
+    if encoding == .Rle {
+        let used = decode_rle_u32(src, width, count, mut values)?
+        if used != src.len() { fail .InvalidRle }
+    } else if encoding == .BitPacked {
+        values.clear()
+        for i in 0..count {
+            let level: u32 = 0
+            for bit in i * width..(i + 1) * width {
+                level = (level << 1) | ((src[bit / 8] >> (7 - bit % 8).to_u8()) & 1).to_u32()
+            }
+            values.push(level)
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(encoding) }
+    }
+    for v in values {
+        if v.to_u64() > maximum { fail .InvalidPage }
+    }
+}
+
+priv fn v1_levels(raw: [u8], pos: u64, maximum: u64, count: u64, encoding: Encoding, mut values: Vec<u32>) -> u64 fails { Error } {
+    if maximum == 0 {
+        values.clear()
+        return pos
+    }
+    let start = pos
+    let bytes = if encoding == .Rle {
+        if raw.len() - start < 4 { fail .Truncated }
+        let n = std.bytes.load_u32_le(raw, start).to_u64()
+        start += 4
+        n
+    } else if encoding == .BitPacked {
+        (count * level_width(maximum) + 7) / 8
+    } else { fail .UnsupportedEncoding { code: encoding_code(encoding) } }
+    if bytes > raw.len() - start { fail .Truncated }
+    decode_page_levels(raw[start..start + bytes], maximum, count, encoding, mut values)?
+    start + bytes
+}
+
+priv fn nested_present(levels: Vec<u32>, maximum: u64, count: u64) -> u64 {
+    if maximum == 0 { return count }
+    let present: u64 = 0
+    for level in levels {
+        if level.to_u64() == maximum { present += 1 }
+    }
+    present
+}
+
+priv fn prepare_nested_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, path: ScanPath,
+    mut sc: QueryScratch, mut nested: NestedScratch) -> PreparedPage fails { Error } {
+    let count = data_page_num_values(hdr)?
+    let uncomp = hdr.uncompressed_page_size.to_u64()
+    if hdr.data_v1 is .Some(h) {
+        let compressed = codec != .Uncompressed
+        if compressed { decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.page_buf)? }
+        else if body.len() != uncomp { fail .InvalidPage }
+        let raw = if compressed { sc.page_buf.view_of() } else { body }
+        let def = v1_levels(raw, 0, path.levels.rep, count, h.rep_level_encoding, mut nested.repetitions)?
+        let start = v1_levels(raw, def, path.levels.def, count, h.def_level_encoding, mut nested.definitions)?
+        let present = nested_present(nested.definitions, path.levels.def, count)
+        return PreparedPage { num_values: count, non_null: present, all_valid: present == count,
+            encoding: h.encoding, in_page_buf: compressed, val_start: start, val_len: raw.len() - start }
+    }
+    let .Some(h) = hdr.data_v2 else { fail .InvalidPage }
+    let rep_bytes = h.rep_levels_byte_length.to_u64()
+    let start = rep_bytes + h.def_levels_byte_length.to_u64()
+    if start > body.len() || start > uncomp { fail .InvalidPage }
+    decode_page_levels(body[..rep_bytes], path.levels.rep, count, .Rle, mut nested.repetitions)?
+    // Some flat all-valid V2 writers omit the definition stream.
+    if path.levels.rep == 0 && start == rep_bytes && h.num_nulls == 0 && path.levels.def > 0 {
+        nested.definitions.clear()
+        for _ in 0..count { nested.definitions.push(path.levels.def.to_u32()) }
+    } else {
+        decode_page_levels(body[rep_bytes..start], path.levels.def, count, .Rle, mut nested.definitions)?
+    }
+    let present = nested_present(nested.definitions, path.levels.def, count)
+    if h.num_nulls.to_u64() != count - present { fail .InvalidPage }
+    let rows = if path.levels.rep == 0 { count } else {
+        let n: u64 = 0
+        for rep in nested.repetitions { if rep == 0 { n += 1 } }
+        n
+    }
+    if h.num_rows.to_u64() != rows || (count > 0 && path.levels.rep > 0 && nested.repetitions[0] != 0) { fail .InvalidPage }
+    let compressed = h.is_compressed && codec != .Uncompressed && !(uncomp == start && body.len() == start)
+    if compressed { decompress_page_into(codec, body[start..], uncomp - start, mut sc.zstd, mut sc.page_buf)? }
+    else if uncomp != body.len() { fail .InvalidPage }
+    PreparedPage { num_values: count, non_null: present, all_valid: present == count,
+        encoding: h.encoding, in_page_buf: compressed, val_start: if compressed { 0 } else { start }, val_len: uncomp - start }
+}
+
+priv fn parquet_width(path: ScanPath) -> u64 {
+    match path.physical {
+        .Int32 => 4,
+        .Int64 | .Double => 8,
+        .FixedLenByteArray => path.type_length,
+        _ => 0,
+    }
+}
+
+priv fn pull_plain_bytes(src: [u8], mut pos: u64) -> [u8] from { src } fails { Error } {
+    if src.len() - pos < 4 { fail .Truncated }
+    let len = std.bytes.load_u32_le(src, pos).to_u64()
+    pos += 4
+    if len > src.len() - pos { fail .Truncated }
+    let start = pos
+    pos += len
+    src[start..pos]
+}
+
+priv fn decimal_little_endian(path: ScanPath, bytes: [u8]) -> [u8; 16] fails { Error } {
+    if bytes.is_empty() { fail .InvalidPage }
+    let big = path.physical is .FixedLenByteArray | .ByteArray
+    let sign: u8 = if (if big { bytes[0] } else { bytes[bytes.len() - 1] }) & 0x80 != 0 { 0xff } else { 0 }
+    let out: [u8; 16] = [0; 16]
+    let width = std.num.min(16, bytes.len())
+    for i in 0..16u64 {
+        out[i] = if i >= width { sign } else if big { bytes[bytes.len() - i - 1] } else { bytes[i] }
+    }
+    if bytes.len() > 16 {
+        if out[15] & 0x80 != sign & 0x80 { fail .InvalidPage }
+        for byte in bytes[..bytes.len() - 16] { if byte != sign { fail .InvalidPage } }
+    }
+    if path.field.data_type is .Decimal128 { precision, .. } { validate_decimal(out, precision)? }
+    out
+}
+
+priv fn check_nested_dictionary(hdr: PageHeader, d: DictionaryPageHeader, path: ScanPath, limits: ScanLimits) fails { Error } {
+    let count = d.num_values.to_u64()
+    let size = hdr.uncompressed_page_size.to_u64()
+    if count > std.num.min(limits.max_page_values, MAX_PAGE_VALUES) || size > limits.max_dictionary_bytes { fail .SizeLimit }
+    if d.encoding != .Plain && d.encoding != .PlainDictionary { fail .UnsupportedEncoding { code: encoding_code(d.encoding) } }
+    if path.physical == .Boolean { fail .InvalidDictionary }
+    if path.physical == .ByteArray {
+        if size < count * 4 { fail .InvalidDictionary }
+        if size + (count + 1) * 8 > limits.max_dictionary_bytes { fail .SizeLimit }
+    } else if size != count * parquet_width(path) { fail .InvalidDictionary }
+}
+
+priv fn load_nested_dictionary(hdr: PageHeader, body: [u8], path: ScanPath, codec: CompressionCodec,
+    mut sc: QueryScratch, mut nested: NestedScratch) -> u64 fails { Error } {
+    let .Some(d) = hdr.dictionary else { fail .InvalidDictionary }
+    let size = hdr.uncompressed_page_size.to_u64()
+    let count = d.num_values.to_u64()
+    nested.dictionary.clear()
+    nested.offsets.clear()
+    if codec == .Uncompressed {
+        if size != body.len() { fail .InvalidDictionary }
+        for byte in body { nested.dictionary.push(byte) }
+    } else {
+        decompress_page_into(codec, body, size, mut sc.zstd, mut nested.dictionary)?
+    }
+    let bytes = nested.dictionary.view_of()
+    if path.physical == .ByteArray {
+        let pos: u64 = 0
+        for _ in 0..count {
+            nested.offsets.push(pos)
+            let value = pull_plain_bytes(bytes, mut pos) catch { _ => fail .InvalidDictionary }
+            if path.field.data_type is .Utf8 { validate_scan_text(value)? }
+            if path.field.data_type is .Decimal128 { .. } { let _ = decimal_little_endian(path, value)? }
+        }
+        if pos != size { fail .InvalidDictionary }
+    } else if path.field.data_type is .Decimal128 { .. } {
+        let width = parquet_width(path)
+        for i in 0..count { let _ = decimal_little_endian(path, bytes[i * width..(i + 1) * width])? }
+    }
+    count
+}
