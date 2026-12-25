@@ -7,6 +7,7 @@ priv struct ColumnOutput {
     priv nulls: u64 = 0,
     priv saw_data: bool = false,
     priv dictionary_count: Option<u64> = .None,
+    priv single_byte_dictionary: bool = false,
     priv validity: std.bytes.Bytes,
     priv values: std.bytes.Bytes,
     priv offsets: std.bytes.Bytes,
@@ -19,11 +20,20 @@ priv fn charge_scan(mut left: u64, bytes: u64) fails { Error } {
 
 priv fn scan_bitmap_bytes(rows: u64) -> u64 { (rows + 7) / 8 }
 
+priv fn scan_value_width(field: arrow.Field) -> u64 {
+    match field.data_type {
+        .Int32 | .Float32 | .Date32 => 4,
+        .Int64 | .Float64 | .Timestamp { .. } => 8,
+        _ => 0,
+    }
+}
+
 priv fn fixed_output_bytes(field: arrow.Field, rows: u64) -> u64 {
     let bits = scan_bitmap_bytes(rows)
     let validity = if field.nullable { bits } else { 0 }
+    let width = scan_value_width(field)
+    if width != 0 { return validity + rows * width }
     validity + (match field.data_type {
-        .Int64 | .Float64 => rows * 8,
         .Boolean => bits,
         _ => (rows + 1) * 4,
     })
@@ -36,8 +46,12 @@ priv fn empty_column() -> ColumnOutput {
 priv fn new_column(field: arrow.Field, rows: u64) -> ColumnOutput {
     let out = empty_column()
     out.total_rows = rows
+    let width = scan_value_width(field)
+    if width != 0 {
+        out.values = std.bytes.Bytes.with_capacity(rows * width)
+        return out
+    }
     match field.data_type {
-        .Int64 | .Float64 => out.values = std.bytes.Bytes.with_capacity(rows * 8),
         .Boolean => out.values = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)),
         _ => {
             out.offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
@@ -51,17 +65,42 @@ priv fn check_dictionary_limits(hdr: PageHeader, dict: DictionaryPageHeader, fie
     let count = dict.num_values.to_u64()
     if count > limits.max_page_values || count > MAX_PAGE_VALUES { fail .SizeLimit }
     let bytes = hdr.uncompressed_page_size.to_u64()
+    let width = scan_value_width(field)
+    if width != 0 {
+        if bytes != count * width { fail .InvalidDictionary }
+        if bytes > limits.max_dictionary_bytes { fail .SizeLimit }
+        return
+    }
     match field.data_type {
-        .Int64 | .Float64 => {
-            if bytes != count * 8 { fail .InvalidDictionary }
-            if bytes > limits.max_dictionary_bytes { fail .SizeLimit }
-        },
         .Boolean => fail .InvalidDictionary,
         _ => {
             if bytes < count * 4 { fail .InvalidDictionary }
             if bytes - count * 4 + (count + 1) * 8 > limits.max_dictionary_bytes { fail .SizeLimit }
         },
     }
+}
+
+// The positioned reader writes Arrow's little-endian buffers directly. Keep its
+// fixed-width dictionary in wire order rather than decoding it to typed vectors.
+priv fn load_scan_dictionary(hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch) -> u64 fails { Error } {
+    let .Some(dh) = hdr.dictionary else { fail .InvalidDictionary }
+    if scan_value_width(col.path.field) != 0 {
+        if dh.encoding != .Plain && dh.encoding != .PlainDictionary {
+            fail .UnsupportedEncoding { code: encoding_code(dh.encoding) }
+        }
+        let size = hdr.uncompressed_page_size.to_u64()
+        if col.codec == .Uncompressed {
+            if body.len() != size { fail .InvalidDictionary }
+            sc.dict_buf.clear()
+            sc.dict_buf.push_bytes(body)
+        } else {
+            decompress_page_into(col.codec, body, size, mut sc.zstd, mut sc.dict_buf)?
+        }
+        return dh.num_values.to_u64()
+    }
+    let n = load_dictionary_page(hdr, body, col.codec, col.path.physical, mut sc)?
+    validate_scan_dictionary(hdr, col.path.field, n, sc)?
+    n
 }
 
 priv fn validate_scan_dictionary(hdr: PageHeader, field: arrow.Field, count: u64, sc: QueryScratch) fails { Error } {
@@ -110,6 +149,31 @@ priv fn ensure_scan_validity(mut out: ColumnOutput, valid_prefix: u64) {
     set_scan_bits_range(mut out.validity, 0, valid_prefix)
 }
 
+// Packed dictionary data can be gathered one byte at a time only when every
+// original entry was exactly one byte (total size alone does not prove that).
+priv fn has_single_byte_entries(sc: QueryScratch, count: u64) -> bool {
+    if sc.dict_str_data.len() != count { return false }
+    for i in 0..count { if sc.dict_str_off[i + 1] != i + 1 { return false } }
+    true
+}
+
+priv fn append_single_byte_dictionary(codes: [u32], data: [u8], mut out: ColumnOutput, mut left: u64) fails { Error } {
+    let start = out.values.len()
+    if codes.len() > std.i32.MAX.to_u64() - start { fail .SizeLimit }
+    charge_scan(mut left, codes.len())?
+    let off = out.offsets.len()
+    out.values.resize(start + codes.len(), 0)
+    out.offsets.resize(off + 4 * codes.len(), 0)
+    let dst = out.values.slice_mut(start, start + codes.len())
+    let offsets = out.offsets.slice_mut(off, off + 4 * codes.len())
+    for i in 0..codes.len() {
+        let index = codes[i].to_u64()
+        if index >= data.len() { fail .InvalidDictionary }
+        dst[i] = data[index]
+        std.bytes.store_u32_le_slice(mut offsets, i * 4, (start + i + 1).to_u32())
+    }
+}
+
 priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails { Error } {
     if bytes.len() > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
     charge_scan(mut left, bytes.len())?
@@ -151,8 +215,9 @@ priv fn append_page_values(
     let boolean = field.data_type is .Boolean
     let binary = field.data_type is .Binary | .Utf8
     let plain = page.encoding == .Plain
+    let width = scan_value_width(field)
     if plain && !binary {
-        let n = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * 8 }
+        let n = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * width }
         if payload.len() < n { fail .Truncated }
         if payload.len() != n { fail .InvalidPage }
     }
@@ -164,25 +229,14 @@ priv fn append_page_values(
                 out.rows += page.num_values
                 return
             }
-            let dict_count = out.dictionary_count ?? 0
-            if field.data_type is .Int64 {
-                for i in 0..page.num_values {
-                    let index = sc.codes[i].to_u64()
-                    if index >= dict_count { fail .InvalidDictionary }
-                    out.values.push_u64_le(sc.dict_i64[index].to_u64())
-                }
-            } else {
-                for i in 0..page.num_values {
-                    let index = sc.codes[i].to_u64()
-                    if index >= dict_count { fail .InvalidDictionary }
-                    out.values.push_u64_le(sc.dict_f64[index].to_bits())
-                }
-            }
+            append_fixed_dictionary(width, sc.codes.view_of()[..page.num_values], sc.dict_buf.view_of(), mut out.values)?
             out.rows += page.num_values
             return
         }
         if binary {
-            if dict {
+            if dict && out.single_byte_dictionary {
+                append_single_byte_dictionary(sc.codes.view_of()[..page.num_values], sc.dict_str_data.view_of(), mut out, mut left)?
+            } else if dict {
                 let dict_count = out.dictionary_count ?? 0
                 for i in 0..page.num_values {
                     let index = sc.codes[i].to_u64()
@@ -191,16 +245,25 @@ priv fn append_page_values(
                     out.offsets.push_u32_le(out.values.len().to_u32())
                 }
             } else {
-                let utf8 = field.data_type is .Utf8
+                // On a valid page, the PLAIN prefixes take exactly four bytes per value.
+                let headers = page.num_values * 4
+                if payload.len() < headers { fail .Truncated }
+                let data_bytes = payload.len() - headers
+                if data_bytes > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
+                charge_scan(mut left, data_bytes)?
+                out.values.reserve(data_bytes)
                 let position: u64 = 0
+                let copied: u64 = 0
                 for _ in 0..page.num_values {
                     if payload.len() - position < 4 { fail .Truncated }
                     let len = std.bytes.load_u32_le(payload, position).to_u64()
                     position += 4
                     if len > payload.len() - position { fail .Truncated }
                     let bytes = payload[position..position + len]
-                    if utf8 { validate_scan_text(bytes)? }
-                    copy_scan_bytes(mut out, mut left, bytes)?
+                    // Keep the reservation valid even if a corrupt length eats a later prefix.
+                    if len > data_bytes - copied { fail .Truncated }
+                    copied += len
+                    out.values.push_bytes(bytes)
                     out.offsets.push_u32_le(out.values.len().to_u32())
                     position += len
                 }
@@ -226,12 +289,34 @@ priv fn append_page_values(
         } else {
             ensure_scan_validity(mut out, row)
             out.nulls += 1
-            if !boolean && !binary { out.values.push_u64_le(0) }
+            if width == 4 { out.values.push_u32_le(0) }
+            if width == 8 { out.values.push_u64_le(0) }
         }
         if binary { out.offsets.push_u32_le(out.values.len().to_u32()) }
     }
     if plain && binary && position != payload.len() { fail .InvalidPage }
     out.rows += page.num_values
+}
+
+priv fn append_fixed_dictionary(width: u64, codes: [u32], dict: [u8], mut values: std.bytes.Bytes) fails { Error } {
+    let count = dict.len() / width
+    let start = values.len()
+    let end = start + codes.len() * width
+    values.resize(end, 0)
+    let dst = values.slice_mut(start, end)
+    if width == 4 {
+        for i in 0..codes.len() {
+            let index = codes[i].to_u64()
+            if index >= count { fail .InvalidDictionary }
+            std.bytes.store_u32_le_slice(mut dst, 4 * i, std.bytes.load_u32_le(dict, 4 * index))
+        }
+    } else {
+        for i in 0..codes.len() {
+            let index = codes[i].to_u64()
+            if index >= count { fail .InvalidDictionary }
+            std.bytes.store_u64_le_slice(mut dst, 8 * i, std.bytes.load_u64_le(dict, 8 * index))
+        }
+    }
 }
 
 priv fn append_value(
@@ -247,14 +332,10 @@ priv fn append_value(
             }
             if on { set_scan_bit(mut out.values, row) }
         },
-        .Int64 | .Float64 => {
-            if dict {
-                let bits = if field.data_type is .Int64 { sc.dict_i64[index].to_u64() }
-                    else { sc.dict_f64[index].to_bits() }
-                out.values.push_u64_le(bits)
-            } else {
-                out.values.push_bytes(payload[index * 8..index * 8 + 8])
-            }
+        .Int32 | .Float32 | .Date32 | .Int64 | .Float64 | .Timestamp { .. } => {
+            let width = scan_value_width(field)
+            let bytes = if dict { sc.dict_buf.view_of() } else { payload }
+            out.values.push_bytes(bytes[index * width..(index + 1) * width])
         },
         _ => {
             if dict {
@@ -265,7 +346,6 @@ priv fn append_value(
                 position += 4
                 if len > payload.len() - position { fail .Truncated }
                 let bytes = payload[position..position + len]
-                if field.data_type is .Utf8 { validate_scan_text(bytes)? }
                 copy_scan_bytes(mut out, mut left, bytes)?
                 position += len
             }
@@ -279,9 +359,10 @@ priv fn finish_column(move out: ColumnOutput, field: arrow.Field, rows: u64) -> 
         let bits = arrow.Buffer.from_bytes(move out.validity)
         arrow.NullBuffer.from_parts(move bits, 0, rows, out.nulls) catch { _ => fail .InvalidPage }
     }
+    // Arrow validates the concatenated UTF-8 and checks that offsets never split a codepoint.
     let values = arrow.Buffer.from_bytes(move out.values)
     match field.data_type {
-        .Int64 | .Float64 => {
+        .Int32 | .Float32 | .Date32 | .Int64 | .Float64 | .Timestamp { .. } => {
             let array = arrow.PrimitiveArray.from_parts(field.data_type.clone(), move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
             .Primitive(move array)
         },

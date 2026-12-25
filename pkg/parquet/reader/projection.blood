@@ -117,7 +117,7 @@ priv fn projected_steps(meta: FileMetaData, path: [u64]) -> Vec<ProjectedStep> f
     steps
 }
 
-priv fn leaf_scan_type(leaf: LeafColumn, nested: bool) -> arrow.DataType fails { Error } {
+priv fn leaf_scan_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
     if leaf.is_unsigned { fail .UnsupportedSchema { msg: "projected unsigned type is not supported" } }
     match leaf.annotation {
         .Date if leaf.phys_type == .Int32 => .Date32,
@@ -136,11 +136,12 @@ priv fn leaf_scan_type(leaf: LeafColumn, nested: bool) -> arrow.DataType fails {
             .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
         },
         .String if leaf.phys_type == .ByteArray && !leaf.is_non_lex_bytes => .Utf8,
-        .SignedInt32 if leaf.phys_type == .Int32 && nested => .Int32,
+        .SignedInt32 if leaf.phys_type == .Int32 => .Int32,
         .SignedInt64 if leaf.phys_type == .Int64 => .Int64,
         .Absent if !leaf.is_non_lex_bytes => match leaf.phys_type {
-            .Int32 if nested => .Int32,
+            .Int32 => .Int32,
             .Int64 => .Int64,
+            .Float => .Float32,
             .Double => .Float64,
             .Boolean => .Boolean,
             .ByteArray => .Binary,
@@ -154,7 +155,7 @@ priv fn insert_scan_path(meta: FileMetaData, leaf: LeafColumn, hint: arrow.Schem
     mut nodes: Vec<ScanNode>, mut bound: Map<u64, u64>) -> ScanPath fails { Error } {
     if leaf.schema_path.is_empty() { fail .InvalidThrift }
     let projected = projected_steps(meta, leaf.schema_path.view_of())?
-    let data_type = leaf_scan_type(leaf, projected.len() > 1)?
+    let data_type = leaf_scan_type(leaf)?
     let seconds = false
     if data_type is .Timestamp { unit, timezone } && leaf_hint(meta, hint, projected.view_of()) is .Some(f) {
         if f.data_type is .Timestamp { unit: hinted, timezone: zone } && timezone.is_some() == zone.is_some() {

@@ -63,11 +63,17 @@ A `ByteRange` is an absolute byte offset and length. No I/O is performed by this
 package, and it does not retain the supplied bytes. A mismatched or short response
 can be retried; malformed file bytes or a limit failure invalidate the reader.
 
-The positioned reader supports `Int64`, `Float64`, `Boolean`, `Utf8`, and `Binary`,
-plus the logical and nested types below. It reads V1 and V2 pages, PLAIN values,
-RLE Boolean values, and dictionary values for the non-Boolean types. It does not
+The positioned reader supports `Int32`, `Int64`, `Float32`, `Float64`, `Boolean`,
+`Utf8`, and `Binary`, plus the logical and nested types below. It reads V1 and V2
+pages, PLAIN values, RLE Boolean values, and dictionary values for the non-Boolean
+types. It does not
 filter individual rows. The byte-slice sum, stats, and filter APIs still operate
 on flat physical values. Read through Arrow to interpret logical and nested types.
+
+Use `FileMetaData.column_statistics(group, column)` to inspect chunk statistics
+without reading pages. Missing fields remain absent; modern and legacy bounds
+are separate. Use `row_group_can_match` for conservative pruning. It ignores
+legacy or explicitly inexact bounds and does not treat an unknown null count as zero.
 
 ### Logical and nested types
 
@@ -82,8 +88,7 @@ on flat physical values. Read through Arrow to interpret logical and nested type
   16-byte fixed-length, big-endian two's-complement integers. The reader also
   accepts shorter fixed lengths, variable byte arrays, and the standard `INT32`
   and `INT64` decimal encodings.
-- `Struct` supports required and optional fields and nested structs. Its children
-  can also use unannotated `Int32`, as in Delta checkpoint protocol versions.
+- `Struct` supports required and optional fields and nested structs.
 - `List` supports primitive, struct, and list elements. Null, empty, and lists with
   null elements remain distinct. The writer emits standard three-level `LIST`;
   the reader also handles the legacy two-level forms under a `LIST` annotation.

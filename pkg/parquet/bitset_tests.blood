@@ -71,3 +71,14 @@ test "bitset_and_word matches bit-by-bit reference across all shifts and widths"
         }
     }
 }
+
+test "all-valid packed definition levels leave the scratch bitmap untouched" {
+    let bits: Vec<u64> = [0x1234]
+    // 3 valid RLE rows + 9 valid bit-packed rows; the 7 padding bits are zero.
+    let (all, n) = decode_def_levels_rle([6, 1, 5, 255, 1], 12, mut bits)?
+    assert all && n == 12 && bits[0] == 0x1234
+    let (legacy, m) = decode_def_levels_bitpacked_legacy([255, 128], 9, mut bits)?
+    assert legacy && m == 9 && bits[0] == 0x1234
+    let (mixed, k) = decode_def_levels_rle([6, 1, 5, 254, 1], 12, mut bits)?
+    assert !mixed && k == 11 && !bitset_test(bits, 3) && bitset_test(bits, 11)
+}

@@ -225,6 +225,27 @@ pub fn Statistics.empty() -> Statistics {
     }
 }
 
+/// Raw modern minimum, including an explicitly present empty byte array.
+/// This does not check type order or whether the bound is exact.
+pub fn Statistics.min_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_min_value { .Some(st.min_value.view_of()) } else { .None }
+}
+
+/// Raw modern maximum. Does not fall back to the legacy field.
+pub fn Statistics.max_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_max_value { .Some(st.max_value.view_of()) } else { .None }
+}
+
+/// Raw legacy minimum; its order is not necessarily the column's logical order.
+pub fn Statistics.legacy_min_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_legacy_min { .Some(st.legacy_min.view_of()) } else { .None }
+}
+
+/// Raw legacy maximum; its order is not necessarily the column's logical order.
+pub fn Statistics.legacy_max_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_legacy_max { .Some(st.legacy_max.view_of()) } else { .None }
+}
+
 /// An annotation understood by the flat Arrow reader, or one it must not reinterpret.
 @derive(Copy, Eq, Show)
 pub enum LogicalAnnotation {

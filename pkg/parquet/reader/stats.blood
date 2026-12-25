@@ -98,29 +98,29 @@ priv fn eval_cmp_bytes(a: [u8], op: CmpOp, b: [u8]) -> bool {
 
 /// Check whether a row group's `Statistics` can possibly satisfy `pred`.
 /// Returns `false` only when pruning is provably sound:
-/// - Empty or all-null row groups always prune.
+/// - Empty groups and flat optional columns proven all-null prune.
 /// - Min/max pruning requires `FileMetaData.column_orders` = `TYPE_DEFINED_ORDER` and
 ///   modern `min_value`/`max_value` (never the older `min`/`max` fields).
+///   Bounds explicitly marked inexact, malformed widths, or reversed bounds are ignored.
 /// - Unsigned integer columns (`UINT_8..UINT_64` or `LogicalType.INTEGER(isSigned=false)`)
 ///   and non-lexicographic byte arrays (`DECIMAL`, `INTERVAL`, `UUID`) skip min/max pruning.
 /// - Floating-point `!=` never prunes because `Statistics` carries no `nan_count == 0`
 ///   (and `x != NaN` is true for every non-null row).
 pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Predicate) -> bool {
-    if leaf.schema_path.len() > 1 || leaf.annotation is .Decimal { .. } { return true }
-    if num_rows <= 0 {
-        return false
-    }
+    if num_rows == 0 { return false }
+    if num_rows < 0 || leaf.schema_path.len() > 1 || leaf.max_rep_level != 0 ||
+        leaf.repetition == .Repeated || leaf.annotation is .Decimal { .. } | .Other { return true }
     if st.null_count is .Some(nc) {
-        if nc >= num_rows {
-            return false
-        }
+        if nc < 0 || nc > num_rows || (nc != 0 && leaf.repetition == .Required) { return true }
+        if nc == num_rows && leaf.repetition == .Optional { return false }
     }
     if pred.value is .Float { v } {
         if std.f64.is_nan(v) {
             return pred.op == .Ne
         }
     }
-    if !leaf.has_type_defined_order || !st.has_min_value || !st.has_max_value {
+    if !leaf.has_type_defined_order || !st.has_min_value || !st.has_max_value ||
+        st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) {
         return true
     }
     let pt: PhysicalType = leaf.phys_type
@@ -132,6 +132,7 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
             if pt == .Int32 && st.min_value.len() == 4 && st.max_value.len() == 4 {
                 let mn: i64 = std.bytes.load_i32_le(st.min_value, 0).to_i64()
                 let mx: i64 = std.bytes.load_i32_le(st.max_value, 0).to_i64()
+                if mn > mx { return true }
                 return match pred.op {
                     .Eq => v >= mn && v <= mx,
                     .Ne => !(mn == mx && mn == v),
@@ -144,6 +145,7 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
             if pt == .Int64 && st.min_value.len() == 8 && st.max_value.len() == 8 {
                 let mn: i64 = std.bytes.load_i64_le(st.min_value, 0)
                 let mx: i64 = std.bytes.load_i64_le(st.max_value, 0)
+                if mn > mx { return true }
                 return match pred.op {
                     .Eq => v >= mn && v <= mx,
                     .Ne => !(mn == mx && mn == v),
@@ -165,6 +167,7 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
                 if std.f64.is_nan(mn) || std.f64.is_nan(mx) {
                     return true
                 }
+                if mn > mx { return true }
                 return match pred.op {
                     .Eq => v >= mn && v <= mx,
                     .Ne => true,
@@ -178,6 +181,7 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
         },
         .Bytes { v } => {
             if pt == .ByteArray && !leaf.is_non_lex_bytes {
+                if cmp_byte_slices(st.min_value, st.max_value) > 0 { return true }
                 let c_min: i32 = cmp_byte_slices(v, st.min_value)
                 let c_max: i32 = cmp_byte_slices(v, st.max_value)
                 return match pred.op {
@@ -200,6 +204,19 @@ priv fn check_col_index(meta: FileMetaData, col_idx: u64) fails { Error } {
     }
 }
 
+/// Borrow the exact statistics record from the footer, without reading column pages.
+/// Missing chunk metadata or statistics returns `.None`; a missing null count remains
+/// `.None`, not zero. Modern and legacy bounds are reported separately and unvalidated.
+pub fn FileMetaData.column_statistics(meta: FileMetaData, group: u64, column: u64) -> Option<view Statistics> from { meta } fails { Error } {
+    if group >= meta.row_groups.len() { fail .InvalidQuery { msg: "row group index out of range" } }
+    check_col_index(meta, column)?
+    let rg = meta.row_groups[group]
+    if column >= rg.columns.len() { fail .InvalidPage }
+    let .Some(cm) = rg.columns[column].meta_data else { return .None }
+    let .Some(st) = cm.statistics else { return .None }
+    .Some(st)
+}
+
 /// Return true if row group `rg_idx` survives all predicate statistics checks.
 pub fn row_group_can_match(meta: FileMetaData, rg_idx: u64, preds: Vec<Predicate>) -> bool fails { Error } {
     if rg_idx >= meta.row_groups.len() {
@@ -214,11 +231,15 @@ pub fn row_group_can_match(meta: FileMetaData, rg_idx: u64, preds: Vec<Predicate
         }
     }
     let rg_rows: i64 = meta.row_groups[rg_idx].num_rows
+    if rg_rows == 0 { return false }
     for i in 0..preds.len() {
         let p_col: u64 = preds[i].col_index
         if meta.row_groups[rg_idx].columns[p_col].meta_data is .Some(cm) {
+            let leaf = meta.leaves[p_col]
+            if cm.num_values != rg_rows || cm.phys_type != leaf.phys_type ||
+                cm.path_in_schema.len() != 1 || cm.path_in_schema[0] != leaf.name { continue }
             if cm.statistics is .Some(st) {
-                if !stats_can_match(st, rg_rows, meta.leaves[p_col], preds[i]) {
+                if !stats_can_match(st, rg_rows, leaf, preds[i]) {
                     return false
                 }
             }

@@ -109,7 +109,7 @@ priv fn prepare_nested_page(hdr: PageHeader, body: [u8], codec: CompressionCodec
 
 priv fn parquet_width(path: ScanPath) -> u64 {
     match path.physical {
-        .Int32 => 4,
+        .Int32 | .Float => 4,
         .Int64 | .Double => 8,
         .FixedLenByteArray => path.type_length,
         _ => 0,
@@ -164,7 +164,7 @@ priv fn load_nested_dictionary(hdr: PageHeader, body: [u8], path: ScanPath, code
     nested.offsets.clear()
     if codec == .Uncompressed {
         if size != body.len() { fail .InvalidDictionary }
-        for byte in body { nested.dictionary.push(byte) }
+        nested.dictionary.push_bytes(body)
     } else {
         decompress_page_into(codec, body, size, mut sc.zstd, mut nested.dictionary)?
     }

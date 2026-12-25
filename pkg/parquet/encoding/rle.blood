@@ -393,12 +393,20 @@ priv fn decode_rle_u32_slice(
             let ss: [u8] = src[pos..pos + bulk * 16]
             for i in 0..n_bulk { dst[done + i] = std.bytes.load_u16_le(ss, i * 2).to_u32() }
             pos += bulk * 16; done += n_bulk
+        } else if bit_width == 1 {
+            decode_bp_le7(src, pos, bulk, 1, mut dst, done); pos += bulk; done += n_bulk
+        } else if bit_width == 2 {
+            decode_bp_le7(src, pos, bulk, 2, mut dst, done); pos += bulk * 2; done += n_bulk
+        } else if bit_width == 3 {
+            decode_bp_le7(src, pos, bulk, 3, mut dst, done); pos += bulk * 3; done += n_bulk
         } else if bit_width == 4 {
             decode_bp_le7(src, pos, bulk, 4, mut dst, done); pos += bulk * 4; done += n_bulk
         } else if bit_width == 5 {
             decode_bp_le7(src, pos, bulk, 5, mut dst, done); pos += bulk * 5; done += n_bulk
-        } else if bit_width == 1 || bit_width == 2 || bit_width == 3 || bit_width == 6 || bit_width == 7 {
-            decode_bp_le7(src, pos, bulk, bit_width, mut dst, done); pos += bulk * bit_width; done += n_bulk
+        } else if bit_width == 6 {
+            decode_bp_le7(src, pos, bulk, 6, mut dst, done); pos += bulk * 6; done += n_bulk
+        } else if bit_width == 7 {
+            decode_bp_le7(src, pos, bulk, 7, mut dst, done); pos += bulk * 7; done += n_bulk
         } else {
             for _ in 0..bulk {
                 unpack8_u32(src, pos, bit_width, mut dst, done)
@@ -424,10 +432,50 @@ priv fn decode_rle_u32_slice(
     pos
 }
 
-/// Inspect raw RLE/Bit-Packed definition levels (`max_def == 1`, `bit_width == 1`) in `def_bytes`.
-///
-/// If all `num_values` are valid (`1`), returns `(true, num_values)` in O(1) for the common
-/// single-RLE-run case without touching `def_bits`. Otherwise populates `def_bits[0..nw]`
+// Look at just the live bits; the final byte's padding can contain either bit value.
+@overflow(wrap)
+priv fn packed_definitions_all_valid(bytes: [u8], count: u64, msb_first: bool) -> bool {
+    let full = count / 8
+    let i: u64 = 0
+    while full - i >= 8 {
+        if std.bytes.load_u64_le(bytes, i) != std.u64.MAX { return false }
+        i += 8
+    }
+    while i < full {
+        if bytes[i] != 255 { return false }
+        i += 1
+    }
+    let tail = (count % 8).to_u8()
+    if tail == 0 { return true }
+    let mask = if msb_first { 255u8 << (8 - tail) } else { (1u8 << tail) - 1 }
+    (bytes[full] & mask) == mask
+}
+
+@overflow(wrap)
+priv fn hybrid_definitions_all_valid(bytes: [u8], count: u64) -> bool fails { Error } {
+    let pos: u64 = 0
+    let remaining = count
+    while remaining > 0 {
+        match read_rle_chunk(bytes, mut pos, 1, 1, remaining)? {
+            .Run { take, val } => {
+                if val > 1 { fail .InvalidRle }
+                if val == 0 { return false }
+                remaining -= take
+            },
+            .BitPacked { groups } => {
+                let take = if groups >= (remaining + 7) / 8 { remaining } else { groups * 8 }
+                if !packed_definitions_all_valid(bytes[pos..pos + groups], take, false) { return false }
+                pos += groups
+                remaining -= take
+            },
+        }
+    }
+    true
+}
+
+/// Inspect hybrid definition levels with max definition level and bit width both 1.
+/// Returns (true, num_values) without touching def_bits when all live bits are 1,
+/// in O(1) for a single RLE run. Otherwise populates def_bits[0..nw]
 /// (1 bit per row: `1` = non-null, `0` = null) and returns `(false, non_null_count)`.
 @overflow(wrap)
 priv fn decode_def_levels_rle(
@@ -454,6 +502,7 @@ priv fn decode_def_levels_rle(
             fail .InvalidRle
         }
     }
+    if hybrid_definitions_all_valid(def_bytes, num_values)? { return (true, num_values) }
     if num_values > RLE_UNCHECKED_GROW {
         check_rle_chunks(def_bytes, 1, num_values, 1)?
     }
@@ -547,6 +596,7 @@ priv fn decode_def_levels_bitpacked_legacy(
     if def_bytes.len() < need_bytes {
         fail .Truncated
     }
+    if packed_definitions_all_valid(def_bytes, num_values, true) { return (true, num_values) }
     bitset_reset(mut def_bits, num_values, false)?
     let nw: u64 = bitset_words(num_values)
     let dst: [u64] = def_bits.slice_mut(0, nw)

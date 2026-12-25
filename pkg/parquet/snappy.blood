@@ -1,239 +1,13 @@
-/// Zero-unsafe Snappy raw block decompressor plus Parquet page codec dispatch
-/// (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `GZIP`).
+/// Zero-unsafe Snappy raw block decompressor (delegating block decoding to `pkg/snappy`'s
+/// SIMD-swizzled decoder) plus Parquet page codec dispatch (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `GZIP`).
 namespace parquet
-
-/// Trailing slack bytes kept in `dst` past `target_len` (and required in `src` ahead of `p`) so
-/// [[snappy_decode_fast]] can run call-free `u8x16`/`u8x32` wildcopies without per-token tail
-/// checks. Covers the worst-case src read (a 60-byte medium literal reading p + 1..p + 65) and dst write (a 16-byte literal plus a fused 3-byte copy-2 header and 64-byte wildcopy, up to op + 80 from loop head).
-priv const SNAPPY_SLACK: u64 = 128u64
-
-/// Copies `n` literal bytes from `src[p..p + n]` into `dst[op..op + n]`.
-// Guarded against wraparound by caller checks `p <= src.len()`, `op <= dst.len()`, `n <= src.len() - p`, and `n <= dst.len() - op`.
-@inline(always)
-@overflow(wrap)
-priv fn snappy_copy_lit_slice(mut dst: [u8], op: u64, src: [u8], p: u64, n: u64) {
-    let i: u64 = 0u64
-    while n - i >= 32u64 {
-        std.simd.u8x32.store(std.simd.u8x32.load(src, p + i), mut dst, op + i)
-        i += 32u64
-    }
-    while n - i >= 8u64 {
-        std.bytes.store_u64_le_slice(mut dst, op + i, std.bytes.load_u64_le(src, p + i))
-        i += 8u64
-    }
-    while i < n {
-        dst[op + i] = src[p + i]
-        i += 1u64
-    }
-}
-
-/// Strict bounds-checked Snappy token decoder over `dst[0..target_len]`, handling extended
-/// literals (`> 60` bytes), short overlapping offsets (`< 16` for copy-2, `< 8` for copy-1),
-/// copy-4 tokens, and the final `SNAPPY_SLACK`-byte tail. Returns `true` if the stream is
-/// malformed. When `one_only` is `true`, returns after decoding one token so the caller can
-/// re-enter [[snappy_decode_fast]].
-// Guarded against wraparound by `target_len <= dst.len()`, `p <= slen`, and `op <= target_len`.
-@cold
-@overflow(wrap)
-priv fn snappy_decode_slow(
-    src: [u8], mut dst: [u8], target_len: u64, mut p_ref: u64, mut op_ref: u64, one_only: bool,
-) -> bool {
-    let slen: u64 = src.len()
-    let p: u64 = p_ref
-    let op: u64 = op_ref
-    if target_len > dst.len() || p > slen || op > target_len {
-        return true
-    }
-    while p < slen {
-        let tag: u8 = src[p]
-        p += 1u64
-        let kind: u8 = tag & 3u8
-        if kind == 0u8 {
-            let code: u64 = (tag >> 2u8).to_u64()
-            let lit_len: u64 = if code < 60u64 {
-                code + 1u64
-            } else {
-                let extra: u64 = code - 59u64
-                if extra > slen - p {
-                    return true
-                }
-                let n: u64 = if extra == 1u64 {
-                    src[p].to_u64()
-                } else if extra == 2u64 {
-                    std.bytes.load_u16_le(src, p).to_u64()
-                } else if extra == 3u64 {
-                    std.bytes.load_u24_le(src, p).to_u64()
-                } else {
-                    std.bytes.load_u32_le(src, p).to_u64()
-                }
-                p += extra
-                n + 1u64
-            }
-            if lit_len > slen - p || lit_len > target_len - op {
-                return true
-            }
-            snappy_copy_lit_slice(mut dst, op, src, p, lit_len)
-            p += lit_len
-            op += lit_len
-        } else {
-            let copy_len: u64 = 0u64
-            let offset: u64 = 0u64
-            if kind == 1u8 {
-                if p >= slen {
-                    return true
-                }
-                copy_len = ((tag >> 2u8) & 7u8).to_u64() + 4u64
-                offset = ((tag & 0xe0u8).to_u64() << 3u64) | src[p].to_u64()
-                p += 1u64
-            } else if kind == 2u8 {
-                if slen - p < 2u64 {
-                    return true
-                }
-                copy_len = (tag >> 2u8).to_u64() + 1u64
-                offset = std.bytes.load_u16_le(src, p).to_u64()
-                p += 2u64
-            } else {
-                if slen - p < 4u64 {
-                    return true
-                }
-                copy_len = (tag >> 2u8).to_u64() + 1u64
-                offset = std.bytes.load_u32_le(src, p).to_u64()
-                p += 4u64
-            }
-            if offset == 0u64 || offset > op || copy_len > target_len - op {
-                return true
-            }
-            let end: u64 = op + copy_len
-            let at: u64 = op
-            if offset >= 16u64 {
-                while end - at >= 16u64 {
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, at - offset), mut dst, at)
-                    at += 16u64
-                }
-            } else if offset >= 8u64 {
-                while end - at >= 8u64 {
-                    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(dst, at - offset))
-                    at += 8u64
-                }
-            }
-            while at < end {
-                dst[at] = dst[at - offset]
-                at += 1u64
-            }
-            op = end
-        }
-        if one_only {
-            break
-        }
-    }
-    p_ref = p
-    op_ref = op
-    false
-}
-
-/// Call-free Snappy steady-state loop over `dst[0..target_len + SNAPPY_SLACK]`.
-/// Marked `@cold` solely to prevent LLVM from inlining this single-caller leaf into
-/// [[snappy_decompress_into]] (which has calls and a `fails` frame), matching `pkg/lz4`.
-/// Returns early with `p_ref` at the unhandled token (or `op_ref >= target_len`) on extended
-/// literals, copy-4, short/invalid offsets, or within `SNAPPY_SLACK` bytes of `src.len()`.
-/// Requires the caller to have initialized `dst[0..op_ref]` with valid decoded bytes; copies only
-/// read within `dst[0..op]` (including earlier sequential stores within the same overlapping copy).
-/// Wildcopy stores may write up to `SNAPPY_SLACK` bytes past `op` inside `dst`.
-// Guarded against wraparound by `SNAPPY_SLACK <= slen, dlen <= 2^60`, `p <= slen - SNAPPY_SLACK`,
-// and `op < target_len <= dlen - SNAPPY_SLACK`.
-@cold
-@overflow(wrap)
-priv fn snappy_decode_fast(src: [u8], mut dst: [u8], target_len: u64, mut p_ref: u64, mut op_ref: u64) {
-    let slen: u64 = src.len()
-    let dlen: u64 = dst.len()
-    if slen < SNAPPY_SLACK || dlen < SNAPPY_SLACK
-        || slen > (1u64 << 60u64) || dlen > (1u64 << 60u64)
-        || target_len > dlen - SNAPPY_SLACK
-    {
-        return
-    }
-    let p_safe: u64 = slen - SNAPPY_SLACK
-    let p: u64 = p_ref
-    let op: u64 = op_ref
-    while p <= p_safe && op < target_len {
-        let tag: u64 = src[p].to_u64()
-        if (tag & 3u64) == 0u64 {
-            if tag < 64u64 {
-                let ll: u64 = (tag >> 2u64) + 1u64
-                std.simd.u8x16.store(std.simd.u8x16.load(src, p + 1u64), mut dst, op)
-                p += 1u64 + ll
-                op += ll
-                if op >= target_len {
-                    break
-                }
-                // Fall straight into the following copy token when one follows a short literal.
-                tag = src[p].to_u64()
-                if (tag & 3u64) == 0u64 {
-                    continue
-                }
-            } else if tag < 240u64 {
-                let ll: u64 = (tag >> 2u64) + 1u64
-                std.simd.u8x32.store(std.simd.u8x32.load(src, p + 1u64), mut dst, op)
-                if ll > 32u64 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(src, p + 33u64), mut dst, op + 32u64)
-                }
-                p += 1u64 + ll
-                op += ll
-                continue
-            } else {
-                break
-            }
-        }
-        let kind: u64 = tag & 3u64
-        if kind == 1u64 {
-            let cl: u64 = ((tag >> 2u64) & 7u64) + 4u64
-            let off: u64 = ((tag & 0xe0u64) << 3u64) | src[p + 1u64].to_u64()
-            if off >= 16u64 && off <= op {
-                std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
-                p += 2u64
-                op += cl
-            } else if off >= 8u64 && off <= op {
-                // Sequential 8-byte stores stay overlap-safe for `off >= 8` and `cl <= 11`:
-                // the second load reads `<= op + 7`, already written by the first store.
-                std.bytes.store_u64_le_slice(mut dst, op, std.bytes.load_u64_le(dst, op - off))
-                std.bytes.store_u64_le_slice(mut dst, op + 8u64, std.bytes.load_u64_le(dst, op - off + 8u64))
-                p += 2u64
-                op += cl
-            } else {
-                break
-            }
-        } else if kind == 2u64 {
-            let cl: u64 = (tag >> 2u64) + 1u64
-            let off: u64 = std.bytes.load_u16_le(src, p + 1u64).to_u64()
-            if off < 16u64 || off > op {
-                break
-            }
-            // Sequential 16-byte stores stay overlap-safe for all `off >= 16` and `cl <= 64`.
-            let s: u64 = op - off
-            std.simd.u8x16.store(std.simd.u8x16.load(dst, s), mut dst, op)
-            if cl > 16u64 {
-                std.simd.u8x16.store(std.simd.u8x16.load(dst, s + 16u64), mut dst, op + 16u64)
-                if cl > 32u64 {
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, s + 32u64), mut dst, op + 32u64)
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, s + 48u64), mut dst, op + 48u64)
-                }
-            }
-            p += 3u64
-            op += cl
-        } else {
-            break
-        }
-    }
-    p_ref = p
-    op_ref = op
-}
 
 /// Decode a Snappy raw block (with leading varint uncompressed length) into `out`.
 ///
 /// Replaces `out`'s contents with the decoded payload (reusing `out`'s already-initialized
-/// length to avoid re-zeroing `0..target_len` on repeated same-size pages (re-zeroing only the trailing `SNAPPY_SLACK` bytes when growing past `target_len`), without ever reading prior bytes),
-/// enforces `uncompressed_len <= max_out`, verifies `uncompressed_len == expected` when
-/// `has_expected` is true, and clears `out` on every error path.
+/// length without re-zeroing on repeated same-size or smaller pages), enforces
+/// `uncompressed_len <= max_out`, verifies `uncompressed_len == expected` when `has_expected`
+/// is true, and clears `out` on every error path.
 priv fn snappy_decompress_into(
     src: [u8],
     max_out: u64,
@@ -281,38 +55,17 @@ priv fn snappy_decompress_into(
         }
         return 0
     }
-    // `target_len <= limit <= MAX_PAGE_BYTES`, so `target_len + SNAPPY_SLACK` cannot overflow.
-    let need: u64 = target_len + SNAPPY_SLACK
-    if out.len() < need {
-        out.resize_u8(need, 0u8)
+    if out.len() < target_len {
+        out.resize_u8(target_len, 0u8)
     }
-    let p: u64 = pos
-    let op: u64 = 0u64
-    let bad: bool = false
     {
-        let dst: [u8] = out.slice_mut(0u64, need)
-        if src_len >= SNAPPY_SLACK {
-            let p_safe: u64 = src_len - SNAPPY_SLACK
-            while p <= p_safe && op < target_len {
-                snappy_decode_fast(src, mut dst, target_len, mut p, mut op)
-                if op > target_len {
-                    bad = true
-                    break
-                }
-                if p <= p_safe && op < target_len {
-                    if snappy_decode_slow(src, mut dst, target_len, mut p, mut op, true) {
-                        bad = true
-                        break
-                    }
-                }
-            }
+        let dst: [u8] = out.slice_mut(0u64, target_len)
+        let got: u64 = snappy.decompress_slice(src, mut dst) catch {
+            _ => fail .InvalidSnappy,
         }
-        if !bad && p < src_len {
-            bad = snappy_decode_slow(src, mut dst, target_len, mut p, mut op, false)
+        if got != target_len {
+            fail .InvalidSnappy
         }
-    }
-    if bad || op != target_len {
-        fail .InvalidSnappy
     }
     out.truncate(target_len)
     target_len
