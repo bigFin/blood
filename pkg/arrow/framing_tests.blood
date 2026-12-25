@@ -314,3 +314,39 @@ priv fn reject_impossible_lz4_size() -> bool {
 test "impossible LZ4 expansion fails before reserving the declared buffer" {
     assert reject_impossible_lz4_size()
 }
+
+test "schema-only framing enforces exact logical metadata budget" {
+    let schema = Schema.new([
+        Field.new("a", .Int64, false),
+        Field.new("b", .Utf8, true),
+        Field.new("c", .Float64, false),
+        Field.new("d", .Boolean, true),
+        Field.new("e", .Int64, false),
+        Field.new("f", .Utf8, true),
+        Field.new("g", .Float64, false),
+        Field.new("h", .Boolean, true),
+    ])
+    let wire = std.bytes.Bytes.new()
+    let enc = StreamEncoder.start(schema.clone(), IpcWriteOptions {}, FramingLimits {}, mut wire)?
+    enc.finish_into(mut wire)?
+    let probe = RecordBudget { data: 0, metadata: 1_000_000 }
+    charge_ipc_budget(mut probe.metadata, std.mem.size_of<Schema>())?
+    charge_schema_contents(mut probe, schema, .Collection)?
+    let logical_cost = 1_000_000u64 - probe.metadata
+    let wire_meta_len = std.bytes.load_i32_le(wire.view_of(), 4).to_u64()
+    // Ensure the logical metadata charge is strictly larger than the FlatBuffer metadata length
+    // so this test proves logical schema charging rather than wire length rejection.
+    assert logical_cost > wire_meta_len
+
+    // Exact logical metadata budget succeeds for schema + EOS.
+    let ok_dec = StreamDecoder.new(FramingLimits { max_metadata_bytes: logical_cost })
+    let (used, ev1) = ok_dec.push(wire.view_of())?
+    assert ev1 is .Schema(_)
+    let (used2, ev2) = ok_dec.push(wire.view_of()[used..wire.len()])?
+    assert ev2 is .End
+    assert used + used2 == wire.len()
+
+    // One byte short of logical metadata budget rejects with SizeLimit.
+    let short_dec = StreamDecoder.new(FramingLimits { max_metadata_bytes: logical_cost - 1 })
+    assert (try short_dec.push(wire.view_of())) is .Err(.SizeLimit)
+}

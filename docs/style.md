@@ -120,7 +120,7 @@ Imperatives mutate in place; participles return transformed values; `with_*` ret
 | `push(x)` / `append_move(move xs)` | `with_item(x)` on builder *(target)* / `concat(a, b)` |
 | `set_timeout(t)` | `with_timeout(t)` |
 
-- **Fluent `with_*` and getters:** `with_*` borrows on `Copy` types and takes `move` on owning types (`std.perf.BenchSample.with_hw(move s, hw)`). Prefer `..base` for one-field edits, plain records when simpler, and `mut` updates in loops (not `x = x.with_*`). Scoped calls (`kv.Db.with_tx`) and constructors (`Vec.with_capacity`) are not config steps. Getters are bare nouns (`timeout()`, not `get_timeout()`).
+- **Fluent `with_*` and getters:** `with_*` borrows on `Copy` types and takes `move` on owning types (`std.perf.BenchSample.with_hw(move s, hw)`). Prefer `..base` for one-field edits, plain records when simpler, and `mut` updates in loops (not `x = x.with_*`). Scoped calls (`kv.KvDb.with_tx`) and constructors (`Vec.with_capacity`) are not config steps. Getters are bare nouns (`timeout()`, not `get_timeout()`).
 - **Removal and reset:** `take` (empties slot), `pop` (end element), `remove(k)` (keyed/indexed), `drain` (yields, keeps capacity), `clear` (drops contents, keeps capacity/config), `reset` (initial operational state), `wipe` (zeroes and consumes secret). Use `insert` for keyed/positional insertion; reserve `add` for arithmetic. Never silently discard linear elements.
 
 ### Lifecycle and resources

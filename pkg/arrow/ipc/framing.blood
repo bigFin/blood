@@ -93,6 +93,9 @@ pub fn StreamEncoder.start(move schema: Schema, options: IpcWriteOptions, limits
     let _ = check_frame_size(limits, 8, 0, 0)?
     let meta = schema_metadata_bound(schema, limits.max_metadata_bytes)?
     let wire = check_write_frame(limits, meta, 0, framing_alignment(options))?
+    let budget = framing_record_budget(limits)
+    charge_ipc_budget(mut budget.metadata, std.mem.size_of<Schema>())?
+    charge_schema_contents(mut budget, schema, .Collection)?
     schema.validate()?
     reserve_frame(mut out, wire)?
     let _ = write_schema_message_sized(mut out, schema, options, meta + 8)?
@@ -349,6 +352,9 @@ pub fn StreamDecoder.push(mut dec: StreamDecoder, bytes: [u8]) -> (u64, StreamEv
                     let table = stream_schema_table(root, tag, body_len)?
                     check_wire_flat_schema(table)?
                     let schema = decode_schema_fb_bounded(table, dec.limits.max_metadata_bytes, dec.limits.max_metadata_bytes)?
+                    let budget = framing_record_budget(dec.limits)
+                    charge_ipc_budget(mut budget.metadata, std.mem.size_of<Schema>())?
+                    charge_schema_contents(mut budget, schema, .Collection)?
                     dec.schema = .Some(schema.clone())
                     dec.metadata = std.bytes.Bytes.new()
                     dec.prefix_len = 0

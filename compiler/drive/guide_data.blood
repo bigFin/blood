@@ -179,7 +179,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 ## Linear types
 `linear` releases once (`linear_not_consumed`); `defer`/`errdefer` unwind in reverse on structured exits.
 - `Shared<T>` is `linear`: `new`/`release`, `new_mutex`/`release_mutex`, `release_with(move x) { move v => ... }`. `x.share()` inside `fork { ... }`.
-- Also linear: `std.os.Fd`, `DirFd`, `Task<T, E>`, `kv.Db`.
+- Also linear: `std.os.Fd`, `DirFd`, `Task<T, E>`, `kv.KvDb`.
 - `Option<linear T>`: `if x is .Some(v)` borrows a local unless `move x`; fresh linear `let .Some(v) = x else { return }`.
 - `T: ?Discard`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `Vec.drain_with(move v) { move x => ... }`.
 - Swap: `std.mem.take(mut x)`, `replace(mut x, move v)`, `Vec.replace`/`Vec.take`.
