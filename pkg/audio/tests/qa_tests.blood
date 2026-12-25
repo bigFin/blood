@@ -39,6 +39,15 @@ test "verify.qa: 4x true peak reads +0.009 dBTP on a fs/4 cosine and master_loop
         isp.samples[i * 2] = s
         isp.samples[i * 2 + 1] = s
     }
+    // An abrupt cut adds a distinct reconstruction peak as the FIR history drains.
+    let cut = measure_lufs(isp.samples.view_of(), SR)
+    assert (cut.true_peak_dbtp - 0.475).abs() < 0.03
+    // Taper the end too, to measure the steady cosine apart from that edge.
+    for i in 0..200 {
+        let gain = i.to_f32() / 200.0
+        isp.samples[(4799 - i) * 2] *= gain
+        isp.samples[(4799 - i) * 2 + 1] *= gain
+    }
     let isp_st = measure_lufs(isp.samples.view_of(), SR)
     assert (isp_st.true_peak_dbtp - 0.009).abs() < 0.03
 

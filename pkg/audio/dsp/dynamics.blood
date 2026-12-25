@@ -393,6 +393,12 @@ priv fn measure_lufs_inner(samples: [f32], sr: u32, compute_lra: bool) -> LufsSt
         meter.push(ke, 1u64)
     }
 
+    // Feed one zero frame for each remaining FIR tap, only for true-peak measurement.
+    for _ in 1..hist_l.len() {
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, 0.0, 0.0, r1, r2, r3)
+        if tp > peak_abs { peak_abs = tp }
+    }
+
     let (lufs, max_mom, blocks) = gated_lufs_from_hops(meter.hop_e.view_of(), meter.cur_sum, meter.cur_n)
     let lra_lu: f32 = 0.0
     if compute_lra {
