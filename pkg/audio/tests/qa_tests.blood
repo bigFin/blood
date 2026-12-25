@@ -30,6 +30,139 @@ test "verify.qa: 997 Hz reads 0 LUFS and master_buffer_lufs lands -16.5 LUFS und
     assert mst.true_peak_dbtp <= -2.0 && mst.clipped_samples == 0
 }
 
+priv fn gated_tail(tail_frames: u64, amplitude: f32) -> Buffer {
+    let silent_frames: u64 = 19200
+    let buf = Buffer.silent(SR, silent_frames + tail_frames)
+    for i in (silent_frames * 2)..buf.samples.len() { buf.samples[i] = amplitude }
+    buf
+}
+
+priv fn with_tail_padding(buf: Buffer, pad_frames: u64) -> Buffer {
+    let padded = Buffer.silent(buf.sample_rate, buf.frames() + pad_frames)
+    for i in 0..buf.samples.len() { padded.samples[i] = buf.samples[i] }
+    padded
+}
+
+priv fn check_gated_hot_tail(tail_frames: u64) {
+    let input = gated_tail(tail_frames, 1.5)
+    let before = measure_lufs(input.samples.view_of(), SR)
+    assert before.integrated_lufs == -120.0
+    assert before.true_peak_dbtp > -1.0
+    let output = master_buffer_lufs(input, -16.5, -1.0)
+    assert output.samples.len() == input.samples.len()
+    check_gated_tail_ceiling(output, -1.0)
+}
+
+priv fn check_gated_tail_ceiling(output: Buffer, ceiling_dbtp: f32) {
+    let after = measure_lufs(output.samples.view_of(), SR)
+    // Expose FIR peaks after the last real frame without altering the mastered buffer.
+    let padded = with_tail_padding(output, 11)
+    let after_padded = measure_lufs(padded.samples.view_of(), SR)
+    assert after.true_peak_dbtp <= ceiling_dbtp
+    assert after_padded.true_peak_dbtp <= ceiling_dbtp
+    assert after_padded.true_peak_dbtp >= ceiling_dbtp - 3.0
+    assert after.clipped_samples == 0
+    let ceiling = std.f64.pow(10.0, ceiling_dbtp.to_f64() / 20.0)
+    for sample in output.samples.view_of() { assert sample.abs().to_f64() <= ceiling }
+}
+
+test "verify.qa: mastering caps a gated-out one-frame hot tail" {
+    check_gated_hot_tail(1)
+}
+
+test "verify.qa: mastering caps a gated-out 50-frame hot tail" {
+    check_gated_hot_tail(50)
+}
+
+test "verify.qa: mastering caps a gated-out intersample peak after the final frame" {
+    let input = gated_tail(2, 0.8)
+    let before = measure_lufs(input.samples.view_of(), SR)
+    let padded = with_tail_padding(input, 11)
+    assert before.integrated_lufs == -120.0
+    let ceiling = std.f64.pow(10.0, -1.0 / 20.0)
+    for sample in input.samples.view_of() { assert sample.abs().to_f64() < ceiling }
+    assert measure_lufs(padded.samples.view_of(), SR).true_peak_dbtp > -1.0
+    let output = master_buffer_lufs(input, -16.5, -1.0)
+    assert output.samples.len() == input.samples.len()
+    check_gated_tail_ceiling(output, -1.0)
+}
+
+test "verify.qa: mastering trims a gated-out hot tail below the limiter's minimum ceiling" {
+    let input = gated_tail(1, 1.5)
+    let output = master_buffer_lufs(input, -16.5, -50.0)
+    assert output.samples.len() == input.samples.len()
+    check_gated_tail_ceiling(output, -50.0)
+}
+
+test "verify.qa: mastering leaves an under-ceiling gated-out tail unchanged" {
+    let input = gated_tail(50, 0.1)
+    input.samples[0] = -0.0
+    let before = measure_lufs(input.samples.view_of(), SR)
+    assert before.integrated_lufs == -120.0
+    assert before.true_peak_dbtp <= -1.0
+    let output = master_buffer_lufs(input, -16.5, -1.0)
+    check_same_sample_bits(input, output)
+}
+
+priv fn check_same_sample_bits(input: Buffer, output: Buffer) {
+    assert output.samples.len() == input.samples.len()
+    for i in 0..input.samples.len() {
+        assert output.samples[i].to_bits() == input.samples[i].to_bits()
+    }
+}
+
+test "verify.qa: buffer and loop mastering preserve all-silent sample bits" {
+    let input = Buffer.silent(SR, 19200)
+    let negative_zero = std.f32.from_bits(0x8000_0000)
+    input.samples[0] = negative_zero
+    input.samples[input.samples.len() - 1] = negative_zero
+    let output = master_buffer_lufs(input, -16.5, -1.0)
+    check_same_sample_bits(input, output)
+    let loop_output = master_loop(input, -16.5, -1.0, 0.0)
+    check_same_sample_bits(input, loop_output)
+}
+
+test "verify.qa: loop mastering caps a gated-out hot tail" {
+    // Keep the 192-frame cyclic preroll silent so the K-weighting history
+    // does not leak the transient into the first complete loudness block.
+    let input = with_tail_padding(gated_tail(50, 1.5), 192)
+    let before = measure_lufs(input.samples.view_of(), SR)
+    assert before.integrated_lufs == -120.0
+    assert before.true_peak_dbtp > -1.0
+    let output = master_loop(input, -16.5, -1.0, 0.0)
+    assert output.samples.len() == input.samples.len()
+    check_gated_tail_ceiling(output, -1.0)
+}
+
+priv fn measure_two_loop_repeats(buf: Buffer) -> LufsStats {
+    let twice = Buffer.silent(buf.sample_rate, buf.frames() * 2)
+    let len = buf.samples.len()
+    for i in 0..len {
+        twice.samples[i] = buf.samples[i]
+        twice.samples[len + i] = buf.samples[i]
+    }
+    measure_lufs(twice.samples.view_of(), twice.sample_rate)
+}
+
+test "verify.qa: loop mastering caps a gated-out intersample peak across the wrap" {
+    // Each isolated pulse stays below the ceiling; they become adjacent only at the seam.
+    let ceiling: f32 = -65.0
+    let input = Buffer.silent(SR, 19200)
+    input.samples[0] = 0.0005
+    input.samples[input.samples.len() - 2] = 0.0005
+    let padded = with_tail_padding(input, 11)
+    assert measure_lufs(padded.samples.view_of(), SR).true_peak_dbtp <= ceiling
+    let before = measure_two_loop_repeats(input)
+    assert before.integrated_lufs == -120.0
+    assert before.true_peak_dbtp > ceiling
+    let output = master_loop(input, -16.5, ceiling, 0.0)
+    assert output.samples.len() == input.samples.len()
+    let after = measure_two_loop_repeats(output)
+    assert after.true_peak_dbtp <= ceiling
+    assert after.true_peak_dbtp >= ceiling - 3.0
+    assert after.clipped_samples == 0
+}
+
 test "verify.qa: 4x true peak reads +0.009 dBTP on a fs/4 cosine and master_loop warms the cyclic seam" {
     // A smooth-onset 45-deg fs/4 (12 kHz) cosine: sample peak ±0.7071 (-3.01 dBFS), 4x true peak 1.001.
     let isp = Buffer.silent(SR, 4800)
