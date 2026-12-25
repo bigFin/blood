@@ -171,7 +171,9 @@ pub fn plan_row_group(meta: FileMetaData, footer: ByteRange, group: u64, columns
             if i >= meta.schema.len() || cm.path_in_schema[j] != meta.schema[i].name { fail .InvalidPage }
         }
         let path = insert_scan_path(meta, leaf, hint, mut roots, mut nodes, mut bound)?
-        let flat = path.steps.len() == 1 && (path.field.data_type is .Int64 | .Float64 | .Boolean | .Utf8 | .Binary)
+        let flat = path.steps.len() == 1 && !path.seconds && (
+            path.field.data_type is .Int32 | .Int64 | .Float32 | .Float64 | .Date32 | .Timestamp { .. } | .Boolean | .Utf8 | .Binary
+        )
         planned.push(PlannedColumn {
             span: spans[index], codec: cm.codec, data_offset: cm.data_page_offset,
             dictionary_offset: cm.dictionary_page_offset, path: move path, expected: cm.num_values.to_u64(), flat,
@@ -268,13 +270,14 @@ priv fn accept_page(mut r: RowGroupReader, page: PendingPage, body: [u8]) fails 
     let col = r.plan.columns[r.column]
     if page.header.page_type == .DictionaryPage {
         let count = if col.flat {
-            let n = load_dictionary_page(page.header, body, col.codec, col.path.physical, mut r.scratch)?
-            validate_scan_dictionary(page.header, col.path.field, n, r.scratch)?
-            n
+            load_scan_dictionary(page.header, body, col, mut r.scratch)?
         } else {
             load_nested_dictionary(page.header, body, col.path, col.codec, mut r.scratch, mut r.nest_scratch)?
         }
         r.current.dictionary_count = .Some(count)
+        if col.flat && col.path.field.data_type is .Binary | .Utf8 {
+            r.current.single_byte_dictionary = has_single_byte_entries(r.scratch, count)
+        }
     } else if page.header.page_type != .IndexPage {
         if col.flat { append_page(page.header, body, col, mut r.scratch, mut r.current, mut r.output_left)? }
         else {

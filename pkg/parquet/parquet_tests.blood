@@ -3613,3 +3613,100 @@ test "decode_def_levels_rle rejects invalid or truncated large streams before gr
     let (av3, nn3) = decode_def_levels_rle(all_zero.view_of(), n, mut def_bits)?
     assert !av3 && nn3 == 0u64 && !bitset_test(def_bits.view_of(), 0u64) && !bitset_test(def_bits.view_of(), n - 1u64)
 }
+
+test "row-group footer statistics distinguish absent fields, empty bounds and exact flags" {
+    let raw = std.bytes.Bytes.new()
+    let last: i16 = 0
+    push_field_hdr(mut raw, 1, mut last, CT_BINARY)
+    push_tbytes(mut raw, b"legacy max")
+    push_field_hdr(mut raw, 2, mut last, CT_BINARY)
+    push_tbytes(mut raw, b"legacy min")
+    push_field_hdr(mut raw, 5, mut last, CT_BINARY)
+    push_tbytes(mut raw, b"z")
+    push_field_hdr(mut raw, 6, mut last, CT_BINARY)
+    push_tbytes(mut raw, b"")
+    push_field_hdr(mut raw, 7, mut last, CT_BOOL_FALSE)
+    push_field_hdr(mut raw, 8, mut last, CT_BOOL_TRUE)
+    raw.push_byte(CT_STOP)
+    let cur = ThriftCursor.new(0, raw.len())
+    let stats = decode_statistics(raw, mut cur, 1)?
+    assert stats.null_count.is_none()
+    let .Some(min) = stats.min_bytes() else { assert false; return }
+    let .Some(max) = stats.max_bytes() else { assert false; return }
+    let .Some(legacy_min) = stats.legacy_min_bytes() else { assert false; return }
+    let .Some(legacy_max) = stats.legacy_max_bytes() else { assert false; return }
+    assert min.is_empty()
+    assert std.bytes.eq(max, b"z")
+    assert std.bytes.eq(legacy_min, b"legacy min") && std.bytes.eq(legacy_max, b"legacy max")
+    assert stats.is_min_value_exact == .Some(true) && stats.is_max_value_exact == .Some(false)
+
+    let no_stats = plain_fixture(2, 1, [42, 0, 0, 0, 0, 0, 0, 0])
+    let without = read_metadata_slice(no_stats)?
+    assert without.column_statistics(0, 0)?.is_none()
+    assert (try without.column_statistics(1, 0)) is .Err(Error.InvalidQuery { .. })
+    assert (try without.column_statistics(0, 1)) is .Err(Error.InvalidQuery { .. })
+    let page = std.bytes.Bytes.new()
+    page.push_u64_le(42)
+    let file = build_minimal_parquet("x", 2, 0, 0, 0, 1, page, 8, false, 0, 0, false, [], 0, 0, true, 42, 42)
+    let with = read_metadata_slice(file)?
+    let .Some(st) = with.column_statistics(0, 0)? else { assert false; return }
+    let .Some(lo) = st.min_bytes() else { assert false; return }
+    let .Some(hi) = st.max_bytes() else { assert false; return }
+    assert std.bytes.load_i64_le(lo, 0) == 42 && std.bytes.load_i64_le(hi, 0) == 42
+    assert st.legacy_min_bytes().is_none() && st.legacy_max_bytes().is_none()
+    assert st.null_count.is_none()
+}
+
+test "row-group pruning keeps malformed, inexact and legacy-only bounds and prunes proven nulls" {
+    let st = make_i64_stats(10, 20, .None)
+    let leaf = make_leaf(.Int64, false, true)
+    let pred = Predicate { col_index: 0, op: .Eq, value: .Int { v: 5 } }
+    assert !stats_can_match(st, 10, leaf, pred)
+    st.is_min_value_exact = .Some(false)
+    assert stats_can_match(st, 10, leaf, pred)
+    st.is_min_value_exact = .Some(true)
+    st.is_max_value_exact = .Some(false)
+    assert stats_can_match(st, 10, leaf, pred)
+    st.is_max_value_exact = .Some(true)
+    st.max_value = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert stats_can_match(st, 10, leaf, pred) // reversed
+    st.max_value = [0]
+    assert stats_can_match(st, 10, leaf, pred) // malformed width
+    st.has_min_value = false
+    st.has_legacy_min = true
+    st.legacy_min = [10, 0, 0, 0, 0, 0, 0, 0]
+    st.has_max_value = false
+    st.has_legacy_max = true
+    st.legacy_max = [20, 0, 0, 0, 0, 0, 0, 0]
+    assert stats_can_match(st, 10, leaf, pred)
+    st.null_count = .Some(0)
+    assert stats_can_match(st, 10, leaf, pred)
+    st.null_count = .Some(11)
+    assert stats_can_match(st, 10, leaf, pred)
+    st.null_count = .Some(10)
+    assert !stats_can_match(st, 10, leaf, pred)
+    leaf.repetition = .Required
+    assert stats_can_match(st, 10, leaf, pred)
+}
+
+test "Snappy short overlapping copies cross 64 KiB and reject trailing or truncated input" {
+    let n: u64 = 70_403
+    let compressed = std.bytes.Bytes.new()
+    push_uvarint(mut compressed, n)
+    compressed.push_bytes([8, 'a', 'b', 'c'])
+    for _ in 0..1100u64 { compressed.push_bytes([254, 3, 0]) } // 64 bytes per copy, offset 3
+    let out: Vec<u8> = []
+    assert snappy_decompress_into(compressed, n, n, true, mut out)? == n
+    let pattern: [u8; 3] = b"abc"
+    for i in 0..n { assert out[i] == pattern[i % 3] }
+    let len = compressed.len()
+    let truncated = try snappy_decompress_into(compressed.view_of()[..len - 1], n, n, true, mut out)
+    assert truncated is .Err(Error.InvalidSnappy) && out.is_empty()
+    compressed.push_bytes([0, 'x'])
+    let trailing = try snappy_decompress_into(compressed, n, n, true, mut out)
+    assert trailing is .Err(Error.InvalidSnappy) && out.is_empty()
+    let overlong: [u8; 6] = [128, 128, 128, 128, 128, 0]
+    assert (try snappy_decompress_into(overlong, n, n, false, mut out)) is .Err(Error.InvalidSnappy)
+    assert snappy_decompress_into(compressed.view_of()[..len], n, n, true, mut out)? == n
+    assert out[n - 1] == pattern[(n - 1) % 3]
+}

@@ -218,3 +218,94 @@ test "bulk range validity and lazy allocation preserve exact bit masks across by
         assert bit == want
     }
 }
+
+test "positioned Snappy PLAIN preserves 32-bit values with absent, all-one, and mixed definition levels" {
+    for physical in [1i32, 4i32] {
+        for mode in 0..3u64 {
+            let body = std.bytes.Bytes.new()
+            if mode != 0 {
+                body.push_u32_le(2)
+                if mode == 1 { body.push_bytes([6, 1]) } // all valid RLE
+                else { body.push_bytes([3, 5]) } // valid, null, valid bit-packed
+            }
+            body.push_u32_le(0x8000_0000)
+            if mode != 2 { body.push_u32_le(0x3f80_0000) }
+            body.push_u32_le(0x7fc0_0042)
+            let compressed = snappy.compress(body.view_of()) catch { _ => fail Error.InvalidSnappy }
+            let rep: i32 = if mode == 0 { 0 } else { 1 }
+            let f = build_minimal_parquet("x", physical, rep, 1, 0, 3, compressed, body.len().to_i32(),
+                false, 0, 0, false, [], 0, 0, false, 0, 0)
+            let batch = scan_fixture(f, ScanLimits {})?
+            let kind: arrow.DataType = if physical == 1 { .Int32 } else { .Float32 }
+            assert batch.schema().fields[0].data_type == kind
+            let .Primitive(a) = batch.column(0) else { assert false; return }
+            if physical == 1 {
+                assert a.i32_at(0) == std.i32.MIN
+                assert a.i32_at(2) == 0x7fc0_0042
+            } else {
+                assert a.f32_at(0).to_bits() == 0x8000_0000
+                assert a.f32_at(2).to_bits() == 0x7fc0_0042
+            }
+            assert a.is_valid(1) == (mode != 2)
+            assert a.null_count() == (if mode == 2 { 1u64 } else { 0u64 })
+            assert (try scan_fixture(f, ScanLimits { max_output_bytes: 11 })) is .Err(Error.SizeLimit)
+        }
+    }
+}
+
+test "positioned RLE_DICTIONARY gathers Float32 bits with padding codes and optional nulls" {
+    let dictionary = std.bytes.Bytes.new()
+    dictionary.push_u32_le(0x8000_0000)
+    dictionary.push_u32_le(0x7fc0_0042)
+    for mode in 0..2u64 {
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(2)
+        if mode == 0 { body.push_bytes([6, 1, 2, 3, 0xc4, 0xff]) } // codes 0, 1, 0; invalid padding ignored
+        else { body.push_bytes([3, 5, 2, 3, 0xf4, 0xff]) } // codes 0, 1 with a null between them
+        let file = build_minimal_parquet("x", 4, 1, 0, 8, 3, body, body.len().to_i32(),
+            false, 0, 0, false, dictionary, 2, 8, false, 0, 0)
+        let batch = scan_fixture(file, ScanLimits {})?
+        let .Primitive(a) = batch.column(0) else { assert false; return }
+        assert a.f32_at(0).to_bits() == 0x8000_0000
+        if mode == 0 {
+            assert a.null_count() == 0
+            assert a.f32_at(1).to_bits() == 0x7fc0_0042
+            assert a.f32_at(2).to_bits() == 0x8000_0000
+        } else {
+            assert !a.is_valid(1)
+            assert a.null_count() == 1
+            assert a.f32_at(2).to_bits() == 0x7fc0_0042
+        }
+        let corrupt = body.slice_mut(8, 9)
+        corrupt[0] |= 2 // first real code is out of range
+        let bad = build_minimal_parquet("x", 4, 1, 0, 8, 3, body, body.len().to_i32(),
+            false, 0, 0, false, dictionary, 2, 8, false, 0, 0)
+        assert (try scan_fixture(bad, ScanLimits {})) is .Err(Error.InvalidDictionary)
+    }
+}
+
+test "positioned byte arrays preserve empty, null, and Unicode and reject split codepoints" {
+    let body: [u8; 16] = [2, 0, 0, 0, 3, 5, 0, 0, 0, 0, 2, 0, 0, 0, 0xc3, 0xa9]
+    let f = build_minimal_parquet("x", 6, 1, 0, 0, 3, body, 16, false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let utf8 = attach_annotation(f, [0x25, 0])?
+    let batch = scan_fixture(utf8, ScanLimits { max_output_bytes: 19 })?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert a.get_str(0)? == .Some("")
+    assert a.get_str(1)?.is_none()
+    assert a.get_str(2)? == .Some("é")
+    assert (try scan_fixture(utf8, ScanLimits { max_output_bytes: 18 })) is .Err(Error.SizeLimit)
+    let split = plain_fixture(6, 2, [1, 0, 0, 0, 0xc3, 1, 0, 0, 0, 0xa9])
+    let invalid = attach_annotation(split, [0x25, 0])?
+    assert (try scan_fixture(invalid, ScanLimits {})) is .Err(Error.InvalidPage)
+}
+
+test "positioned single-byte dictionary gather checks codes and the expansion budget" {
+    let dict: [u8; 10] = [1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b']
+    let f = build_minimal_parquet("x", 6, 0, 0, 8, 4, [1, 3, 5], 3, false, 0, 0, false, dict, 2, 10, false, 0, 0)
+    let batch = scan_fixture(f, ScanLimits { max_output_bytes: 24 })?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert std.bytes.eq(a.data_bytes(), b"baba")
+    assert (try scan_fixture(f, ScanLimits { max_output_bytes: 23 })) is .Err(Error.SizeLimit)
+    let bad = build_minimal_parquet("x", 6, 0, 0, 8, 4, [2, 3, 2, 0], 4, false, 0, 0, false, dict, 2, 10, false, 0, 0)
+    assert (try scan_fixture(bad, ScanLimits {})) is .Err(Error.InvalidDictionary)
+}
