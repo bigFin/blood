@@ -59,3 +59,19 @@ test "dsp.dynamics: fast_log2 precision and power-sum stereo Glue linking" {
     }
     assert yl > yc * 1.15
 }
+
+test "dsp.dynamics: true peak includes the FIR tail without extending loudness or clip counting" {
+    let padded: [f32; 26] = [0.0; 26]
+    for i in 0..4 { padded[i] = 0.75 }
+    let short = measure_lufs(padded[0..4], 48000)
+    let full = measure_lufs(padded, 48000)
+    let hot: [f32; 4] = [1.0, -1.25, 0.75, 0.75]
+    let clipped = measure_lufs(hot, 48000)
+    assert short.true_peak_dbtp == full.true_peak_dbtp
+    assert (full.true_peak_dbtp + 0.555).abs() < 0.001
+    // Only actual input frames contribute to the short buffer's loudness.
+    assert (short.integrated_lufs - 3.228).abs() < 0.001
+    assert (short.max_momentary_lufs - 3.228).abs() < 0.001
+    assert short.clipped_samples == 0
+    assert clipped.clipped_samples == 2
+}
