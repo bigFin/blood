@@ -227,3 +227,52 @@ test "Buffer.sharp_transients wraps the 50 ms refractory window across the loop 
     }
     assert buf2.sharp_transients() == 2u64
 }
+
+test "Buffer.sharp_transients counts the last frame of an exact second at 44.1 kHz" {
+    let buf = Buffer.silent(44100, 44100)
+    buf.samples[44099 * 2] = 1.0
+    let count = buf.sharp_transients()
+    assert count == 1
+}
+
+test "Buffer.sharp_transients measures a partial last window over its actual frames" {
+    let buf = Buffer.silent(SR, 48001)
+    // This clears -60 dBFS on its own but not if diluted by 47 frames of padding.
+    buf.samples[48000 * 2] = 0.003
+    let count = buf.sharp_transients()
+    assert count == 1
+}
+
+test "Buffer.sharp_transients starts a new hit at 50 ms but not 49 ms at 44.1 kHz" {
+    let buf = Buffer.silent(44100, 44100)
+    buf.samples[18963 * 2] = 1.0 // 430 ms
+    buf.samples[21123 * 2] = 1.0 // 479 ms
+    let close = buf.sharp_transients()
+    assert close == 1
+    buf.samples[21123 * 2] = 0.0
+    buf.samples[21168 * 2] = 1.0 // 480 ms
+    assert buf.sharp_transients() == 2
+}
+
+test "Buffer.sharp_transients uses the actual loop length for refractory timing with a partial tail" {
+    let buf = Buffer.silent(SR, 48001)
+    buf.samples[48000 * 2] = 1.0
+    buf.samples[2352 * 2] = 1.0 // 2353 frames from the tail across the seam: less than 50 ms.
+    assert buf.sharp_transients() == 1
+    buf.samples[2352 * 2] = 0.0
+    buf.samples[2400 * 2] = 1.0 // 2401 frames across the seam: more than 50 ms.
+    let spaced = buf.sharp_transients()
+    assert spaced == 2
+}
+
+test "Buffer.sharp_transients uses the full 10 ms of history across a partial tail" {
+    let buf = Buffer.silent(SR, 48001)
+    for i in 0..buf.samples.len() { buf.samples[i] = 0.01 }
+    for i in 0..96 { buf.samples[i] = 0.08 }
+    assert buf.sharp_transients() == 1
+    // This frame is in the 480-frame history of frame 0 but outside the preceding ten blocks.
+    // It is too quiet to be a transient itself, but raises the history enough to mask frame 0.
+    buf.samples[47530 * 2] = 0.3
+    buf.samples[47530 * 2 + 1] = 0.3
+    assert buf.sharp_transients() == 0
+}
