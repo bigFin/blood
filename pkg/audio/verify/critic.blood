@@ -179,43 +179,82 @@ priv fn critic_bar_env_corr(buf: Buffer, bar_frames: u64) -> Option<f32> {
     .Some(clamp_f64(cov / denom, -1.0, 1.0).to_f32())
 }
 
-/// Counts attacks whose 1 ms RMS rises more than 15 dB over the mean power of the preceding 10 ms,
-/// above -60 dBFS, at least 50 ms apart. The history wraps, so a hit on frame 0 of a loop counts.
+priv fn critic_frame_at_ms(ms: u64, rate: u64) -> u64 {
+    (ms / 1000) * rate + (ms % 1000) * rate / 1000
+}
+
+priv fn critic_energy(buf: Buffer, from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for fi in from..to {
+        let l = buf.samples[fi * 2].to_f64()
+        let r = buf.samples[fi * 2 + 1].to_f64()
+        sum += 0.5 * (l * l + r * r)
+    }
+    sum
+}
+
+/// Counts attacks whose 1 ms RMS (or shorter at the tail) rises more than 15 dB over the RMS of the
+/// preceding 10 ms, above -60 dBFS. Window starts must be at least 50 ms apart. Both checks wrap
+/// around the loop, so a hit on frame 0 can count.
 /// `0` for a buffer with a non-finite sample.
 pub fn Buffer.sharp_transients(buf: Buffer) -> u64 {
     let frames = buf.frames()
     if frames == 0 || !buf.all_finite() { return 0 }
     let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
-    let block = std.num.max(1u64, sr.to_u64() / 1000)
-    let blocks = frames / block
-    if blocks <= CRITIC_HISTORY_MS { return 0 }
-    let power: Vec<f64> = Vec.filled(blocks, 0.0)
+    let rate = sr.to_u64()
+    let history = std.num.max(1u64, CRITIC_HISTORY_MS * rate / 1000)
+    if frames <= history { return 0 }
+    let refractory = (CRITIC_REFRACTORY_MS * rate + 999) / 1000
+    // Place boundaries on the millisecond grid without accumulating rounding error. Below 1 kHz
+    // a window must still contain at least one frame. Round the block count up to include the tail.
+    let grid_rate = std.num.max(1000u64, rate)
+    let blocks = (frames / grid_rate) * 1000 + ((frames % grid_rate) * 1000 + grid_rate - 1) / grid_rate
+    let energy: Vec<f64> = Vec.filled(blocks, 0.0)
     for b in 0..blocks {
-        let sum: f64 = 0.0
-        for fi in (b * block)..((b + 1) * block) {
-            let l = buf.samples[fi * 2].to_f64()
-            let r = buf.samples[fi * 2 + 1].to_f64()
-            sum += 0.5 * (l * l + r * r)
-        }
-        power[b] = sum / block.to_f64()
+        let from = critic_frame_at_ms(b, grid_rate)
+        let to = std.num.min(frames, critic_frame_at_ms(b + 1, grid_rate))
+        energy[b] = critic_energy(buf, from, to)
     }
     let count: u64 = 0
     let quiet_until: u64 = 0
     let first_hit: Option<u64> = .None
     for b in 0..blocks {
-        if first_hit is .Some(f) && b + CRITIC_REFRACTORY_MS > blocks + f { break }
-        if b < quiet_until { continue }
+        let from = critic_frame_at_ms(b, grid_rate)
+        if first_hit is .Some(first) && frames - from + first < refractory { break }
+        if from < quiet_until { continue }
+        let width = std.num.min(frames, critic_frame_at_ms(b + 1, grid_rate)) - from
+        // A very short loop may not have enough distinct frames for both windows.
+        if width > frames - history { continue }
+        let level = lin_to_db(std.f64.sqrt(energy[b] / width.to_f64()))
+        if level <= CRITIC_GATE_DBFS { continue }
+
+        // Sum by frame, not by block: a wrapped history may include a short tail and only part
+        // of the oldest block. Reuse the energy of every complete block inside the history.
         let hist: f64 = 0.0
-        for k in 1..(CRITIC_HISTORY_MS + 1) {
-            let idx: u64 = if b >= k { b - k } else { blocks + b - k }
-            hist += power[idx]
+        let remaining = history
+        let prev = b
+        let history_to = from
+        while remaining > 0 {
+            if prev == 0 {
+                prev = blocks
+                history_to = frames
+            }
+            prev -= 1
+            let history_from = critic_frame_at_ms(prev, grid_rate)
+            let span = history_to - history_from
+            if span > remaining {
+                hist += critic_energy(buf, history_to - remaining, history_to)
+                break
+            }
+            hist += energy[prev]
+            remaining -= span
+            history_to = history_from
         }
-        let level = lin_to_db(std.f64.sqrt(power[b]))
-        let before = lin_to_db(std.f64.sqrt(hist / CRITIC_HISTORY_MS.to_f64()))
-        if level > CRITIC_GATE_DBFS && level - before > CRITIC_JUMP_DB {
-            if first_hit is .None { first_hit = .Some(b) }
+        let before = lin_to_db(std.f64.sqrt(hist / history.to_f64()))
+        if level - before > CRITIC_JUMP_DB {
+            if first_hit is .None { first_hit = .Some(from) }
             count += 1
-            quiet_until = b + CRITIC_REFRACTORY_MS
+            quiet_until = from + refractory
         }
     }
     count
@@ -223,13 +262,7 @@ pub fn Buffer.sharp_transients(buf: Buffer) -> u64 {
 
 /// Mean mid power `(L^2 + R^2) / 2` over frames `[from, to)`.
 priv fn critic_power(buf: Buffer, from: u64, to: u64) -> f64 {
-    let sum: f64 = 0.0
-    for fi in from..to {
-        let l = buf.samples[fi * 2].to_f64()
-        let r = buf.samples[fi * 2 + 1].to_f64()
-        sum += 0.5 * (l * l + r * r)
-    }
-    sum / (to - from).to_f64()
+    critic_energy(buf, from, to) / (to - from).to_f64()
 }
 
 /// Level of the first 20 ms after the loudest transient's onset over the following 20–200 ms body, in
