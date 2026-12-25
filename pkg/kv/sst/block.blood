@@ -56,7 +56,6 @@ priv struct BlockFinish {
     priv compressed: bool,
 }
 
-@derive(Copy)
 priv struct BlockView {
     pub count: u64,
     pub flags: u64,
@@ -795,7 +794,7 @@ priv fn emit_packed_at(payload: [u8], trailer: u64, val_off: u64, vlen: u64, mut
 }
 
 /// Converts a packed probe code (`0` = missing, `(seq << 8) | kind` otherwise) into `LookupHit`.
-/// Used only by public `LookupHit`-returning APIs; `KvDb.get_into` inspects the code directly.
+/// Used only by public `LookupHit`-returning APIs; `Db.get_into` inspects the code directly.
 priv fn unpack_lookup_hit(packed: u64, out: [u8]) -> LookupHit fails { Error } {
     if packed == HIT_MISSING { return LookupHit.Missing }
     let seq: u64 = packed >> 8u64

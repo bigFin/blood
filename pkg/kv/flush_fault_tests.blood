@@ -116,9 +116,9 @@ priv layer FpDisk(): std.sim.Disk, FpProbe {
     }
 }
 
-priv fn fp_open(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
-    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-    catch { e => Result<KvDb, Error>.Err { error: e } }
+priv fn fp_open(dir: str, opts: Config) -> Result<Db, Error> needs { std.sys.Fs } {
+    try { Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? } }
+    catch { e => Result<Db, Error>.Err { error: e } }
 }
 
 /// Runs one cut of the sweep: un-faulted `base` and a first flush, then a second flush whose
@@ -138,7 +138,7 @@ priv fn fp_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let setup: bool = try {
                     db.put(b"base", b"one")?
                     db.flush()?
@@ -167,7 +167,7 @@ priv fn fp_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => false
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ok: bool = try {
                     db.fsck()?
                     let post_right: bool = if accepted {
@@ -231,7 +231,7 @@ priv fn fp_compact_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ran_r: Result<bool, Error> = try {
                     db.put(b"k1", b"0123456789abcdef_v1")?
                     db.put(b"k2", b"0123456789abcdef_k2")?
@@ -267,7 +267,7 @@ priv fn fp_compact_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => false
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ok_r: Result<bool, Error> = try {
                     db.fsck()?
                     let has_k1: bool = fp_holds(mut db, b"k1", b"0123456789abcdef_v2")?
@@ -308,7 +308,7 @@ priv fn fp_blob_gc_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ran_r: Result<bool, Error> = try {
                     db.put(b"keep", b"0123456789abcdef_keep")?
                     db.put(b"dead", b"0123456789abcdef_dead_0123456789abcdef")?
@@ -347,7 +347,7 @@ priv fn fp_blob_gc_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
         match fp_open(dir, opts) {
             Result.Err { .. } => false
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ok_r: Result<bool, Error> = try {
                     db.fsck()?
                     let has_keep: bool = fp_holds(mut db, b"keep", b"0123456789abcdef_keep")?
@@ -458,7 +458,7 @@ priv fn fp_bgc_files_cut(cut: u64, want_dirty: bool) -> FpCutRes needs { std.sim
         match fp_open(dir, opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let ran_r: Result<bool, Error> = try {
                     db.put(b"keep", b"0123456789abcdef_keep")?
                     db.put(b"dead", b"0123456789abcdef_dead_0123456789abcdef")?
@@ -508,7 +508,7 @@ priv fn fp_bgc_files_cut(cut: u64, want_dirty: bool) -> FpCutRes needs { std.sim
             match fp_open(dir, opts) {
                 Result.Err { .. } => false
                 Result.Ok { value } => {
-                    let db: KvDb = value
+                    let db: Db = value
                     let ok_r: Result<bool, Error> = try {
                         db.fsck()?
                         let has_keep: bool = db.get(b"keep")? is Option.Some
@@ -557,7 +557,7 @@ test "a blob_gc that fails after the CURRENT rename keeps its new files and move
     assert faults_fired == base.end_ops - base.start_ops
     assert hits > 0u64
 }
-priv fn fp_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn fp_holds(mut db: Db, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(key)? {
         Option.Some { value } => std.bytes.eq(value.view_of(), want)
         Option.None => false
@@ -586,7 +586,7 @@ priv fn fp_flush_blob_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } 
         match fp_open(dir, opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 let v_keep: [u8] = b"0123456789abcdef_keep_0123456789"
                 let v1: [u8] = b"0123456789abcdef_val1_0123456789"
                 let v2: [u8] = b"0123456789abcdef_val2_0123456789"

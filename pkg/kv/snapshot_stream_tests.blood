@@ -1,7 +1,7 @@
 /// Snapshot stream parity, ownership, and early-stop tests.
 namespace kv
 
-priv fn ss_release(mut db: KvDb, move snap: Snapshot) needs { std.r#test.Asserts } {
+priv fn ss_release(mut db: Db, move snap: Snapshot) needs { std.r#test.Asserts } {
     match db.release_snapshot(move snap) {
         .Ok(_) => ()
         .Err(back) => {
@@ -22,7 +22,7 @@ priv fn ss_key(i: u64) -> Vec<u8> {
     owned_vec(key)
 }
 
-priv fn ss_random_writes(mut db: KvDb, mut rng: std.rand.Rng, mut model: Map<u64, Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+priv fn ss_random_writes(mut db: Db, mut rng: std.rand.Rng, mut model: Map<u64, Vec<u8>>) needs { std.sys.Fs } fails { Error } {
     for _ in 0..64 {
         let i = rng.below(49)
         let key = ss_key(i)
@@ -51,7 +51,7 @@ priv fn ss_assert_stats(stats: ScanStats, seen: u64, want: [Entry]) needs { std.
 }
 
 /// Prefix cases supply the equivalent range for scan_at but filter the model independently.
-priv fn ss_check(db: KvDb, snap: Snapshot, model: Map<u64, Vec<u8>>, from: Option<[u8]>, to: Option<[u8]>, prefix: Option<[u8]>) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+priv fn ss_check(db: Db, snap: Snapshot, model: Map<u64, Vec<u8>>, from: Option<[u8]>, to: Option<[u8]>, prefix: Option<[u8]>) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
     let want: Vec<Entry> = []
     for i in 0u64..49 {
         if model.get_view(i) is .Some(value) {
@@ -102,7 +102,7 @@ priv fn ss_check(db: KvDb, snap: Snapshot, model: Map<u64, Vec<u8>>, from: Optio
     }
 }
 
-priv fn ss_check_bounds(db: KvDb, snap: Snapshot, model: Map<u64, Vec<u8>>) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+priv fn ss_check_bounds(db: Db, snap: Snapshot, model: Map<u64, Vec<u8>>) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
     let ff: [u8; 1] = [255u8]
     let aff: [u8; 2] = [97u8, 255u8]
     ss_check(db, snap, model, .None, .None, .None)?
@@ -119,8 +119,8 @@ priv fn ss_check_bounds(db: KvDb, snap: Snapshot, model: Map<u64, Vec<u8>>) need
 
 test "snapshot streams match scan_at and an independent map through flush and compaction" (seed: u64) {
     provide { std.sys.MemFs } {
-        let db = KvDb.open_with("/snapshot_stream_model", Config { auto_compact: false, blob_threshold: 16, block_size: 256 })?
-        defer KvDb.close_quiet(move db)
+        let db = Db.open_with("/snapshot_stream_model", Config { auto_compact: false, blob_threshold: 16, block_size: 256 })?
+        defer Db.close_quiet(move db)
         let rng = std.rand.seeded(seed)
         let model = Map.new<u64, Vec<u8>>()
         ss_random_writes(mut db, mut rng, mut model)?
@@ -157,7 +157,7 @@ test "snapshot streams match scan_at and an independent map through flush and co
     }
 }
 
-priv fn ss_check_rejection(db: KvDb, snap: Snapshot) needs { std.sys.Fs, std.r#test.Asserts } {
+priv fn ss_check_rejection(db: Db, snap: Snapshot) needs { std.sys.Fs, std.r#test.Asserts } {
     let calls: u64 = 0
     let a = try db.scan_at_each(.None, .None, snap, { _, _ => calls += 1 })
     let b = try db.scan_at_each_while(.None, .None, snap, { _, _ => calls += 1; true })
@@ -170,11 +170,11 @@ priv fn ss_check_rejection(db: KvDb, snap: Snapshot) needs { std.sys.Fs, std.r#t
 
 test "all snapshot streams reject a foreign or closed owner's pin without invoking callbacks" {
     provide { std.sys.MemFs } {
-        let owner = KvDb.open("/snapshot_stream_owner")?
-        defer KvDb.close_quiet(move owner)
-        let other = KvDb.open("/snapshot_stream_other")?
-        other.put(b"key", b"target") catch { e => { KvDb.close_quiet(move other); fail e } }
-        owner.put(b"key", b"original") catch { e => { KvDb.close_quiet(move other); fail e } }
+        let owner = Db.open("/snapshot_stream_owner")?
+        defer Db.close_quiet(move owner)
+        let other = Db.open("/snapshot_stream_other")?
+        other.put(b"key", b"target") catch { e => { Db.close_quiet(move other); fail e } }
+        owner.put(b"key", b"original") catch { e => { Db.close_quiet(move other); fail e } }
         let snap = owner.snapshot()
         let err: Option<Error> = try {
             ss_check_rejection(other, snap)
@@ -186,15 +186,15 @@ test "all snapshot streams reject a foreign or closed owner's pin without invoki
             .None
         } catch { e => .Some(e) }
         ss_release(mut owner, move snap)
-        if err is .Some(e) { KvDb.close_quiet(move other); fail e }
+        if err is .Some(e) { Db.close_quiet(move other); fail e }
 
         let stale = other.snapshot()
         let seq = stale.seq()
         let closed = try other.close()
         let checked: Option<Error> = try {
             closed?
-            let reopened = KvDb.open("/snapshot_stream_other")?
-            defer KvDb.close_quiet(move reopened)
+            let reopened = Db.open("/snapshot_stream_other")?
+            defer Db.close_quiet(move reopened)
             assert reopened.stats().next_seq - 1 == seq
             ss_check_rejection(reopened, stale)
             .None
@@ -219,8 +219,8 @@ priv fn ss_assert_early_row(i: u64, key: [u8], value: [u8], expected_value: [u8]
 test "snapshot range and prefix stop at ten of 2400 rows without reading the rest" {
     provide { std.sys.MemFs, SvCountCtrlMem } {
         provide { SvCountFs } {
-            let db = KvDb.open_with("/snapshot_stream_stop", Config { auto_compact: false, blob_threshold: 16, block_size: 256, durability: .Async })?
-            defer KvDb.close_quiet(move db)
+            let db = Db.open_with("/snapshot_stream_stop", Config { auto_compact: false, blob_threshold: 16, block_size: 256, durability: .Async })?
+            defer Db.close_quiet(move db)
             let payload = Vec.filled<u8>(40, 0x5au8)
             // Interleave keys from two flushed tables and the memtable, including in the first ten.
             for shard in 0..3 {

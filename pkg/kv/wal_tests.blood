@@ -1,4 +1,4 @@
-/// WAL tail-scan guards: a crafted tail of forged headers must not turn `KvDb.open` into O(n^2)
+/// WAL tail-scan guards: a crafted tail of forged headers must not turn `Db.open` into O(n^2)
 /// hashing, and a genuinely torn append must still be truncatable.
 namespace kv
 
@@ -207,13 +207,13 @@ test "a trailing lost sector to EOF is torn, while an interior zero sector or an
         flipped_more[1200u64] = flipped_more[1200u64] ^ 0x10u8
         assert (try { let _ = wal_scan_and_check(flipped_more.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
     }
-    // End-to-end KvDb.open on an interior zero sector (with or without a later Async frame) fails
+    // End-to-end Db.open on an interior zero sector (with or without a later Async frame) fails
     // Corrupt and preserves the on-disk WAL bytes untouched instead of truncating.
     provide { std.sys.MemFs } {
         for with_after in 0u64..2u64 {
             let dir: str = "/wt_hole_${with_after}"
             let opts: Config = Config { durability: Durability.Async, auto_compact: false }
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let wp: str = db.active_wal_path()
             let err: Option<Error> = try {
                 db.put(b"a", b"1")?
@@ -226,7 +226,7 @@ test "a trailing lost sector to EOF is torn, while an interior zero sector or an
             let damaged: Vec<u8> = std.sys.Fs.read(wp)?
             for i in (2u64 * WAL_SECTOR)..(3u64 * WAL_SECTOR) { damaged[i] = 0u8 }
             std.sys.Fs.write(wp, damaged)?
-            let refused: bool = match (try KvDb.open_with(dir, opts)) {
+            let refused: bool = match (try Db.open_with(dir, opts)) {
                 Result.Ok { value: d } => { d.close_quiet(); false }
                 Result.Err { error } => error is Error.Corrupt
             }
@@ -388,10 +388,10 @@ test "checksum-valid impossible or inconsistent WAL frame headers fail Corrupt a
         let long_phys: Vec<u8> = wt_phys(long_log.view_of())
         assert (try { let _ = wal_scan_and_check(long_phys.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
     }
-    // 5. KvDb.open on a CRC-valid impossible-length tail fails Corrupt and leaves the WAL file untouched.
+    // 5. Db.open on a CRC-valid impossible-length tail fails Corrupt and leaves the WAL file untouched.
     provide { std.sys.MemFs } {
         let opts: Config = Config { auto_compact: false }
-        let db: KvDb = KvDb.open_with("/wt_imp_hdr", opts)?
+        let db: Db = Db.open_with("/wt_imp_hdr", opts)?
         let wp: str = db.active_wal_path()
         let err: Option<Error> = try { db.put(b"k", b"v")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
         db.close()?
@@ -400,7 +400,7 @@ test "checksum-valid impossible or inconsistent WAL frame headers fail Corrupt a
         let imp: std.bytes.Bytes = wt_crc_header(0u8, 0u8, max_one_op + 4096u64, 2u64, 1u32)
         raw.push_bytes(imp.view_of())
         std.sys.Fs.write(wp, raw)?
-        let refused: bool = match (try KvDb.open_with("/wt_imp_hdr", opts)) {
+        let refused: bool = match (try Db.open_with("/wt_imp_hdr", opts)) {
             Result.Ok { value: d } => { d.close_quiet(); false }
             Result.Err { error } => error is Error.Corrupt
         }
@@ -1115,11 +1115,11 @@ test "streaming WAL replay handles empty, truncated, zero-suffix, and corrupt ta
             assert hs.max_len <= 16u64 && hs.max_cap <= 64u64
         }
 
-        // Torn tail replay + repair_current (leaves file untouched) + KvDb reopen + append using
+        // Torn tail replay + repair_current (leaves file untouched) + Db reopen + append using
         // short-read streaming copy of `.torn-*`.
         let rdir: str = "/wt_reopen"
         let opts: Config = Config { auto_compact: false }
-        let db: KvDb = KvDb.open_with(rdir, opts)?
+        let db: Db = Db.open_with(rdir, opts)?
         let rwp: str = db.active_wal_path()
         let e1: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
         db.close()?
@@ -1142,11 +1142,11 @@ test "streaming WAL replay handles empty, truncated, zero-suffix, and corrupt ta
         }
         let kept_r: Vec<u8> = std.sys.Fs.read("${rwp}.torn-2")?
         assert std.bytes.eq(kept_r.view_of(), torn_part.view_of())
-        let db2: KvDb = KvDb.open_with(rdir, opts)?
+        let db2: Db = Db.open_with(rdir, opts)?
         let e2: Option<Error> = try { db2.put(b"b", b"2")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
         db2.close()?
         if e2 is .Some(e) { fail e }
-        let db3: KvDb = KvDb.open_with(rdir, opts)?
+        let db3: Db = Db.open_with(rdir, opts)?
         let has_both_r: Result<bool, Error> = try { Result.Ok { value: db3.contains(b"a")? && db3.contains(b"b")? } } catch { e => Result.Err { error: e } }
         db3.close()?
         assert has_both_r is Result.Ok { value: true }

@@ -25,7 +25,7 @@ priv const WAL_ASYNC_BUF_CAP: u64 = 65_536u64
 /// isolated oversized write does not pin its allocation indefinitely.
 priv const WAL_SCRATCH_RETAIN_CAP: u64 = 1_048_576u64
 
-/// One encoded WAL transaction batch; multiple batches coalesce in `KvDb.write_group`. An
+/// One encoded WAL transaction batch; multiple batches coalesce in `Db.write_group`. An
 /// operation the batch cannot hold (a value over `MAX_VAL_LEN`, a key over `MAX_KEY_LEN`, the
 /// `0xffff_ffff`th operation) is not encoded: the first such fault is kept in `fault`, later
 /// operations are dropped, and every write of the batch fails with it.
@@ -439,8 +439,8 @@ priv fn wal_open_pinned_inner(
 /// outside `kv.internal.WAL_SEG_HEADER_LEN..=std.sys.MAX_FILE_LEN`, the file does not have one
 /// known hard link, or the opened descriptor's `stat_fd` length differs from `initial_len`
 /// (validates length only, not header contents).
-/// Segments are created by `KvDb.open` or by durably writing the bytes returned by `wal_encode_seg_header`; callers must hold an external
-/// single-writer lock (such as `KvDb`'s `LOCK`) because positional writes do not use `O_APPEND`.
+/// Segments are created by `Db.open` or by durably writing the bytes returned by `wal_encode_seg_header`; callers must hold an external
+/// single-writer lock (such as `Db`'s `LOCK`) because positional writes do not use `O_APPEND`.
 pub fn kv.internal.wal_open_pinned(
     path: str, wal_id: u32, checksum: ChecksumKind, initial_len: u64,
     expected_id: Option<std.sys.FileId>,

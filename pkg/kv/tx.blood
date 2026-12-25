@@ -1,17 +1,17 @@
 /// Linear `WriteTx` with zero-copy linear-probing read-your-writes offset overlay.
-/// Must exit through `commit(move tx)` or `rollback(move tx)` so `KvDb` can never leak.
+/// Must exit through `commit(move tx)` or `rollback(move tx)` so `Db` can never leak.
 namespace kv
 
 pub enum TxOutcome {
-    Committed { db: KvDb },
-    RolledBack { db: KvDb, fault: Error },
-    Failed { db: KvDb, fault: Error },
+    Committed { db: Db },
+    RolledBack { db: Db, fault: Error },
+    Failed { db: Db, fault: Error },
 }
 
-/// Compile-time linear write transaction: owns linear `KvDb`, so dropping without `commit` or
+/// Compile-time linear write transaction: owns linear `Db`, so dropping without `commit` or
 /// `rollback` is rejected at compile time.
 pub struct WriteTx {
-    priv db: KvDb,
+    priv db: Db,
     priv batch: WriteBatch,
     priv index: Vec<u64>,
     priv index_used: u64,
@@ -58,12 +58,12 @@ priv fn overlay_set(mut index: Vec<u64>, mut used: u64, body: [u8], key: [u8], o
     index[slot] = op_at + 1u64
 }
 
-pub fn WriteTx.new(move db: KvDb) -> WriteTx {
+pub fn WriteTx.new(move db: Db) -> WriteTx {
     WriteTx { db, batch: WriteBatch.new(), index: Vec.new<u64>(), index_used: 0u64 }
 }
 
 /// Starts a linear write transaction owning `db` until `commit` or `rollback`.
-pub fn KvDb.begin(move db: KvDb) -> WriteTx { WriteTx.new(move db) }
+pub fn Db.begin(move db: Db) -> WriteTx { WriteTx.new(move db) }
 
 /// Number of staged operations in `tx`.
 pub fn WriteTx.op_count(tx: WriteTx) -> u32 { tx.batch.len() }
@@ -113,7 +113,7 @@ pub fn WriteTx.delete(mut tx: WriteTx, key: [u8]) fails { Error } {
 }
 
 /// Discards all staged writes and returns `db` untouched.
-pub fn WriteTx.rollback(move tx: WriteTx) -> KvDb {
+pub fn WriteTx.rollback(move tx: WriteTx) -> Db {
     match tx { WriteTx { db, .. } => db }
 }
 
@@ -123,7 +123,7 @@ pub fn WriteTx.rollback(move tx: WriteTx) -> KvDb {
 pub fn WriteTx.commit(move tx: WriteTx) -> TxOutcome needs { std.sys.Fs } {
     match tx {
         WriteTx { db, batch, .. } => {
-            let store: KvDb = db
+            let store: Db = db
             let res: Option<Error> = try {
                 store.write_batch(batch)?
                 Option<Error>.None
@@ -137,7 +137,7 @@ pub fn WriteTx.commit(move tx: WriteTx) -> TxOutcome needs { std.sys.Fs } {
 }
 
 /// Runs `body` inside a linear `WriteTx`, committing on `Ok` or rolling back on `Err`.
-pub fn KvDb.write_tx(move db: KvDb, body: (mut WriteTx) -> Result<(), Error>) -> TxOutcome needs { std.sys.Fs } {
+pub fn Db.write_tx(move db: Db, body: (mut WriteTx) -> Result<(), Error>) -> TxOutcome needs { std.sys.Fs } {
     let tx: WriteTx = WriteTx.new(move db)
     match body(mut tx) {
         .Ok(_) => tx.commit()
@@ -146,14 +146,14 @@ pub fn KvDb.write_tx(move db: KvDb, body: (mut WriteTx) -> Result<(), Error>) ->
 }
 
 /// Runs `body` on a fresh `WriteTx` and commits it on `Ok`, handing `db` back to the caller: `db` is
-/// borrowed, so a caller keeps owning it and can `defer KvDb.close_quiet(move db)`. `body` reports
+/// borrowed, so a caller keeps owning it and can `defer Db.close_quiet(move db)`. `body` reports
 /// its work as a `std.Result<(), Error>` because a linear `WriteTx` cannot be observed failing,
 /// and a value returned from the callback would borrow the transaction it must then commit;
 /// a body error rolls back, and a commit error hands back the poisoned `db` (failing with
 /// `Error.Io` on confirmed rollback or `Error.CommitUnknown` when rollback truncation or its
 /// `Stable` sync failed). Either way `db` is restored before this function fails, so the caller's
 /// own cleanup always has a database.
-pub fn KvDb.with_tx(mut db: KvDb, body: |mut WriteTx| -> Result<(), Error>) -> () needs { std.sys.Fs } fails { Error } {
+pub fn Db.with_tx(mut db: Db, body: |mut WriteTx| -> Result<(), Error>) -> () needs { std.sys.Fs } fails { Error } {
     let tx: WriteTx = WriteTx.new(move db)
     let ran: Result<(), Error> = body(mut tx)
     match ran {

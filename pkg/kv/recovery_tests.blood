@@ -3,12 +3,12 @@
 /// reported and kept beside the log instead of vanishing.
 namespace kv
 
-priv fn rt_open(dir: str, opts: Config) -> std.Result<KvDb, Error> needs { std.sys.Fs } {
-    try { std.Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-    catch { e => std.Result<KvDb, Error>.Err { error: e } }
+priv fn rt_open(dir: str, opts: Config) -> std.Result<Db, Error> needs { std.sys.Fs } {
+    try { std.Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? } }
+    catch { e => std.Result<Db, Error>.Err { error: e } }
 }
 
-priv fn rt_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn rt_holds(mut db: Db, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(key)? {
         Option.Some { value } => std.bytes.eq(value.view_of(), want)
         Option.None => false
@@ -132,7 +132,7 @@ test "a WAL append whose write or sync fails never reappears after reopen" {
 test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged last frame is refused untouched" {
     provide { std.sys.MemFs } {
         let opts: Config = Config { verify_on_open: VerifyMode.Full, auto_compact: false }
-        let db: KvDb = KvDb.open_with("/torn", opts)?
+        let db: Db = Db.open_with("/torn", opts)?
         let wp: str = db.active_wal_path()
         let wrote: Option<Error> = try {
             db.put(b"a", b"1")?
@@ -153,7 +153,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
         torn.push_bytes(next.view_range(0u64, 20u64))
         std.sys.Fs.write(wp, torn)?
 
-        let re: KvDb = KvDb.open_with("/torn", opts)?
+        let re: Db = Db.open_with("/torn", opts)?
         let seen: Option<Error> = try {
             assert re.stats().wal_torn_bytes == 20u64
             assert rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? && !re.contains(b"c")?
@@ -167,7 +167,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
         re.close()?
         if seen is Option.Some { value: e } { fail e }
 
-        let again: KvDb = KvDb.open_with("/torn", opts)?
+        let again: Db = Db.open_with("/torn", opts)?
         let clean: bool = try { again.stats().wal_torn_bytes == 0u64 && rt_holds(mut again, b"c", b"3")? } catch { e => { let _: Error = e; false } }
         again.close()?
         assert clean
@@ -190,7 +190,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
 test "repair_current re-points a lost or damaged CURRENT at the newest manifest whose files all verify" {
     provide { std.sys.MemFs } {
         let opts: Config = Config { verify_on_open: VerifyMode.Full, auto_compact: false }
-        let db: KvDb = KvDb.open_with("/rep", opts)?
+        let db: Db = Db.open_with("/rep", opts)?
         let mp: str = db.active_manifest_path()
         let wrote: Option<Error> = try {
             db.put(b"a", b"1")?
@@ -214,7 +214,7 @@ test "repair_current re-points a lost or damaged CURRENT at the newest manifest 
             assert refused
             let id: u32 = repair_current("/rep")?
             assert manifest_file_path("/rep", id) == live
-            let re: KvDb = KvDb.open_with("/rep", opts)?
+            let re: Db = Db.open_with("/rep", opts)?
             let ok: bool = try { rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? } catch { e => { let _: Error = e; false } }
             re.close()?
             assert ok
@@ -234,7 +234,7 @@ test "point put and delete emit the same WAL as single-op batches under both che
     provide { std.sys.MemFs } {
         for i: u64 in 0u64..2u64 {
             let opts = Config { checksum: if i == 0u64 { ChecksumKind.Xxh64 } else { ChecksumKind.Blake3 } }
-            let direct = KvDb.open_with("/direct${i}", opts)?
+            let direct = Db.open_with("/direct${i}", opts)?
             let wp = direct.active_wal_path()
             let fault: Option<Error> = try {
                 direct.put(b"", b"empty")?
@@ -245,7 +245,7 @@ test "point put and delete emit the same WAL as single-op batches under both che
             direct.close()?
             if fault is Option.Some { value: e } { fail e }
             let batch = WriteBatch.new()
-            let grouped = KvDb.open_with("/grouped${i}", opts)?
+            let grouped = Db.open_with("/grouped${i}", opts)?
             let wq = grouped.active_wal_path()
             let err: Option<Error> = try {
                 batch.put(b"", b"empty")
@@ -270,7 +270,7 @@ test "point put and delete emit the same WAL as single-op batches under both che
 test "disjoint increasing flushes promote intact but overlapping versions still merge" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let opts = Config { auto_compact: false, l0_trigger: 2u32, verify_on_open: VerifyMode.Full }
-        let db = KvDb.open_with("/promote", opts)?
+        let db = Db.open_with("/promote", opts)?
         let fault: Option<Error> = try {
             db.put(b"a", b"old")?
             db.flush()?
@@ -292,7 +292,7 @@ test "disjoint increasing flushes promote intact but overlapping versions still 
         } catch { e => Option<Error>.Some { value: e } }
         db.close()?
         if fault is Option.Some { value: e } { fail e }
-        let reopened = KvDb.open_with("/promote", opts)?
+        let reopened = Db.open_with("/promote", opts)?
         let check: Option<Error> = try {
             assert rt_holds(mut reopened, b"a", b"new")? && !reopened.contains(b"b")?
             Option<Error>.None
@@ -322,7 +322,7 @@ priv fn rt_flip_in_place(path: str, at: u64, mask: u8) needs { std.sys.Fs } fail
 test "promotion refuses a damaged source before changing the manifest" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir = "/bad_promotion"
-        let db = KvDb.open_with(dir, Config { auto_compact: false, l0_trigger: 1u32 })?
+        let db = Db.open_with(dir, Config { auto_compact: false, l0_trigger: 1u32 })?
         let fault: Option<Error> = try {
             db.put(b"x", b"good")?
             db.flush()?
@@ -346,7 +346,7 @@ test "promotion stays on its open inode across SimOp.Write replacement while reo
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir = "/swap_promotion"
         let opts = Config { auto_compact: false, l0_trigger: 1u32, verify_on_open: VerifyMode.Full }
-        let db = KvDb.open_with(dir, opts)?
+        let db = Db.open_with(dir, opts)?
         let fault: Option<Error> = try {
             db.put(b"x", b"good")?
             db.flush()?
@@ -588,7 +588,7 @@ test "failed WAL append rollback reports CommitUnknown while confirmed rollback 
     // 4. Rollback truncate fails after write error: CommitUnknown, handle poisoned.
     let (e_wr, p_wr, n_wr, r_wr) = provide { RtFaultDisk } { rt_rollback_case(18u64) }
     assert e_wr is Option.Some { value: Error.CommitUnknown } && p_wr && n_wr is Option.Some { value: Error.Poisoned } && r_wr
-    // 5. WriteTx.commit and KvDb.with_tx propagate CommitUnknown and poison the handle.
+    // 5. WriteTx.commit and Db.with_tx propagate CommitUnknown and poison the handle.
     let opts: Config = Config { durability: Durability.Stable, verify_on_open: VerifyMode.Full, auto_compact: false }
     let tx_unknown: bool = false
     provide { RtFaultDisk } {
@@ -632,7 +632,7 @@ test "failed WAL append rollback reports CommitUnknown while confirmed rollback 
     assert with_tx_unknown
 }
 
-test "KvDb.close propagates WAL close errors after releasing tables, blobs, and LOCK" {
+test "Db.close propagates WAL close errors after releasing tables, blobs, and LOCK" {
     let close_err: Option<Error> = Option<Error>.None
     let opened: u64 = 0u64
     let balanced: bool = false
@@ -934,7 +934,7 @@ priv layer RtFsLog: std.sys.Fs needs { std.sys.Fs, RtFsLogCtrl } {
 
 priv fn rt_seed_repair_dir(dir: str) -> str needs { std.sys.Fs } fails { Error } {
     let opts: Config = Config { verify_on_open: VerifyMode.Full, auto_compact: false }
-    let db: KvDb = KvDb.open_with(dir, opts)?
+    let db: Db = Db.open_with(dir, opts)?
     let wrote: Option<Error> = try {
         db.put(b"a", b"1")?
         db.flush()?
@@ -952,7 +952,7 @@ test "durable dir creation syncs each created parent and leaf in strict order" {
         std.sys.Fs.create_dir("/root")?
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
-            let db: KvDb = KvDb.open("/root/a/b/db")?
+            let db: Db = Db.open("/root/a/b/db")?
             db.close()?
             assert RtFsLogCtrl.at_eq(0u64, "mkdir:/root/a")
             assert RtFsLogCtrl.at_eq(1u64, "sync_dir:/root")
@@ -965,7 +965,7 @@ test "durable dir creation syncs each created parent and leaf in strict order" {
 
             // Reopening an existing database with CURRENT does no extra mkdir or parent sync.
             RtFsLogCtrl.reset()
-            let db2: KvDb = KvDb.open("/root/a/b/db")?
+            let db2: Db = Db.open("/root/a/b/db")?
             db2.close()?
             assert RtFsLogCtrl.find_event("sync_dir:/root/a/b", 0u64) is Option.None
             assert RtFsLogCtrl.find_event("mkdir:/root/a/b/db", 0u64) is Option.None
@@ -974,7 +974,7 @@ test "durable dir creation syncs each created parent and leaf in strict order" {
             // parent once before publishing the initial CURRENT.
             std.sys.Fs.create_dir("/root/a/b/pre")?
             RtFsLogCtrl.reset()
-            let pre: KvDb = KvDb.open("/root/a/b/pre")?
+            let pre: Db = Db.open("/root/a/b/pre")?
             pre.close()?
             let ps: u64 = match RtFsLogCtrl.find_event("sync_dir:/root/a/b", 0u64) {
                 Option.Some { value } => value
@@ -1056,7 +1056,7 @@ test "repair_current publishes and syncs CURRENT before quarantining rejected ma
         assert !std.sys.Fs.exists(bad_m)? && std.sys.Fs.exists("${bad_m}.bad")?
         let q_bytes: Vec<u8> = std.sys.Fs.read("${bad_m}.bad")?
         assert std.bytes.eq(q_bytes.view_of(), b"bad-v1")
-        let re: KvDb = KvDb.open(dir)?
+        let re: Db = Db.open(dir)?
         let ok: bool = try { rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? } catch { e => { let _: Error = e; false } }
         re.close()?
         assert ok
@@ -1149,7 +1149,7 @@ test "repair_current quarantines repeated rejected manifests to non-colliding ba
         assert std.bytes.eq(b1.view_of(), b"second-bad")
         assert std.bytes.eq(b2.view_of(), b"third-bad")
 
-        let re: KvDb = KvDb.open(dir)?
+        let re: Db = Db.open(dir)?
         let ok: bool = try { rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? } catch { e => { let _: Error = e; false } }
         re.close()?
         assert ok
@@ -1310,7 +1310,7 @@ priv fn rt_stable_tail_close_case(
     (put_err, close_err, balanced, base_ok, cand_seen, torn)
 }
 
-test "KvDb.close repairs and syncs an untruncated rejected WAL tail after a failed Stable write" {
+test "Db.close repairs and syncs an untruncated rejected WAL tail after a failed Stable write" {
     // 1. Sync + rollback truncate fail; fault clears before close -> repaired, synced, absent after crash.
     let (p1, c1, b1, ok1, seen1, t1) = provide { RtFaultDisk } { rt_stable_tail_close_case(3u64, 0u64) }
     assert p1 is Option.Some { value: Error.CommitUnknown } && c1 is Option.None && b1 && ok1 && !seen1 && t1 == 0u64
@@ -1499,7 +1499,7 @@ priv fn rt_max_artifact_id(dir: str) -> u32 needs { std.sys.Fs } fails { Error }
     max_id
 }
 
-priv fn rt_db_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn rt_db_holds(mut db: Db, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(key)? {
         Option.Some { value } => std.bytes.eq(value.view_of(), want)
         Option.None => false
@@ -1507,7 +1507,7 @@ priv fn rt_db_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys
 }
 
 priv fn rt_reopen_holds(dir: str, opts: Config, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
-    let db: KvDb = KvDb.open_with(dir, opts)?
+    let db: Db = Db.open_with(dir, opts)?
     let ok: bool = false
     let err: Option<Error> = try {
         db.fsck()?
@@ -1519,7 +1519,7 @@ priv fn rt_reopen_holds(dir: str, opts: Config, key: [u8], want: [u8]) -> bool n
     ok
 }
 
-priv fn rt_close_or_fail(move db: KvDb, err: Option<Error>, ignore_close: bool) needs { std.sys.Fs } fails { Error } {
+priv fn rt_close_or_fail(move db: Db, err: Option<Error>, ignore_close: bool) needs { std.sys.Fs } fails { Error } {
     if ignore_close {
         let _ = (try db.close()).ok()
     } else {
@@ -1546,7 +1546,7 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
         assert dirty1 && std.sys.Fs.exists(current_file_path(d1))?
             && std.sys.Fs.exists(manifest_file_path(d1, st1.version_id))?
             && current_still_names(d1, st1.version_id)
-        let db1: KvDb = KvDb.open_with(d1, opts)?
+        let db1: Db = Db.open_with(d1, opts)?
         let e1: Option<Error> = try { db1.put(b"k", b"v")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
         rt_close_or_fail(move db1, e1, false)?
         assert rt_reopen_holds(d1, opts, b"k", b"v")?
@@ -1565,7 +1565,7 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
         }
         assert dirty2 && !std.sys.Fs.exists(current_file_path(d2))?
             && std.sys.Fs.exists(manifest_file_path(d2, st2.version_id))?
-        let db2: KvDb = KvDb.open_with(d2, opts)?
+        let db2: Db = Db.open_with(d2, opts)?
         db2.close()?
 
         // 3. Bootstrap (old_id == 0): pre-effect rename EIO with confirmed-absent CURRENT cleans up.
@@ -1612,7 +1612,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
         // 1. Flush: pre-effect rename EIO with unchanged CURRENT stays clean and retries;
         //    post-effect rename EIO poisons, marks ambiguous, bumps next_file_id, and preserves WAL/SST/blob.
         let df: str = "/ren_flush"
-        let dbf: KvDb = KvDb.open_with(df, blob_opts)?
+        let dbf: Db = Db.open_with(df, blob_opts)?
         let ok_f: bool = false
         let ef: Option<Error> = try {
             dbf.put(b"bk", v_blob)?
@@ -1637,7 +1637,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
 
         // 2. compact_step (overlapping L0 merge): post-effect rename EIO preserves the new L1 SST and bumps next_file_id.
         let dc: str = "/ren_compact_step"
-        let dbc: KvDb = KvDb.open_with(dc, blob_opts)?
+        let dbc: Db = Db.open_with(dc, blob_opts)?
         let ok_c: bool = false
         let ec: Option<Error> = try {
             dbc.put(b"a", b"v1")?
@@ -1666,7 +1666,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
 
         // 3. compact_to_level (run_compact_all_tracked): post-effect rename EIO preserves the merged SST.
         let da: str = "/ren_compact_all"
-        let dba: KvDb = KvDb.open_with(da, blob_opts)?
+        let dba: Db = Db.open_with(da, blob_opts)?
         let ok_a: bool = false
         let ea: Option<Error> = try {
             dba.put(b"k1", b"one")?
@@ -1691,7 +1691,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
 
         // 4. blob_gc: post-effect rename EIO preserves rewritten blob and SST and bumps next_file_id.
         let dg: str = "/ren_blob_gc"
-        let dbg: KvDb = KvDb.open_with(dg, blob_opts)?
+        let dbg: Db = Db.open_with(dg, blob_opts)?
         let ok_g: bool = false
         let eg: Option<Error> = try {
             dbg.put(b"keep", v_blob)?
@@ -1713,7 +1713,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
         } catch { e => Option<Error>.Some { value: e } }
         rt_close_or_fail(move dbg, eg, true)?
         assert ok_g
-        let reg: KvDb = KvDb.open_with(dg, blob_opts)?
+        let reg: Db = Db.open_with(dg, blob_opts)?
         let ok_reg: bool = false
         let ereg: Option<Error> = try {
             reg.fsck()?
@@ -1727,7 +1727,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
         //    marks current_ambiguous without poisoning, preserves the compacted SST, and bumps next_file_id.
         let dac: str = "/ren_auto_compact"
         let ac_opts: Config = Config { l0_trigger: 2u32, verify_on_open: VerifyMode.Full, auto_compact: true }
-        let dbac: KvDb = KvDb.open_with(dac, ac_opts)?
+        let dbac: Db = Db.open_with(dac, ac_opts)?
         let ok_ac: bool = false
         let eac: Option<Error> = try {
             dbac.put(b"x", b"1")?
@@ -1831,9 +1831,9 @@ priv layer RtCapDisk(): std.sim.Disk, RtCapCtrl needs { std.sim.Disk } {
     }
 }
 
-test "empty WriteTx.commit succeeds on healthy KvDb and fails Poisoned when poisoned" {
+test "empty WriteTx.commit succeeds on healthy Db and fails Poisoned when poisoned" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db: KvDb = KvDb.open("/empty_tx_poison")?
+        let db: Db = Db.open("/empty_tx_poison")?
         let healthy_ok: bool = false
         let poisoned_commit: bool = false
         let poisoned_write_tx: bool = false
@@ -1904,7 +1904,7 @@ test "fs_read_regular_id_opt enforces max_bytes on initial stat, growth, CURRENT
 
         // Oversized MANIFEST (past MAX_MANIFEST_BYTES) and WAL (past std.sys.MAX_FILE_LEN) are rejected before read_at.
         let dbdir: str = "/cap_db"
-        let db: KvDb = KvDb.open(dbdir)?
+        let db: Db = Db.open(dbdir)?
         db.close()?
         let st_opt: Option<ManifestState> = manifest_load(dbdir)?
         let .Some(st) = st_opt else { fail Error.Corrupt }

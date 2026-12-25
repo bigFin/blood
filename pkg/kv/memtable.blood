@@ -29,7 +29,6 @@ pub struct MemTable {
     priv total_entries: u64,
 }
 
-@derive(Copy)
 pub struct MemIter {
     priv leaf: [u64; 4],
     priv pos: [u64; 4],

@@ -86,6 +86,7 @@ priv const MIN_SCHEMA_NODES: u64 = 64u64
 priv const MAX_SCHEMA_PREALLOC: u64 = 4_096u64
 priv const SCHEMA_STR_BUDGET_FACTOR: u64 = 4u64
 
+@derive(Copy)
 priv struct SchemaBudget {
     nodes: u64
     str_bytes: u64

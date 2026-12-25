@@ -1,4 +1,4 @@
-/// Seed-driven random state-machine differential fuzz oracle for `KvDb` (the
+/// Seed-driven random state-machine differential fuzz oracle for `Db` (the
 /// phase-scripted oracle lives in `model_tests.blood`). Every step draws one operation from
 /// a `std.Tape` driven by `verify.property` and applies it to both the engine on `std.sim.SimFs` and a sorted
 /// in-memory reference map, then asserts they agree. Small memtables, small tables and
@@ -12,7 +12,7 @@
 /// resurrected delete, or a state off the history. At most three MVCC snapshots stay pinned, and
 /// a crash drops them, since snapshots are not durable.
 ///
-/// The stream runs in epochs: an epoch owns one `KvDb`, and a graceful reopen or a power loss
+/// The stream runs in epochs: an epoch owns one `Db`, and a graceful reopen or a power loss
 /// ends it, so the handle is consumed on every exit path. Snapshots do not cross an epoch.
 namespace kv
 
@@ -27,7 +27,6 @@ priv struct FzRow { priv key: Vec<u8>, priv val: Vec<u8> }
 /// value hides inside a `Vec`.
 priv struct FzPin { priv pin: SnapshotPin, priv rows: Vec<FzRow> }
 
-@derive(Copy)
 priv struct FzCount {
     priv seeds: u64,
     priv steps: u64,
@@ -273,7 +272,7 @@ priv fn fz_point_eq(want: [FzRow], key: [u8], got: Option<Vec<u8>>) -> bool {
     }
 }
 
-priv fn fz_check_points(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_points(mut db: Db, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
     for i in 0u64..keys.len() {
         let k: [u8] = keys[i].view_of()
         if !fz_point_eq(want, k, db.get(k)?) { return 1u64 }
@@ -282,19 +281,19 @@ priv fn fz_check_points(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 nee
     0u64
 }
 
-priv fn fz_check_scan(mut db: KvDb, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_scan(mut db: Db, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
     let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
     let got: Vec<Entry> = db.scan(from, to)?
     if fz_entries_match_scan(got.view_of(), want, lo, hi) { 0u64 } else { 3u64 }
 }
 
-priv fn fz_check_prefix(mut db: KvDb, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_prefix(mut db: Db, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     let got: Vec<Entry> = db.scan_prefix(prefix)?
     if fz_entries_match_prefix(got.view_of(), want, prefix) { 0u64 } else { 4u64 }
 }
 
-priv fn fz_check_scan_each(mut db: KvDb, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_scan_each(mut db: Db, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     let seen: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let summed: u64 = 0u64
     let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
@@ -317,7 +316,7 @@ priv fn fz_check_scan_each(mut db: KvDb, want: [FzRow], lo: [u8], hi: [u8]) -> u
     if at == seen.len() { 0u64 } else { 9u64 }
 }
 
-priv fn fz_check_prefix_each(mut db: KvDb, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_prefix_each(mut db: Db, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     let seen: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let summed: u64 = 0u64
     let sc: ScanStats = db.scan_prefix_each(prefix, |k: [u8], v: [u8]| {
@@ -338,7 +337,7 @@ priv fn fz_check_prefix_each(mut db: KvDb, want: [FzRow], prefix: [u8]) -> u64 n
     if at == seen.len() { 0u64 } else { 14u64 }
 }
 
-priv fn fz_check_all(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_all(mut db: Db, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
     if db.count()? != want.len { return 15u64 }
     let tag: u64 = fz_check_points(mut db, want, keys)?
     if tag != 0u64 { return tag }
@@ -357,7 +356,7 @@ priv fn fz_check_all(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 needs 
 }
 
 /// Checks every key at `snap` plus the whole range through the MVCC read path.
-priv fn fz_check_pin(mut db: KvDb, want: [FzRow], keys: [Vec<u8>], snap: Snapshot) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_check_pin(mut db: Db, want: [FzRow], keys: [Vec<u8>], snap: Snapshot) -> u64 needs { std.sys.Fs } fails { Error } {
     for i in 0u64..keys.len() {
         let k: [u8] = keys[i].view_of()
         if !fz_point_eq(want, k, db.get_at(k, snap)?) { return 16u64 }
@@ -421,7 +420,7 @@ priv fn fz_match_history(got: [Entry], history: [Vec<FzRow>]) -> Option<u64> {
     Option<u64>.None
 }
 
-priv fn fz_release_snap(mut db: KvDb, move snap: Snapshot) {
+priv fn fz_release_snap(mut db: Db, move snap: Snapshot) {
     match db.release_snapshot(move snap) {
         Result.Ok { .. } => ()
         Result.Err { error: back } => {
@@ -431,7 +430,7 @@ priv fn fz_release_snap(mut db: KvDb, move snap: Snapshot) {
     }
 }
 
-priv fn fz_release_pins(mut db: KvDb, mut pins: Vec<FzPin>) {
+priv fn fz_release_pins(mut db: Db, mut pins: Vec<FzPin>) {
     while pins.len() > 0u64 {
         match (try pins.pop()) {
             Result.Ok { value: p } => {
@@ -443,7 +442,7 @@ priv fn fz_release_pins(mut db: KvDb, mut pins: Vec<FzPin>) {
     }
 }
 
-priv fn fz_release_one(mut db: KvDb, mut pins: Vec<FzPin>, at: u64) {
+priv fn fz_release_one(mut db: Db, mut pins: Vec<FzPin>, at: u64) {
     match (try pins.remove(at)) {
         Result.Ok { value: p } => {
             let snap: Snapshot = snapshot_repin(p.pin, db)
@@ -455,7 +454,7 @@ priv fn fz_release_one(mut db: KvDb, mut pins: Vec<FzPin>, at: u64) {
 
 /// Proves the model against a freshly opened database, then adopts whichever acknowledged state a
 /// power loss legitimately left. `Fresh` is the first open of a seed.
-priv fn fz_verify_open(mut state: FzState, mut db: KvDb, start: FzStart) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fz_verify_open(mut state: FzState, mut db: Db, start: FzStart) -> u64 needs { std.sys.Fs } fails { Error } {
     match start {
         FzStart.Fresh => 0u64
         FzStart.Clean => {
@@ -490,8 +489,8 @@ priv fn fz_verify_open(mut state: FzState, mut db: KvDb, start: FzStart) -> u64 
 priv fn fz_epoch(mut state: FzState, mut t: std.Tape, dir: str, db_options: Config, start: FzStart) -> FzEnd needs { std.sys.Fs, std.sim.Disk } {
     let n_keys: u64 = state.keys.len()
     if n_keys == 0u64 { return FzEnd.Mismatch { tag: 33u64 } }
-    let opened: Result<KvDb, Error> = try { Result.Ok { value: KvDb.open_with(dir, db_options)? } } catch { e => Result.Err { error: e } }
-    let db: KvDb = match opened {
+    let opened: Result<Db, Error> = try { Result.Ok { value: Db.open_with(dir, db_options)? } } catch { e => Result.Err { error: e } }
+    let db: Db = match opened {
         Result.Ok { value } => value
         Result.Err { error } => return FzEnd.Fault { fault: error }
     }
@@ -503,13 +502,13 @@ priv fn fz_epoch(mut state: FzState, mut t: std.Tape, dir: str, db_options: Conf
     } catch { e => Option<Error>.Some { value: e } }
     match opened_fault {
         Option.Some(err) => {
-            KvDb.close_quiet(move db)
+            Db.close_quiet(move db)
             return FzEnd.Fault { fault: err }
         }
         Option.None => ()
     }
     if mismatch != 0u64 {
-        KvDb.close_quiet(move db)
+        Db.close_quiet(move db)
         return FzEnd.Mismatch { tag: mismatch }
     }
 
@@ -663,25 +662,25 @@ priv fn fz_epoch(mut state: FzState, mut t: std.Tape, dir: str, db_options: Conf
 
     match faulted {
         Option.Some(err) => {
-            KvDb.close_quiet(move db)
+            Db.close_quiet(move db)
             FzEnd.Fault { fault: err }
         }
         Option.None => {
             fz_release_pins(mut db, mut state.pins)
             state.pins = Vec.new<FzPin>()
             if mismatch != 0u64 {
-                KvDb.close_quiet(move db)
+                Db.close_quiet(move db)
                 FzEnd.Mismatch { tag: mismatch }
             } else if crashed {
-                KvDb.close_quiet(move db)
+                Db.close_quiet(move db)
                 FzEnd.Crashed
             } else if graceful {
-                match (try KvDb.close(move db)) {
+                match (try Db.close(move db)) {
                     Result.Ok { .. } => FzEnd.Reopened
                     Result.Err { error } => FzEnd.Fault { fault: error }
                 }
             } else {
-                match (try KvDb.close(move db)) {
+                match (try Db.close(move db)) {
                     Result.Ok { .. } => FzEnd.Done
                     Result.Err { error } => FzEnd.Fault { fault: error }
                 }

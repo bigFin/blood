@@ -12,7 +12,7 @@ priv fn mt_bytes(src: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn mt_release_ok(mut db: KvDb, move snap: Snapshot) -> bool {
+priv fn mt_release_ok(mut db: Db, move snap: Snapshot) -> bool {
     match db.release_snapshot(move snap) {
         Result.Ok { .. } => true
         Result.Err { error: back } => {
@@ -185,7 +185,7 @@ priv fn mt_point_eq(want: Vec<MtRow>, key: [u8], got: Option<Vec<u8>>) -> bool {
     }
 }
 
-priv fn mt_matches_points(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_points(mut db: Db, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     for i in 0u64..keys.len() {
         let k: [u8] = keys[i].view_of()
         if !mt_point_eq(want, k, db.get(k)?) {
@@ -204,7 +204,7 @@ priv fn mt_matches_points(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mu
     true
 }
 
-priv fn mt_matches_scan(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_scan(mut db: Db, want: Vec<MtRow>, lo: [u8], hi: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
     let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
     let got: Vec<Entry> = db.scan(from, to)?
@@ -217,7 +217,7 @@ priv fn mt_matches_scan(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], mut 
     true
 }
 
-priv fn mt_matches_prefix(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_prefix(mut db: Db, want: Vec<MtRow>, prefix: [u8], mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let got: Vec<Entry> = db.scan_prefix(prefix)?
     if !mt_entries_eq(got, mt_rows_with_prefix(want, prefix)) {
         t.show("phase", phase)
@@ -228,7 +228,7 @@ priv fn mt_matches_prefix(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], mut t: s
     true
 }
 
-priv fn mt_matches_ranges(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_ranges(mut db: Db, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     mt_matches_scan(mut db, want, b"", b"", mut t, phase, 0u64)?
         && mt_matches_scan(mut db, want, b"", b"\xff", mut t, phase, 1u64)?
         && mt_matches_scan(mut db, want, b"\x00", b"", mut t, phase, 2u64)?
@@ -241,7 +241,7 @@ priv fn mt_matches_ranges(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, phase
         && mt_matches_scan(mut db, want, b"\xff\x00", b"", mut t, phase, 9u64)?
 }
 
-priv fn mt_matches_prefixes(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_prefixes(mut db: Db, want: Vec<MtRow>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     mt_matches_prefix(mut db, want, b"", mut t, phase, 0u64)?
         && mt_matches_prefix(mut db, want, b"\x00", mut t, phase, 1u64)?
         && mt_matches_prefix(mut db, want, b"\x7f", mut t, phase, 2u64)?
@@ -253,7 +253,7 @@ priv fn mt_matches_prefixes(mut db: KvDb, want: Vec<MtRow>, mut t: std.Tape, pha
         && mt_matches_prefix(mut db, want, b"b", mut t, phase, 8u64)?
 }
 
-priv fn mt_matches_all(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_all(mut db: Db, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     let got_len: u64 = db.count()?
     if got_len != want.len() {
         t.show("phase", phase)
@@ -267,7 +267,7 @@ priv fn mt_matches_all(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t
         && mt_matches_prefixes(mut db, want, mut t, phase)?
 }
 
-priv fn mt_matches_points_at(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_points_at(mut db: Db, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     for i in 0u64..keys.len() {
         let k: [u8] = keys[i].view_of()
         if !mt_point_eq(want, k, db.get_at(k, snap)?) {
@@ -281,7 +281,7 @@ priv fn mt_matches_points_at(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>,
     true
 }
 
-priv fn mt_matches_scan_at(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_scan_at(mut db: Db, want: Vec<MtRow>, lo: [u8], hi: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
     let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
     let got: Vec<Entry> = db.scan_at(from, to, snap)?
@@ -295,7 +295,7 @@ priv fn mt_matches_scan_at(mut db: KvDb, want: Vec<MtRow>, lo: [u8], hi: [u8], s
     true
 }
 
-priv fn mt_matches_prefix_at(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_prefix_at(mut db: Db, want: Vec<MtRow>, prefix: [u8], snap: Snapshot, mut t: std.Tape, phase: str, idx: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let hi: Vec<u8> = mt_prefix_end(prefix)
     let from: Option<[u8]> = if prefix.len() > 0u64 { .Some(prefix) } else { .None }
     let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi.view_of()) } else { .None }
@@ -310,7 +310,7 @@ priv fn mt_matches_prefix_at(mut db: KvDb, want: Vec<MtRow>, prefix: [u8], snap:
     true
 }
 
-priv fn mt_matches_ranges_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_ranges_at(mut db: Db, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     mt_matches_scan_at(mut db, want, b"", b"", snap, mut t, phase, 0u64)?
         && mt_matches_scan_at(mut db, want, b"", b"\xff", snap, mut t, phase, 1u64)?
         && mt_matches_scan_at(mut db, want, b"\x00", b"", snap, mut t, phase, 2u64)?
@@ -323,7 +323,7 @@ priv fn mt_matches_ranges_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, mut
         && mt_matches_scan_at(mut db, want, b"\xff\x00", b"", snap, mut t, phase, 9u64)?
 }
 
-priv fn mt_matches_prefixes_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_prefixes_at(mut db: Db, want: Vec<MtRow>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     mt_matches_prefix_at(mut db, want, b"", snap, mut t, phase, 0u64)?
         && mt_matches_prefix_at(mut db, want, b"\x00", snap, mut t, phase, 1u64)?
         && mt_matches_prefix_at(mut db, want, b"a", snap, mut t, phase, 2u64)?
@@ -332,7 +332,7 @@ priv fn mt_matches_prefixes_at(mut db: KvDb, want: Vec<MtRow>, snap: Snapshot, m
         && mt_matches_prefix_at(mut db, want, b"\xff\x00", snap, mut t, phase, 5u64)?
 }
 
-priv fn mt_matches_snapshot(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_matches_snapshot(mut db: Db, want: Vec<MtRow>, keys: Vec<Vec<u8>>, snap: Snapshot, mut t: std.Tape, phase: str) -> bool needs { std.sys.Fs } fails { Error } {
     mt_matches_points_at(mut db, want, keys, snap, mut t, phase)?
         && mt_matches_ranges_at(mut db, want, snap, mut t, phase)?
         && mt_matches_prefixes_at(mut db, want, snap, mut t, phase)?
@@ -340,7 +340,7 @@ priv fn mt_matches_snapshot(mut db: KvDb, want: Vec<MtRow>, keys: Vec<Vec<u8>>, 
 
 /// Applies up to `count` tape-driven decisions: single put, single delete, or one batch of
 /// two or three mixed operations. Returns `false` if the tape draw limit was hit early.
-priv fn mt_random_ops(mut db: KvDb, mut model: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, tag: u64, step: u64, count: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mt_random_ops(mut db: Db, mut model: Vec<MtRow>, keys: Vec<Vec<u8>>, mut t: std.Tape, tag: u64, step: u64, count: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let n_keys: u64 = keys.len()
     if n_keys == 0u64 { return true }
     let at: u64 = step
@@ -413,10 +413,10 @@ priv fn mt_run(mut t: std.Tape) -> bool needs { std.sys.Fs } {
     let dir: str = "/mt_model"
     let keys: Vec<Vec<u8>> = mt_keys()
     let model: Vec<MtRow> = Vec.new<MtRow>()
-    let opened: Result<KvDb, Error> = try {
-        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, cfg)? }
-    } catch { err => Result<KvDb, Error>.Err { error: err } }
-    let db: KvDb = match opened {
+    let opened: Result<Db, Error> = try {
+        Result<Db, Error>.Ok { value: Db.open_with(dir, cfg)? }
+    } catch { err => Result<Db, Error>.Err { error: err } }
+    let db: Db = match opened {
         Result.Ok { value } => value,
         Result.Err { .. } => {
             t.show("phase", "open")
@@ -545,10 +545,10 @@ priv fn mt_run(mut t: std.Tape) -> bool needs { std.sys.Fs } {
     if !ok { return false }
     if !cont { return true }
 
-    let re_opened: Result<KvDb, Error> = try {
-        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, cfg)? }
-    } catch { err => Result<KvDb, Error>.Err { error: err } }
-    let reopened: KvDb = match re_opened {
+    let re_opened: Result<Db, Error> = try {
+        Result<Db, Error>.Ok { value: Db.open_with(dir, cfg)? }
+    } catch { err => Result<Db, Error>.Err { error: err } }
+    let reopened: Db = match re_opened {
         Result.Ok { value } => value,
         Result.Err { .. } => {
             t.show("phase", "reopen")
@@ -607,7 +607,7 @@ priv fn mt_each_bytes(es: Vec<Entry>) -> u64 {
     sum
 }
 
-priv fn mt_check_scan_each(db: KvDb, lo: [u8], hi: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+priv fn mt_check_scan_each(db: Db, lo: [u8], hi: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
     let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
     let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
     let want: Vec<Entry> = db.scan(from, to)?
@@ -620,7 +620,7 @@ priv fn mt_check_scan_each(db: KvDb, lo: [u8], hi: [u8]) needs { std.sys.Fs, std
     assert mh_entries_eq(got.view_of(), want.view_of())
 }
 
-priv fn mt_check_prefix_each(db: KvDb, prefix: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+priv fn mt_check_prefix_each(db: Db, prefix: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
     let want: Vec<Entry> = db.scan_prefix(prefix)?
     let got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
     let sc: ScanStats = db.scan_prefix_each(prefix, |k: [u8], v: [u8]| {
@@ -642,7 +642,7 @@ test "model: streaming scans over a disjoint multi-table level match collecting 
             block_size: 128u64, durability: Durability.Async, verify_on_open: VerifyMode.Full,
             auto_compact: false,
         }
-        let db: KvDb = KvDb.open_with("/kv_disjoint_each", opts)?
+        let db: Db = Db.open_with("/kv_disjoint_each", opts)?
         let n: u64 = 512u64
         let failed: Option<Error> = try {
             for i in 0u64..n {

@@ -188,8 +188,8 @@ priv fn nem_verify_reopen(
     pending: Option<NemSnap>,
     committed_tombs: Vec<Vec<u8>>,
     mut rt: verify.ReachTracker,
-) -> (KvDb, NemSnap) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
-    let db: KvDb = KvDb.open_with(dir, opts)?
+) -> (Db, NemSnap) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db: Db = Db.open_with(dir, opts)?
     let adopted: NemSnap = nem_snap_clone(committed)
     let err: Option<Error> = try {
         let fsck_ok: bool = (try db.fsck()).is_ok()
@@ -260,7 +260,7 @@ priv fn nem_verify_reopen(
         Option<Error>.None
     } catch { e => Option.Some(e) }
     if err is Option.Some(fault) {
-        KvDb.close_quiet(move db)
+        Db.close_quiet(move db)
         fail fault
     }
     (db, adopted)
@@ -302,7 +302,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
     let flushes_ok: u64 = 0u64
     let compacts_ok: u64 = 0u64
 
-    let db: KvDb = KvDb.open_with(dir, opts)?
+    let db: Db = Db.open_with(dir, opts)?
 
     // Seed SST-flushed anchor keys `k10` (kept) and `k11` (flushed to SST then deleted), so every
     // crash-reopen tests both durable key survival and SST-shadowing tombstone durability.
@@ -335,7 +335,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
     } catch { e => Option.Some(e) }
     match seed_err {
         Option.Some(fault) => {
-            KvDb.close_quiet(move db)
+            Db.close_quiet(move db)
             fail fault
         }
         Option.None => (),
@@ -366,7 +366,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
                 let ok: bool = try {
                     db.put(k.view_of(), v.view_of())?
                     true
-                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 if ok {
                     model.rows = cand_rows
                     nem_tombstone_remove(mut model.tombstones, k.view_of())
@@ -385,7 +385,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
                 let ok: bool = try {
                     db.delete(k.view_of())?
                     true
-                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 if ok {
                     model.rows = cand_rows
                     if existed {
@@ -462,7 +462,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
                         } catch { e => Result<(), Error>.Err { error: e } }
                     })?
                     true
-                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned | Error.Usage => false, other => { KvDb.close_quiet(move db); fail other } }
+                } catch { Error.Io | Error.CommitUnknown | Error.Poisoned | Error.Usage => false, other => { Db.close_quiet(move db); fail other } }
                 if !do_rollback {
                     if tx_ok {
                         model.rows = cand_rows
@@ -479,16 +479,16 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
                     }
                 }
             } else if op == 6u64 {
-                let ok: bool = try { db.flush()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                let ok: bool = try { db.flush()?; true } catch { Error.Io | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 if ok { flushes_ok = flushes_ok + 1u64 } else { break }
             } else {
                 let sub: u64 = std.sim.TapeCtrl.pick(3u64)
                 let ok: bool = if sub == 0u64 {
-                    try { let _ = db.compact_step()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                    try { let _ = db.compact_step()?; true } catch { Error.Io | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 } else if sub == 1u64 {
-                    try { db.compact()?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                    try { db.compact()?; true } catch { Error.Io | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 } else {
-                    try { let _ = db.blob_gc(1u64)?; true } catch { Error.Io | Error.Poisoned => false, other => { KvDb.close_quiet(move db); fail other } }
+                    try { let _ = db.blob_gc(1u64)?; true } catch { Error.Io | Error.Poisoned => false, other => { Db.close_quiet(move db); fail other } }
                 }
                 if ok { compacts_ok = compacts_ok + 1u64 } else { break }
             }
@@ -497,7 +497,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
         // Power-loss crash mid-flight while `db` is still live (no graceful close before crash!).
         std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
         std.sim.Env.disk_crash()
-        KvDb.close_quiet(move db)
+        Db.close_quiet(move db)
         crashes = crashes + 1u64
 
         let committed_snap: NemSnap = nem_rows_snap(model.rows.view_of())
@@ -509,7 +509,7 @@ priv fn run_lsm_nemesis(seed: u64, mut rt: verify.ReachTracker) -> LsmEpochOutco
     }
 
     let final_snap: NemSnap = nem_rows_snap(model.rows.view_of())
-    KvDb.close_quiet(move db)
+    Db.close_quiet(move db)
     LsmEpochOutcome { final_snap, crashes, writes_ok, writes_failed, flushes_ok, compacts_ok }
 }
 
@@ -579,7 +579,7 @@ priv fn nem_encode_stored_val(val: u64) -> Vec<u8> {
     std.bytes.of_str("${body}:${tag}")
 }
 
-/// Decodes a value stored in `KvDb`; returns `None` if bytes were corrupted.
+/// Decodes a value stored in `Db`; returns `None` if bytes were corrupted.
 priv fn nem_decode_stored_val(raw: [u8]) -> Option<u64> {
     let text: str = match (try std.text.from_utf8(owned_vec(raw))) {
         Result.Ok { value } => value,
@@ -685,7 +685,7 @@ priv struct NemSrvConn {
 priv struct NemServer {
     priv dir: str,
     priv opts: Config,
-    priv db: Option<KvDb>,
+    priv db: Option<Db>,
     priv listener_raw: i32,
     priv port: u16,
     priv poll: std.sys.Poller,
@@ -709,10 +709,10 @@ priv fn nem_server_open(dir: str, opts: Config, port: u16) -> NemServer needs { 
             fail error
         }
     }
-    let db_res: Result<KvDb, Error> = try {
-        Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? }
-    } catch { e => Result<KvDb, Error>.Err { error: e } }
-    let db: KvDb = match db_res {
+    let db_res: Result<Db, Error> = try {
+        Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? }
+    } catch { e => Result<Db, Error>.Err { error: e } }
+    let db: Db = match db_res {
         Result.Ok { value: d } => d,
         Result.Err { error } => {
             let _ = try std.sys.Poll.close(mut poll)
@@ -722,8 +722,8 @@ priv fn nem_server_open(dir: str, opts: Config, port: u16) -> NemServer needs { 
     }
     NemServer {
         dir: dir.clone(),
-        opts,
-        db: Option<KvDb>.Some { value: db },
+        opts: opts.clone(),
+        db: Option<Db>.Some { value: db },
         listener_raw,
         port,
         poll,
@@ -754,7 +754,7 @@ priv fn nem_server_close(move srv: NemServer) needs { std.sys.Fs, std.sys.Net, s
             let _ = try std.sys.Poll.deregister(mut p, listener_raw)
             let _ = try std.sys.Poll.close(mut p)
             nem_close_net(std.os.from_raw(listener_raw))
-            match move db { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
+            match move db { Option.Some(d) => Db.close_quiet(move d), Option.None => () }
         }
     }
 }
@@ -791,14 +791,14 @@ priv fn nem_server_crash_and_reopen(mut srv: NemServer, mut rt: verify.ReachTrac
     std.sim.Env.disk_crash()
     // Close before reopening: SimFs.disk_crash clears fs.fds, so closing stale fds after open can
     // close the fresh handle's reused slots.
-    let old: Option<KvDb> = move srv.db
-    srv.db = Option<KvDb>.None
-    match move old { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
-    let fresh: KvDb = KvDb.open_with(srv.dir, srv.opts)?
+    let old: Option<Db> = move srv.db
+    srv.db = Option<Db>.None
+    match move old { Option.Some(d) => Db.close_quiet(move d), Option.None => () }
+    let fresh: Db = Db.open_with(srv.dir, srv.opts)?
     let fsck_ok: bool = (try fresh.fsck()).is_ok()
-    let empty: Option<KvDb> = move srv.db
-    srv.db = Option<KvDb>.Some { value: fresh }
-    match move empty { Option.Some(d) => KvDb.close_quiet(move d), Option.None => () }
+    let empty: Option<Db> = move srv.db
+    srv.db = Option<Db>.Some { value: fresh }
+    match move empty { Option.Some(d) => Db.close_quiet(move d), Option.None => () }
     assert rt.always("net.fsck_after_crash", fsck_ok)
     srv.crashes = srv.crashes + 1u64
 }
@@ -840,7 +840,7 @@ priv fn nem_server_step(mut srv: NemServer, mut rt: verify.ReachTracker) needs {
             let key_bytes: Vec<u8> = nem_lsm_key(req.key)
             if req.kind == 1u8 {
                 let val_bytes: Vec<u8> = nem_encode_stored_val(req.val)
-                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.put(key_bytes.view_of(), val_bytes.view_of())).is_ok(); srv.db = Option<KvDb>.Some { value: d }; r }, Option.None => { srv.db = Option<KvDb>.None; false } }
+                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.put(key_bytes.view_of(), val_bytes.view_of())).is_ok(); srv.db = Option<Db>.Some { value: d }; r }, Option.None => { srv.db = Option<Db>.None; false } }
                 if ok {
                     srv.handled = srv.handled + 1u64
                     if !nem_send_all(fd, nem_encode_rep(req.req_id, 0u64)) { drop_conn = true }
@@ -848,7 +848,7 @@ priv fn nem_server_step(mut srv: NemServer, mut rt: verify.ReachTracker) needs {
                     drop_conn = true
                 }
             } else if req.kind == 2u8 {
-                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.delete(key_bytes.view_of())).is_ok(); srv.db = Option<KvDb>.Some { value: d }; r }, Option.None => { srv.db = Option<KvDb>.None; false } }
+                let ok: bool = match move srv.db { Option.Some(d) => { let r = (try d.delete(key_bytes.view_of())).is_ok(); srv.db = Option<Db>.Some { value: d }; r }, Option.None => { srv.db = Option<Db>.None; false } }
                 if ok {
                     srv.handled = srv.handled + 1u64
                     if !nem_send_all(fd, nem_encode_rep(req.req_id, 0u64)) { drop_conn = true }
@@ -859,10 +859,10 @@ priv fn nem_server_step(mut srv: NemServer, mut rt: verify.ReachTracker) needs {
                 let got_res: Result<Option<Vec<u8>>, Error> = match move srv.db {
                     Option.Some(d) => {
                         let r: Result<Option<Vec<u8>>, Error> = try { Result<Option<Vec<u8>>, Error>.Ok { value: d.get(key_bytes.view_of())? } } catch { e => Result<Option<Vec<u8>>, Error>.Err { error: e } }
-                        srv.db = Option<KvDb>.Some { value: d }
+                        srv.db = Option<Db>.Some { value: d }
                         r
                     }
-                    Option.None => { srv.db = Option<KvDb>.None; Result<Option<Vec<u8>>, Error>.Err { error: Error.Io } }
+                    Option.None => { srv.db = Option<Db>.None; Result<Option<Vec<u8>>, Error>.Err { error: Error.Io } }
                 }
                 match got_res {
                     Result.Ok { value: Option.None } => {
@@ -1250,8 +1250,8 @@ priv fn run_simnet_nemesis(seed: u64) -> SimNetSummary needs {
         let _ = nem_client_poll(mut c0, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
         let _ = nem_client_poll(mut c1, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
         let _ = nem_client_poll(mut c2, mut calls, mut completed_count, mut info_count, mut next_client_id, mut rt)
-        if tick == 10u64 { match move srv.db { Option.Some(d) => { let _ = try d.flush(); srv.db = Option<KvDb>.Some { value: d } }, Option.None => { srv.db = Option<KvDb>.None } } }
-        if tick == 16u64 { match move srv.db { Option.Some(d) => { let _ = try d.compact_step(); srv.db = Option<KvDb>.Some { value: d } }, Option.None => { srv.db = Option<KvDb>.None } } }
+        if tick == 10u64 { match move srv.db { Option.Some(d) => { let _ = try d.flush(); srv.db = Option<Db>.Some { value: d } }, Option.None => { srv.db = Option<Db>.None } } }
+        if tick == 16u64 { match move srv.db { Option.Some(d) => { let _ = try d.compact_step(); srv.db = Option<Db>.Some { value: d } }, Option.None => { srv.db = Option<Db>.None } } }
     }
 
     // Phase B: Symmetric network partition (`partition_both`) -> in-flight write times out as `:info` -> `heal_both` -> verified recovery.

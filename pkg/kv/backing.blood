@@ -1,5 +1,5 @@
 /// Unified read-only storage backing (`Mapped`, `Pread`, `Mem`).
-/// Owned inside `linear struct SstReader` or `KvDb`, which enforce deterministic close.
+/// Owned inside `linear struct SstReader` or `Db`, which enforce deterministic close.
 namespace kv
 
 priv const SEAL_CHUNK: u64 = 65536u64

@@ -67,13 +67,13 @@ priv fn ct_val(seed: u64, step: u64, large: bool) -> Vec<u8> {
     out
 }
 
-priv fn ct_open(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
-    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-    catch { e => Result<KvDb, Error>.Err { error: e } }
+priv fn ct_open(dir: str, opts: Config) -> Result<Db, Error> needs { std.sys.Fs } {
+    try { Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? } }
+    catch { e => Result<Db, Error>.Err { error: e } }
 }
 
 priv fn check_matches_prefix(dir: str, cfg: Config, history: [ModelSnap], min_committed: u64) -> Option<str> needs { std.sys.Fs } {
-    let db: KvDb = match ct_open(dir, cfg) {
+    let db: Db = match ct_open(dir, cfg) {
         Result.Ok { value } => value
         Result.Err { .. } => return Option.Some("reopen")
     }
@@ -133,7 +133,7 @@ priv fn run_crash_seed(mut t: std.Tape) -> bool needs { std.sim.Disk } {
         match ct_open(dir, cfg) {
             Result.Err { .. } => { open_ok = false }
             Result.Ok { value } => {
-                let db: KvDb = value
+                let db: Db = value
                 for step in 0u64..8u64 {
                     if t.draw_limit_hit() { stopped = true; break }
                     let k1_i: u64 = t.pick(12u64)
@@ -216,7 +216,7 @@ priv fn run_every_op_cut(cut: u64) -> bool needs { std.sim.Disk } {
         match ct_open("/cut", opts) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-            let db: KvDb = value
+            let db: Db = value
             let big: Vec<u8> = ct_val(cut, 1u64, true)
             let big2: Vec<u8> = ct_val(cut, 2u64, true)
             ready = try {
@@ -260,7 +260,7 @@ priv fn run_async_crash(mut t: std.Tape) -> bool needs { std.sim.Disk } {
         match ct_open("/async", cfg) {
             Result.Err { .. } => ()
             Result.Ok { value } => {
-            let db: KvDb = value
+            let db: Db = value
             ready = try {
                 let b0: WriteBatch = WriteBatch.new(); b0.put(b"base", b"synced")
                 db.write_batch_with(b0, Durability.Stable)?

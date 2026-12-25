@@ -96,7 +96,6 @@ priv struct BlockIndexRow {
     pub fence_off: u32,
 }
 
-@derive(Copy)
 pub struct TableMeta {
     pub entries: u64,
     pub min_seq: u64,

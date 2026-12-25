@@ -1,6 +1,6 @@
 # kv
 
-LSM key/value engine in pure Blood. One `KvDb` owns a directory: a checksummed WAL, memtable, immutable `B2SST01` tables with WiscKey blobs, and atomic `MANIFEST`/`CURRENT`. No C, no FFI, no `unsafe`. Package `caps: [.Fs]`; storage declares `needs { std.sys.Fs }`; tests use `.Env` and `.Fs`.
+LSM key/value engine in pure Blood. One `Db` owns a directory: a checksummed WAL, memtable, immutable `B2SST01` tables with WiscKey blobs, and atomic `MANIFEST`/`CURRENT`. No C, no FFI, no `unsafe`. Package `caps: [.Fs]`; storage declares `needs { std.sys.Fs }`; tests use `.Env` and `.Fs`.
 
 ## Design
 
@@ -17,11 +17,11 @@ LSM key/value engine in pure Blood. One `KvDb` owns a directory: a checksummed W
 
 ## Ownership and transactions
 
-`KvDb` is linear. `open`/`open_with` take exclusive `LOCK` via `std.sys.Fs`; `open_mapped` validates metadata then maps that descriptor read-only, and `remap_tables` maps only held descriptors, clears verified bits and cache. Unconsumed handles fail compile time (`linear_not_consumed`); end paths with `close(move db)` or `close_quiet(move db)`.
+`Db` is linear. `open`/`open_with` take exclusive `LOCK` via `std.sys.Fs`; `open_mapped` validates metadata then maps that descriptor read-only, and `remap_tables` maps only held descriptors, clears verified bits and cache. Unconsumed handles fail compile time (`linear_not_consumed`); end paths with `close(move db)` or `close_quiet(move db)`.
 
 The active WAL and `LOCK` must each have exactly one hard link. Mutable opens fail `Io` if `Fs.stat` or `Fs.stat_fd` reports `nlink == 0` (unknown or unlinked) or more than one link. A missing `LOCK` is created exclusively; if another entry appears first, open fails rather than adopting it. Custom `Fs` layers must report reliable link counts for these files and a stable file ID for `LOCK`. Read-only verification and immutable tables, blobs, manifests and `CURRENT` may use hard links; their contents are replaced by installing new files. The database root, its parents and directory entries must be under trusted control while in use. Link counts are checked on admission, not continuously: an attacker must also be unable to create new aliases elsewhere while the database is open. Concurrent hostile linking, renaming and other directory mutation are outside this boundary.
 
-`begin(move db)` returns linear `WriteTx`; `commit(move tx)` returns `TxOutcome` (`Committed`/`RolledBack`/`Failed`) with the handle; `rollback(move tx)` returns `KvDb`. `write_tx(move db, body)` takes `(mut WriteTx) -> Result<(), Error>` and returns `TxOutcome`; `with_tx { tx => ... }` borrows `mut db` and restores it on both paths: a body `.Err` rolls back cleanly without poisoning `db` and propagates the error; `.Ok` commits, pre-append validation and uncommitted-flush errors (such as `Exhausted`, or `Error.Poisoned` if already poisoned) leave a healthy handle unpoisoned, while an ambiguous flush/WAL-roll commit or a failed WAL append (`Io`/`CommitUnknown`) poisons `db`. `WriteTx` uses `WriteBatch` (max `0xffff_ffff` ops, `Exhausted`).
+`begin(move db)` returns linear `WriteTx`; `commit(move tx)` returns `TxOutcome` (`Committed`/`RolledBack`/`Failed`) with the handle; `rollback(move tx)` returns `Db`. `write_tx(move db, body)` takes `(mut WriteTx) -> Result<(), Error>` and returns `TxOutcome`; `with_tx { tx => ... }` borrows `mut db` and restores it on both paths: a body `.Err` rolls back cleanly without poisoning `db` and propagates the error; `.Ok` commits, pre-append validation and uncommitted-flush errors (such as `Exhausted`, or `Error.Poisoned` if already poisoned) leave a healthy handle unpoisoned, while an ambiguous flush/WAL-roll commit or a failed WAL append (`Io`/`CommitUnknown`) poisons `db`. `WriteTx` uses `WriteBatch` (max `0xffff_ffff` ops, `Exhausted`).
 
 `snapshot(mut db)` returns linear `Snapshot`; `release_snapshot(mut db, move snap)` returns `std.Result<(), Snapshot>` (`.Ok(())`; foreign/closed `.Err(snap)` leaves pins untouched). `get_at`/`get_at_into`/`scan_at` borrow a `Snapshot` and fail `Error.Usage` without consuming it when the snapshot belongs to another (or closed) handle. `Snapshot.release_closed(move snap)` returns `.Ok(())` if its owner closed, else `.Err(snap)`.
 

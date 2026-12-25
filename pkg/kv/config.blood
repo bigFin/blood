@@ -18,7 +18,6 @@ priv const MAX_BITS_PER_KEY: u32 = 1024u32
 @derive(std.Eq, std.Show, Copy)
 pub enum Durability { Async, Ordered, Stable }
 
-@derive(Copy)
 pub struct Config {
     pub memtable_bytes: u64 = DEFAULT_MEMTABLE_BYTES,
     pub blob_threshold: u64 = DEFAULT_BLOB_THRESHOLD,
@@ -74,7 +73,7 @@ pub struct OpenTable {
     pub id: u32,
     priv backing: TableBacking,
     pub meta: TableMeta,
-    /// Base bit of this table's blocks in `KvDb.verified` (`block idx` = `bit_off + idx`).
+    /// Base bit of this table's blocks in `Db.verified` (`block idx` = `bit_off + idx`).
     pub bit_off: u64,
     /// Compact per-block index for `Mapped`/`Mem` tables (empty for `Pread`/empty tables):
     /// `[0..bc)` holds 8-byte fence-key prefixes past `idx_pfx`; when `len == 2 * bc`,
@@ -98,7 +97,6 @@ pub struct ScanStats {
     pub bytes: u64,
 }
 
-@derive(Copy)
 pub struct Stats {
     pub mem_bytes: u64,
     pub mem_entries: u64,

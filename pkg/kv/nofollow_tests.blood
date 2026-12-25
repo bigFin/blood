@@ -274,7 +274,7 @@ priv layer NfSymDisk(): std.sim.Disk, NfSymCtrl {
 
 priv fn nf_open_fails_io(dir: str, opts: Config) -> bool needs { std.sys.Fs } {
     try {
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         db.close_quiet()
         false
     } catch { e => e is Error.Io }
@@ -316,14 +316,14 @@ priv fn nf_rw_open_fails_io(path: str, must_exist: bool, expected_id: Option<std
     } catch { e => e is Error.Io }
 }
 
-priv fn nf_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn nf_holds(mut db: Db, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(key)? {
         .Some(got) => std.bytes.eq(got.view_of(), want)
         .None => false
     }
 }
 
-priv fn nf_close(move db: KvDb, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
+priv fn nf_close(move db: Db, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
     let closed: std.Result<(), Error> = try db.close()
     if fault is .Some(err) { fail err }
     if closed is .Err(err) { fail err }
@@ -362,7 +362,7 @@ priv fn hardlink_adoption(
     let dir = std.path.join(root, "trusted")
     let other = std.path.join(root, "other")
     let opts = Config { auto_compact: false, blob_threshold: 8, verify_on_open: .Full }
-    let db = KvDb.open_with(dir, opts)?
+    let db = Db.open_with(dir, opts)?
     let seeded: Option<Error> = try {
         db.put(b"immutable", b"stored in a blob")?
         db.flush()?
@@ -408,7 +408,7 @@ priv fn hardlink_adoption(
     std.sys.Fs.remove(alias)?
     std.sys.Fs.write(wal, original)?
     std.sys.Fs.write(alias, original)?
-    let copy = KvDb.open_with(other, opts)?
+    let copy = Db.open_with(other, opts)?
     let changed: Option<Error> = try {
         assert nf_holds(mut copy, b"immutable", b"stored in a blob")?
         copy.delete(b"account")?
@@ -416,7 +416,7 @@ priv fn hardlink_adoption(
         .None
     } catch { e => .Some(e) }
     nf_close(move copy, changed)?
-    let trusted = KvDb.open_with(dir, opts)?
+    let trusted = Db.open_with(dir, opts)?
     let intact: Option<Error> = try {
         assert nf_holds(mut trusted, b"account", b"present")?
         assert nf_holds(mut trusted, b"immutable", b"stored in a blob")?
@@ -450,7 +450,7 @@ test "mutable adoption rejects unknown link counts and links created between sta
     provide { NfSymDisk } {
         provide { std.sys.SimFs } {
             let dir = "/nf_raced"
-            let db = KvDb.open(dir)?
+            let db = Db.open(dir)?
             let wal = db.active_wal_path()
             let id = db.manifest.wal_id
             db.close()?
@@ -494,7 +494,7 @@ test "mutable adoption rejects unknown link counts and links created between sta
                 assert !nf_pread_fails_io(wal)
                 assert NfSymCtrl.open_fd_count() == open_fds
             }
-            let reopened = KvDb.open(dir)?
+            let reopened = Db.open(dir)?
             reopened.close()?
         }
     }
@@ -513,7 +513,7 @@ test "NoFollow rejects direct and race-swapped symlinks for SST, blob, WAL, MANI
                 checksum: ChecksumKind.Blake3,
                 verify_on_open: VerifyMode.Full,
             }
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let sst_path: str = ""
             let blob_path: str = ""
             let wal_id: u32 = 0u32
@@ -611,7 +611,7 @@ test "NoFollow rejects direct and race-swapped symlinks for SST, blob, WAL, MANI
 
             // Clean reopen succeeds after restoring every file, and scan_prefix handles empty,
             // trailing-0xff, and all-0xff prefixes.
-            let re: KvDb = KvDb.open_with(dir, opts)?
+            let re: Db = Db.open_with(dir, opts)?
             let err: Option<Error> = try {
                 assert nf_holds(mut re, b"k_inline", b"v1")?
                 assert nf_holds(mut re, b"k_blob", b"0123456789abcdef_blob_value")?
@@ -656,7 +656,7 @@ test "WalWriter appends via ReadWriteNoFollow and write_at across durability mod
             durability: Durability.Async,
             verify_on_open: VerifyMode.Full,
         }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let wp: str = db.active_wal_path()
         let wid: u32 = db.manifest.wal_id
         let err: Option<Error> = try {
@@ -705,7 +705,7 @@ test "WalWriter appends via ReadWriteNoFollow and write_at across durability mod
         let w2: WalWriter = kv.internal.wal_open(wp, wid, ChecksumKind.Blake3, mid_len)?
         w2.close()?
 
-        let re: KvDb = KvDb.open_with(dir, opts)?
+        let re: Db = Db.open_with(dir, opts)?
         let err2: Option<Error> = try {
             assert nf_holds(mut re, b"a", b"async-1")?
             assert nf_holds(mut re, b"b", b"ordered-2")?
@@ -720,7 +720,7 @@ test "WalWriter appends via ReadWriteNoFollow and write_at across durability mod
         let raw: Vec<u8> = std.sys.Fs.read(wp)?
         raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0x80u8
         std.sys.Fs.write(wp, raw)?
-        assert (try { let bad: KvDb = KvDb.open_with(dir, opts)?; bad.close_quiet(); false } catch { e => e is Error.Corrupt })
+        assert (try { let bad: Db = Db.open_with(dir, opts)?; bad.close_quiet(); false } catch { e => e is Error.Corrupt })
     }
 }
 

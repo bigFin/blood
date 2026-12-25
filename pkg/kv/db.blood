@@ -1,15 +1,15 @@
-/// Owned `KvDb` and linear `Snapshot`: hybrid `mmap_ro` prefix-indexed WiscKey LSM engine.
+/// Owned `Db` and linear `Snapshot`: hybrid `mmap_ro` prefix-indexed WiscKey LSM engine.
 namespace kv
 
-/// A pinned MVCC sequence. Only [[KvDb.snapshot]] makes one, and `db_token` names the handle
+/// A pinned MVCC sequence. Only [[Db.snapshot]] makes one, and `db_token` names the handle
 /// that did, so a snapshot can never release a pin it does not own.
 pub linear struct Snapshot { priv id: u64, priv seq: u64, priv db_token: u64, priv life: std.sync.Shared<std.sync.Atomic<u64>> }
 
 pub fn Snapshot.seq(snap: Snapshot) -> u64 { snap.seq }
 
-/// Consumes `snap` when its owning [[KvDb]] has already been closed, returning `.Ok(())`.
+/// Consumes `snap` when its owning [[Db]] has already been closed, returning `.Ok(())`.
 /// While the owning handle is still open, returns `.Err(snap)` unchanged so a live MVCC pin
-/// can only be released through [[KvDb.release_snapshot]].
+/// can only be released through [[Db.release_snapshot]].
 pub fn Snapshot.release_closed(move snap: Snapshot) -> std.Result<(), Snapshot> {
     let live: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(snap.life, |word: std.sync.Atomic<u64>| -> u64 {
         std.sync.Atomic.load(word, .Acquire)
@@ -31,7 +31,7 @@ priv fn snapshot_unpin(move snap: Snapshot) -> SnapshotPin {
     SnapshotPin { id, seq, db_token }
 }
 
-priv fn snapshot_repin(pin: SnapshotPin, db: KvDb) -> Snapshot requires pin.db_token == db.snap_token {
+priv fn snapshot_repin(pin: SnapshotPin, db: Db) -> Snapshot requires pin.db_token == db.snap_token {
     Snapshot { id: pin.id, seq: pin.seq, db_token: pin.db_token, life: std.sync.Shared.share(db.snap_life) }
 }
 
@@ -44,12 +44,12 @@ priv fn snapshot_seq_for(db_token: u64, snap: Snapshot) -> u64 fails { Error } {
 priv struct ActiveSnap { pub id: u64, pub seq: u64 }
 
 /// Linear database handle: owns the exclusive `LOCK` as a linear `std.os.Fd` and every open
-/// table and blob backing, so dropping a live `KvDb` without `close(move db)` (or
+/// table and blob backing, so dropping a live `Db` without `close(move db)` (or
 /// `close_quiet(move db)`) is rejected at compile time (`linear_not_consumed`).
 ///
 /// A `mut` projection into a field (`db.tables.pop_linear()`, `db.wal.append_body(...)`) is a
 /// borrow that keeps the handle whole; only `close` disassembles it.
-pub linear struct KvDb {
+pub linear struct Db {
     priv dir: str,
     priv opts: Config,
     priv lock_fd: std.os.Fd,
@@ -96,8 +96,8 @@ pub linear struct KvDb {
 
 /// The pieces an open loads under the exclusive `LOCK`, before the handle that owns the lock
 /// exists. Loading answers them together so a failure can still spend `lock_fd` (which the
-/// assembling `match` in [[KvDb.open]] only moves on success).
-priv struct KvDbTail {
+/// assembling `match` in [[Db.open]] only moves on success).
+priv struct DbTail {
     priv mem: MemTable,
     priv wal: WalWriter,
     priv manifest: ManifestState,
@@ -277,10 +277,10 @@ priv fn lock_manifest(dir: str, opts: Config) -> LockedManifest needs { std.sys.
     LockedManifest { lock_fd, manifest }
 }
 
-priv fn KvDbTail.load(
+priv fn DbTail.load(
     dir: str, opts: Config, move st: ManifestState,
     move files: std.Result<(Vec<OpenTable>, Vec<OpenBlob>), Error>,
-) -> KvDbTail needs { std.sys.Fs } fails { Error } {
+) -> DbTail needs { std.sys.Fs } fails { Error } {
     let (tables, blobs) = match files {
         .Ok((t, b)) => (move t, move b)
         .Err(error) => fail error
@@ -319,7 +319,7 @@ priv fn KvDbTail.load(
         }
     } catch { e => std.Result<(WalReplay, WalWriter), Error>.Err { error: e } }
     match tail {
-        std.Result.Ok { value: (WalReplay { mem, torn_bytes, .. }, wal) } => KvDbTail { mem, wal, manifest: st, tables, blobs, torn_bytes }
+        std.Result.Ok { value: (WalReplay { mem, torn_bytes, .. }, wal) } => DbTail { mem, wal, manifest: st, tables, blobs, torn_bytes }
         .Err(error) => {
             close_all_tables(move tables)
             close_all_blobs(move blobs)
@@ -329,22 +329,22 @@ priv fn KvDbTail.load(
 }
 
 /// Opens or creates a database at `dir` with explicit `config` using pure `std.sys.Fs` (works on host OS and `SimFs`).
-pub fn KvDb.open_with(dir: str, config: Config) -> KvDb needs { std.sys.Fs } fails { Error } {
+pub fn Db.open_with(dir: str, config: Config) -> Db needs { std.sys.Fs } fails { Error } {
     let locked = lock_manifest(dir, config)?
     let files = try load_tables_and_blobs(dir, locked.manifest, config.verify_on_open)
-    KvDb.open_locked(dir, config, move locked, move files)?
+    Db.open_locked(dir, config, move locked, move files)?
 }
 
-priv fn KvDb.open_locked(
+priv fn Db.open_locked(
     dir: str, opts: Config, move locked: LockedManifest,
     move files: std.Result<(Vec<OpenTable>, Vec<OpenBlob>), Error>,
-) -> KvDb needs { std.sys.Fs } fails { Error } {
+) -> Db needs { std.sys.Fs } fails { Error } {
     let LockedManifest { lock_fd, manifest } = move locked
-    let loaded = try KvDbTail.load(dir, opts, move manifest, move files)
+    let loaded = try DbTail.load(dir, opts, move manifest, move files)
     match loaded {
-        .Ok(KvDbTail { mem, wal, manifest, tables, blobs, torn_bytes }) => {
-            let db: KvDb = KvDb {
-                dir: dir.clone(), opts, lock_fd, wal, mem, manifest,
+        .Ok(DbTail { mem, wal, manifest, tables, blobs, torn_bytes }) => {
+            let db: Db = Db {
+                dir: dir.clone(), opts: opts.clone(), lock_fd, wal, mem, manifest,
                 tables, blobs, cache: block_cache_new(opts.block_cache_slots),
                 slots: std.Map.new<u32, u64>(),
                 blob_slots: std.Map.new<u32, u64>(),
@@ -371,13 +371,13 @@ priv fn KvDb.open_locked(
 }
 
 /// Opens or creates a database at `dir` with default `Config` using pure `std.sys.Fs` (works on host OS and `SimFs`).
-pub fn KvDb.open(dir: str) -> KvDb needs { std.sys.Fs } fails { Error } {
-    KvDb.open_with(dir, Config {})?
+pub fn Db.open(dir: str) -> Db needs { std.sys.Fs } fails { Error } {
+    Db.open_with(dir, Config {})?
 }
 
 /// Appends clear verified-block flags for the table at `slot` and populates its in-memory
 /// table index.
-priv fn KvDb.index_table_at(mut db: KvDb, slot: u64) {
+priv fn Db.index_table_at(mut db: Db, slot: u64) {
     db.tables[slot].bit_off = bitset_append(mut db.verified, db.tables[slot].meta.block_count)
     populate_table_index(mut db.tables[slot])
 }
@@ -385,7 +385,7 @@ priv fn KvDb.index_table_at(mut db: KvDb, slot: u64) {
 /// Rebuilds the level fence index (`lvl_slots`, `lvl_off`, `lvl_max`, `lvl_ver`, `lvl_ready`)
 /// from `manifest.levels`, resolving each table through `db.slots` (or linear scan below
 /// `KV_INDEX_MIN`). Clears `lvl_slots` and leaves `lvl_ready` false if a table id is missing.
-priv fn KvDb.refresh_level_index(mut db: KvDb) {
+priv fn Db.refresh_level_index(mut db: Db) {
     db.lvl_slots.clear()
     db.lvl_off[0u64] = 0u32
     db.lvl_max = 0u64
@@ -421,7 +421,7 @@ priv fn KvDb.refresh_level_index(mut db: KvDb) {
 /// bitset from `tables`, in table order. Every flag starts clear, so each block is checksummed
 /// again on its next read: call this whenever the open table set changes shape (open, compaction,
 /// blob GC). Also refreshes the level fence index.
-priv fn KvDb.reindex_tables(mut db: KvDb) {
+priv fn Db.reindex_tables(mut db: Db) {
     db.verified = Vec.new<u64>()
     let i: u64 = 0u64
     while i < db.tables.len_linear() {
@@ -434,7 +434,7 @@ priv fn KvDb.reindex_tables(mut db: KvDb) {
 
 /// Indexes the one table just appended to `db.tables`, keeping every existing verified bit: a
 /// flush leaves older tables' mappings (and so their confirmation) untouched.
-priv fn KvDb.index_last_table(mut db: KvDb) {
+priv fn Db.index_last_table(mut db: Db) {
     let n: u64 = db.tables.len_linear()
     let slot: u64 = n - 1u64
     db.index_table_at(slot)
@@ -447,11 +447,11 @@ priv fn KvDb.index_last_table(mut db: KvDb) {
     if !db.slots.contains(id) { db.slots.insert(id, slot) }
 }
 
-priv fn KvDb.reindex_blobs(mut db: KvDb) {
+priv fn Db.reindex_blobs(mut db: Db) {
     db.blob_slots = build_blob_slot_index(db.blobs.view_linear())
 }
 
-priv fn KvDb.index_blobs_from(mut db: KvDb, prev_len: u64) {
+priv fn Db.index_blobs_from(mut db: Db, prev_len: u64) {
     let n: u64 = db.blobs.len_linear()
     if n < KV_INDEX_MIN { return }
     if db.blob_slots.is_empty() {
@@ -498,7 +498,7 @@ priv fn remap_blob_backing(backing: TableBacking, bid: u32, seal: [u8; 32], blob
     }
 }
 
-pub fn KvDb.remap_tables(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+pub fn Db.remap_tables(mut db: Db) needs { std.sys.Fs } fails { Error } {
     let fault: Option<Error> = .None
     let verify: VerifyMode = db.opts.verify_on_open
     let prev_t: Vec<OpenTable> = std.mem.replace(mut db.tables, Vec.new_linear<OpenTable>())
@@ -587,10 +587,10 @@ priv fn blob_meta_slot_indexed(blobs: [BlobFileMeta], idx: std.Map<u32, u64>, id
 }
 
 /// Opens `dir` and maps all immutable SSTables and blob files via `std.sys.Fs.mmap_ro_fd`.
-pub fn KvDb.open_mapped(dir: str, config: Config) -> KvDb needs { std.sys.Fs } fails { Error } {
+pub fn Db.open_mapped(dir: str, config: Config) -> Db needs { std.sys.Fs } fails { Error } {
     let locked = lock_manifest(dir, config)?
     let files = try load_mapped_files(dir, locked.manifest, config.verify_on_open)
-    KvDb.open_locked(dir, config, move locked, move files)?
+    Db.open_locked(dir, config, move locked, move files)?
 }
 
 /// Makes every acknowledged write durable, closes the WAL, all mapped/pread table & blob handles,
@@ -598,7 +598,7 @@ pub fn KvDb.open_mapped(dir: str, config: Config) -> KvDb needs { std.sys.Fs } f
 /// so only a crash can lose them, never a clean shutdown, and any untruncated rejected WAL tail is
 /// truncated and synced here before closing; a failed repair, sync, or active WAL close still
 /// releases all tables, blobs, and the lock, and then reports the fault.
-pub fn KvDb.close(move db: KvDb) needs { std.sys.Fs } fails { Error } {
+pub fn Db.close(move db: Db) needs { std.sys.Fs } fails { Error } {
     let sync_err: Option<Error> = if wal_is_durability_uncertain(db.wal) {
         // After a sync failure while unretained bytes were already written to the WAL descriptor,
         // the OS may have discarded those dirty pages so a bare retry sync cannot be trusted.
@@ -628,9 +628,9 @@ pub fn KvDb.close(move db: KvDb) needs { std.sys.Fs } fails { Error } {
     if closed is .Err(error) { fail error }
 }
 
-priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
+priv fn close_parts(move db: Db) needs { std.sys.Fs } fails { Error } {
     match db {
-        KvDb { wal, tables, blobs, lock_fd, snap_life, .. } => {
+        Db { wal, tables, blobs, lock_fd, snap_life, .. } => {
             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(snap_life, |word: std.sync.Atomic<u64>| {
                 std.sync.Atomic.store(word, 0u64, .Release)
             })
@@ -651,22 +651,22 @@ priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
 
 /// Closes `db`, discarding the result: the shape a `defer` takes, where a later `fail` would
 /// otherwise hide why the close failed.
-pub fn KvDb.close_quiet(move db: KvDb) needs { std.sys.Fs } {
-    let _ = (try KvDb.close(move db)).ok()
+pub fn Db.close_quiet(move db: Db) needs { std.sys.Fs } {
+    let _ = (try Db.close(move db)).ok()
 }
 
-priv fn oldest_snap_seq(db: KvDb) -> u64 {
+priv fn oldest_snap_seq(db: Db) -> u64 {
     let oldest: u64 = if db.manifest.next_seq > 0u64 { db.manifest.next_seq - 1u64 } else { 0u64 }
     for i: u64 in 0u64..db.snaps.len() { if db.snaps[i].seq < oldest { oldest = db.snaps[i].seq } }
     oldest
 }
 
 @cold
-priv fn KvDb.probe_fallback_into(mut db: KvDb, key: [u8], snap_seq: u64, use_cache: bool, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn Db.probe_fallback_into(mut db: Db, key: [u8], snap_seq: u64, use_cache: bool, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     db_probe_into_indexed(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.blob_slots, key, snap_seq, mut db.cache, use_cache, mut db.verified, mut db.scratch, mut db.blob_scratch, mut out)?
 }
 
-priv fn db_get_at_seq_into(mut db: KvDb, key: [u8], snap_seq: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn db_get_at_seq_into(mut db: Db, key: [u8], snap_seq: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
         return db_probe_fast_into(
             db.mem, db.manifest, db.tables.view_linear(), db.lvl_slots.view_of(), db.lvl_off, db.lvl_max,
@@ -679,26 +679,26 @@ priv fn db_get_at_seq_into(mut db: KvDb, key: [u8], snap_seq: u64, mut out: std.
 /// Zero-allocation warm point lookup at `snap` (reuses `db.scratch`, `db.cache`, and the table
 /// handle's verified-block bits, so an already-confirmed block is never re-hashed). A snapshot
 /// from another handle fails with `Error.Usage` without consuming it.
-pub fn KvDb.get_at_into(mut db: KvDb, key: [u8], snap: Snapshot, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Db.get_at_into(mut db: Db, key: [u8], snap: Snapshot, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     let snap_seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db_get_at_seq_into(mut db, key, snap_seq, mut out)?
 }
 
 /// Zero-allocation warm point lookup at the latest committed sequence.
 @inline
-pub fn KvDb.get_into(mut db: KvDb, key: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Db.get_into(mut db: Db, key: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     db_get_at_seq_into(mut db, key, db.manifest.next_seq - 1u64, mut out)?
 }
 
 /// Return an owned value using the handle's scratch buffers. As before, bypass the block
 /// cache and verify the block on first touch, including on pread backings. A snapshot from
 /// another handle fails with `Error.Usage` without consuming it.
-pub fn KvDb.get_at(mut db: KvDb, key: [u8], snap: Snapshot) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+pub fn Db.get_at(mut db: Db, key: [u8], snap: Snapshot) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let snap_seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db_get_at_seq(mut db, key, snap_seq)?
 }
 
-priv fn db_get_at_seq(mut db: KvDb, key: [u8], snap_seq: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+priv fn db_get_at_seq(mut db: Db, key: [u8], snap_seq: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     let out = std.bytes.Bytes.new()
     let found = if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
         db_probe_fast_into(
@@ -712,16 +712,16 @@ priv fn db_get_at_seq(mut db: KvDb, key: [u8], snap_seq: u64) -> Option<Vec<u8>>
     else { Option<Vec<u8>>.None }
 }
 
-pub fn KvDb.get(mut db: KvDb, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+pub fn Db.get(mut db: Db, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     db_get_at_seq(mut db, key, db.manifest.next_seq - 1u64)?
 }
 
-pub fn KvDb.contains(mut db: KvDb, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Db.contains(mut db: Db, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     db.get(key)? is Option.Some
 }
 
 /// Registers a linear MVCC snapshot pinning `seq` until `release_snapshot(move snap)`.
-pub fn KvDb.snapshot(mut db: KvDb) -> Snapshot {
+pub fn Db.snapshot(mut db: Db) -> Snapshot {
     let id: u64 = db.next_snap_id
     db.next_snap_id = id + 1u64
     let seq: u64 = db.manifest.next_seq - 1u64
@@ -734,7 +734,7 @@ pub fn KvDb.snapshot(mut db: KvDb) -> Snapshot {
 /// and returns `.Err(snap)` so the caller retains the linear handle instead of leaking its pin
 /// while the owning handle remains open. Once an owning handle has closed, consume any remaining
 /// snapshot with [[Snapshot.release_closed]].
-pub fn KvDb.release_snapshot(mut db: KvDb, move snap: Snapshot) -> std.Result<(), Snapshot> {
+pub fn Db.release_snapshot(mut db: Db, move snap: Snapshot) -> std.Result<(), Snapshot> {
     if snap.db_token != db.snap_token { return std.Result.Err { error: move snap } }
     let pin: SnapshotPin = snapshot_unpin(move snap)
     let target: u64 = pin.id
@@ -750,7 +750,7 @@ pub fn KvDb.release_snapshot(mut db: KvDb, move snap: Snapshot) -> std.Result<()
     std.Result.Ok { value: () }
 }
 
-pub fn KvDb.write_batch_with(mut db: KvDb, batch: WriteBatch, dur: Durability) needs { std.sys.Fs } fails { Error } {
+pub fn Db.write_batch_with(mut db: Db, batch: WriteBatch, dur: Durability) needs { std.sys.Fs } fails { Error } {
     if db.wal.is_poisoned() { fail Error.Poisoned }
     if batch.fault() is .Some(f) { fail f }
     let count: u32 = batch.len()
@@ -769,16 +769,16 @@ pub fn KvDb.write_batch_with(mut db: KvDb, batch: WriteBatch, dur: Durability) n
 /// Flushes a full memtable before a write touches the WAL. A flush that fails before commit
 /// rejects the write cleanly, with nothing appended: a write reported as failed
 /// never comes back, and one that is in the log is never reported as failed.
-priv fn KvDb.flush_if_full(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+priv fn Db.flush_if_full(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if !db.mem.is_empty() && db.mem.byte_size() >= db.opts.memtable_bytes { db.flush()? }
 }
 
-pub fn KvDb.write_batch(mut db: KvDb, batch: WriteBatch) needs { std.sys.Fs } fails { Error } {
+pub fn Db.write_batch(mut db: Db, batch: WriteBatch) needs { std.sys.Fs } fails { Error } {
     db.write_batch_with(batch, db.opts.durability)?
 }
 
 /// Group-commits multiple `WriteBatch`es as a single WAL frame and single sync.
-pub fn KvDb.write_group(mut db: KvDb, batches: [WriteBatch], dur: Durability) needs { std.sys.Fs } fails { Error } {
+pub fn Db.write_group(mut db: Db, batches: [WriteBatch], dur: Durability) needs { std.sys.Fs } fails { Error } {
     if db.wal.is_poisoned() { fail Error.Poisoned }
     let total_ops: u64 = 0u64
     let total_bytes: u64 = 0u64
@@ -795,7 +795,7 @@ pub fn KvDb.write_group(mut db: KvDb, batches: [WriteBatch], dur: Durability) ne
 
 /// The tag and lengths here come from a checked operation, unlike an external batch which
 /// needs wal_body_valid. Publish to the memtable only after the WAL commit succeeds.
-priv fn KvDb.write_one(mut db: KvDb, kind: ValueKind, key: [u8], val: [u8]) needs { std.sys.Fs } fails { Error } {
+priv fn Db.write_one(mut db: Db, kind: ValueKind, key: [u8], val: [u8]) needs { std.sys.Fs } fails { Error } {
     if key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
     if val.len > MAX_VAL_LEN { fail Error.InvalidOption }
     if db.wal.is_poisoned() { fail Error.Poisoned }
@@ -807,11 +807,11 @@ priv fn KvDb.write_one(mut db: KvDb, kind: ValueKind, key: [u8], val: [u8]) need
     db.manifest.next_seq = seq + 1u64
 }
 
-pub fn KvDb.put(mut db: KvDb, key: [u8], val: [u8]) needs { std.sys.Fs } fails { Error } {
+pub fn Db.put(mut db: Db, key: [u8], val: [u8]) needs { std.sys.Fs } fails { Error } {
     db.write_one(ValueKind.Put, key, val)?
 }
 
-pub fn KvDb.delete(mut db: KvDb, key: [u8]) needs { std.sys.Fs } fails { Error } {
+pub fn Db.delete(mut db: Db, key: [u8]) needs { std.sys.Fs } fails { Error } {
     db.write_one(ValueKind.Delete, key, b"")?
 }
 
@@ -825,7 +825,7 @@ priv fn flush_abort_uncommitted(dir: str, move ot: OpenTable, move new_blobs: Ve
 /// Runs opportunistic post-flush compaction steps without poisoning `db.wal` or failing an
 /// already-committed flush if a step hits an I/O or source-verification fault. Faults are recorded
 /// in `Stats.auto_compact_faults` and `Stats.last_auto_compact_fault`.
-priv fn KvDb.run_auto_compact(mut db: KvDb) needs { std.sys.Fs } {
+priv fn Db.run_auto_compact(mut db: Db) needs { std.sys.Fs } {
     let snap: u64 = oldest_snap_seq(db)
     loop {
         let dirty: bool = false
@@ -855,11 +855,11 @@ priv fn KvDb.run_auto_compact(mut db: KvDb) needs { std.sys.Fs } {
 /// poisons the handle; pre-commit errors leave
 /// `old_wal_id` and `db.mem` intact, and post-commit `auto_compact` errors never poison `db.wal`
 /// or report a committed flush as failed.
-pub fn KvDb.flush(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+pub fn Db.flush(mut db: Db) needs { std.sys.Fs } fails { Error } {
     let _ = db.flush_inner(0u8, true, false)?
 }
 
-priv fn KvDb.flush_inner(mut db: KvDb, prefer_level: u8, run_auto: bool, allow_poisoned: bool) -> u8 needs { std.sys.Fs } fails { Error } {
+priv fn Db.flush_inner(mut db: Db, prefer_level: u8, run_auto: bool, allow_poisoned: bool) -> u8 needs { std.sys.Fs } fails { Error } {
     if !allow_poisoned && db.wal.is_poisoned() { fail Error.Poisoned }
     if db.mem.is_empty() { return 0u8 }
     let next_st: ManifestState = dup_manifest(db.manifest)
@@ -929,13 +929,13 @@ priv fn KvDb.flush_inner(mut db: KvDb, prefer_level: u8, run_auto: bool, allow_p
     level
 }
 
-priv fn KvDb.sync_wal_if_pending(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+priv fn Db.sync_wal_if_pending(mut db: Db) needs { std.sys.Fs } fails { Error } {
     if !db.mem.is_empty() && db.wal.needs_stable_sync() {
         db.wal.sync_stable()?
     }
 }
 
-priv fn db_run_compact_step(mut db: KvDb, snap: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn db_run_compact_step(mut db: Db, snap: u64) -> bool needs { std.sys.Fs } fails { Error } {
     db.sync_wal_if_pending()?
     let dirty: bool = false
     let ran: bool = try {
@@ -953,7 +953,7 @@ priv fn db_run_compact_step(mut db: KvDb, snap: u64) -> bool needs { std.sys.Fs 
     ran
 }
 
-priv fn db_run_compact_all(mut db: KvDb, target_level: u8, snap: u64) needs { std.sys.Fs } fails { Error } {
+priv fn db_run_compact_all(mut db: Db, target_level: u8, snap: u64) needs { std.sys.Fs } fails { Error } {
     db.sync_wal_if_pending()?
     let prev_ver: u32 = db.manifest.version_id
     let dirty: bool = false
@@ -969,7 +969,7 @@ priv fn db_run_compact_all(mut db: KvDb, target_level: u8, snap: u64) needs { st
     db.reindex_tables()
 }
 
-priv fn db_run_blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn db_run_blob_gc(mut db: Db, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     db.sync_wal_if_pending()?
     let prev_ver: u32 = db.manifest.version_id
     let dirty: bool = false
@@ -988,16 +988,16 @@ priv fn db_run_blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.F
     reclaimed
 }
 
-pub fn KvDb.compact_step(mut db: KvDb) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn Db.compact_step(mut db: Db) -> bool needs { std.sys.Fs } fails { Error } {
     if db.wal.is_poisoned() { fail Error.Poisoned }
     db_run_compact_step(mut db, oldest_snap_seq(db))?
 }
 
-pub fn KvDb.compact(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
+pub fn Db.compact(mut db: Db) needs { std.sys.Fs } fails { Error } {
     db.compact_to_level(1u8)?
 }
 
-pub fn KvDb.compact_to_level(mut db: KvDb, target_level: u8) needs { std.sys.Fs } fails { Error } {
+pub fn Db.compact_to_level(mut db: Db, target_level: u8) needs { std.sys.Fs } fails { Error } {
     if db.wal.is_poisoned() { fail Error.Poisoned }
     if target_level.to_u64() >= NUM_LEVELS { fail Error.InvalidOption }
     let direct: bool = !db.mem.is_empty() && db.manifest.total_sst_count() == 0u64
@@ -1009,7 +1009,7 @@ pub fn KvDb.compact_to_level(mut db: KvDb, target_level: u8) needs { std.sys.Fs 
     let _ = db_run_blob_gc(mut db, 1u64)?
 }
 
-pub fn KvDb.blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn Db.blob_gc(mut db: Db, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     if db.wal.is_poisoned() { fail Error.Poisoned }
     db_run_blob_gc(mut db, min_dead_pct)?
 }
@@ -1022,7 +1022,7 @@ pub fn KvDb.blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.Fs }
 }
 
 /// Merged live range scan in half-open `[from, to)` (`.None` is unbounded).
-pub fn KvDb.scan(db: KvDb, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan(db: Db, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
@@ -1031,7 +1031,7 @@ pub fn KvDb.scan(db: KvDb, from: Option<[u8]>, to: Option<[u8]>) -> Vec<Entry> n
 
 /// Merged range scan in half-open `[from, to)` at `snap` (`.None` is unbounded). A snapshot
 /// from another or closed handle fails with `Error.Usage` without consuming it.
-pub fn KvDb.scan_at(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_at(db: Db, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     let snap_seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
@@ -1039,25 +1039,25 @@ pub fn KvDb.scan_at(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapsh
     merge_scan_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), lo, hi, bounds, snap_seq)?
 }
 
-pub fn KvDb.scan_prefix(db: KvDb, prefix: [u8]) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_prefix(db: Db, prefix: [u8]) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     merge_prefix_vec(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, db.manifest.next_seq - 1u64)?
 }
 
 /// Streams every live entry starting with `prefix` into `each` as borrowed `(key, value)` views:
 /// no `Vec<Entry>` and no per-row allocation. Returns `ScanStats` (`rows` and total `key + value` `bytes`).
-pub fn KvDb.scan_prefix_each(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_prefix_each(db: Db, prefix: [u8], each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_prefix_each_seq(prefix, db.manifest.next_seq - 1u64, each)?
 }
 
-/// Streams entries starting with `prefix` at `snap`, like [[KvDb.scan_prefix_each]].
+/// Streams entries starting with `prefix` at `snap`, like [[Db.scan_prefix_each]].
 /// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
 /// without consuming the snapshot.
-pub fn KvDb.scan_prefix_at_each(db: KvDb, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_prefix_at_each(db: Db, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db.scan_prefix_each_seq(prefix, seq, each)?
 }
 
-@inline(always) priv fn KvDb.scan_prefix_each_seq(db: KvDb, prefix: [u8], seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+@inline(always) priv fn Db.scan_prefix_each_seq(db: Db, prefix: [u8], seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
         let bytes: u64 = 0u64
         let rows: u64 = merge_prefix_each_fast(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.lvl_slots.view_of(), db.lvl_off, db.lvl_max, db.blobs.view_linear(), db.verified.view_of(), prefix, seq, mut bytes, each)?
@@ -1069,19 +1069,19 @@ pub fn KvDb.scan_prefix_at_each(db: KvDb, prefix: [u8], snap: Snapshot, each: |[
 
 /// Streams every live entry in half-open `[from, to)` (`.None` is unbounded) into `each` as borrowed `(key, value)` views.
 /// Returns `ScanStats` (`rows` and total `key + value` `bytes`).
-pub fn KvDb.scan_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_each(db: Db, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_each_seq(from, to, db.manifest.next_seq - 1u64, each)?
 }
 
-/// Streams entries in half-open `[from, to)` at `snap`, like [[KvDb.scan_each]].
+/// Streams entries in half-open `[from, to)` at `snap`, like [[Db.scan_each]].
 /// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
 /// without consuming the snapshot.
-pub fn KvDb.scan_at_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_at_each(db: Db, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db.scan_each_seq(from, to, seq, each)?
 }
 
-@inline(always) priv fn KvDb.scan_each_seq(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
+@inline(always) priv fn Db.scan_each_seq(db: Db, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> ()) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
@@ -1099,19 +1099,19 @@ pub fn KvDb.scan_at_each(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: S
 /// before the first callback (matching `pkg/kv/README.md`); stopping when `each` returns `false`
 /// defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats` counting every row
 /// passed to `each`, including the final row where `each` returned `false`.
-pub fn KvDb.scan_prefix_each_while(db: KvDb, prefix: [u8], each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_prefix_each_while(db: Db, prefix: [u8], each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_prefix_each_while_seq(prefix, db.manifest.next_seq - 1u64, each)?
 }
 
-/// Streams entries starting with `prefix` at `snap`, like [[KvDb.scan_prefix_each_while]].
+/// Streams entries starting with `prefix` at `snap`, like [[Db.scan_prefix_each_while]].
 /// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
 /// without consuming the snapshot.
-pub fn KvDb.scan_prefix_at_each_while(db: KvDb, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_prefix_at_each_while(db: Db, prefix: [u8], snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db.scan_prefix_each_while_seq(prefix, seq, each)?
 }
 
-priv fn KvDb.scan_prefix_each_while_seq(db: KvDb, prefix: [u8], seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+priv fn Db.scan_prefix_each_while_seq(db: Db, prefix: [u8], seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let (rows, bytes) = merge_prefix_while(db.mem, db.manifest, db.tables.view_linear(), db.blobs.view_linear(), prefix, seq, each)?
     ScanStats { rows, bytes }
 }
@@ -1121,19 +1121,19 @@ priv fn KvDb.scan_prefix_each_while_seq(db: KvDb, prefix: [u8], seq: u64, each: 
 /// the scan range before the first callback (matching `pkg/kv/README.md`); stopping when `each`
 /// returns `false` defers subsequent SST cursor advances, blocks, and blobs. Returns `ScanStats`
 /// counting every row passed to `each`, including the final row where `each` returned `false`.
-pub fn KvDb.scan_each_while(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_each_while(db: Db, from: Option<[u8]>, to: Option<[u8]>, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_each_while_seq(from, to, db.manifest.next_seq - 1u64, each)?
 }
 
-/// Streams entries in half-open `[from, to)` at `snap`, like [[KvDb.scan_each_while]].
+/// Streams entries in half-open `[from, to)` at `snap`, like [[Db.scan_each_while]].
 /// A snapshot from another or closed handle fails with `Error.Usage` before calling `each`,
 /// without consuming the snapshot.
-pub fn KvDb.scan_at_each_while(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_at_each_while(db: Db, from: Option<[u8]>, to: Option<[u8]>, snap: Snapshot, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let seq: u64 = snapshot_seq_for(db.snap_token, snap)?
     db.scan_each_while_seq(from, to, seq, each)?
 }
 
-priv fn KvDb.scan_each_while_seq(db: KvDb, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
+priv fn Db.scan_each_while_seq(db: Db, from: Option<[u8]>, to: Option<[u8]>, seq: u64, each: |[u8], [u8]| -> bool) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let bounds: ScanBounds = scan_bounds_of_opt(from is .Some, to is .Some)
     let lo: [u8] = match from { .Some(v) => v, .None => b"" }
     let hi: [u8] = match to { .Some(v) => v, .None => b"" }
@@ -1142,20 +1142,20 @@ priv fn KvDb.scan_each_while_seq(db: KvDb, from: Option<[u8]>, to: Option<[u8]>,
 }
 
 /// Streaming full sequential scan returning `ScanStats` (live key count and total `key + value` bytes).
-pub fn KvDb.scan_stats(db: KvDb) -> ScanStats needs { std.sys.Fs } fails { Error } {
+pub fn Db.scan_stats(db: Db) -> ScanStats needs { std.sys.Fs } fails { Error } {
     let (rows, bytes) = merge_scan_each_slots(db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.verified.view_of(), b"", b"", ScanBounds.All, db.manifest.next_seq - 1u64, |_k: [u8], _v: [u8]| { () })?
     ScanStats { rows, bytes }
 }
 
-pub fn KvDb.count(db: KvDb) -> u64 needs { std.sys.Fs } fails { Error } { db.scan_stats()?.rows }
-pub fn KvDb.is_poisoned(db: KvDb) -> bool { db.wal.is_poisoned() }
-priv fn kv_mark_poisoned(mut db: KvDb) { WalWriter.mark_poisoned(mut db.wal) }
-pub fn kv.internal.poison(mut db: KvDb) { kv_mark_poisoned(mut db) }
-pub fn KvDb.active_wal_path(db: KvDb) -> str { wal_file_path(db.dir, db.manifest.wal_id) }
-pub fn KvDb.active_manifest_path(db: KvDb) -> str { manifest_file_path(db.dir, db.manifest.version_id) }
+pub fn Db.count(db: Db) -> u64 needs { std.sys.Fs } fails { Error } { db.scan_stats()?.rows }
+pub fn Db.is_poisoned(db: Db) -> bool { db.wal.is_poisoned() }
+priv fn kv_mark_poisoned(mut db: Db) { WalWriter.mark_poisoned(mut db.wal) }
+pub fn kv.internal.poison(mut db: Db) { kv_mark_poisoned(mut db) }
+pub fn Db.active_wal_path(db: Db) -> str { wal_file_path(db.dir, db.manifest.wal_id) }
+pub fn Db.active_manifest_path(db: Db) -> str { manifest_file_path(db.dir, db.manifest.version_id) }
 
 /// Full integrity check: verifies 32-byte `BLAKE3` seals on every SSTable and blob file.
-pub fn KvDb.fsck(db: KvDb) needs { std.sys.Fs } fails { Error } {
+pub fn Db.fsck(db: Db) needs { std.sys.Fs } fails { Error } {
     {
         let ts: [OpenTable] = db.tables.view_linear()
         let bs: [OpenBlob] = db.blobs.view_linear()
@@ -1164,7 +1164,7 @@ pub fn KvDb.fsck(db: KvDb) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-pub fn KvDb.stats(db: KvDb) -> Stats {
+pub fn Db.stats(db: Db) -> Stats {
     let lc: [u32; 5] = [0u32; 5]
     let lb: [u64; 5] = [0u64; 5]
     for l: u64 in 0u64..NUM_LEVELS {

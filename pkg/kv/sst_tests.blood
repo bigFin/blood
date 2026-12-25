@@ -1372,7 +1372,7 @@ priv fn run_diff_epoch(
     dir: str, opts: Config, epoch: u64, mut rng: u64,
     mut present: Vec<bool>, mut model: Vec<u64>, mut vlen_m: Vec<u64>,
 ) -> bool needs { std.sys.Fs } fails { Error } {
-    let db: KvDb = KvDb.open_with(dir, opts)?
+    let db: Db = Db.open_with(dir, opts)?
     let snap: Snapshot = db.snapshot()
     let snap_present: Vec<bool> = Vec.filled<bool>(128u64, false)
     let snap_model: Vec<u64> = Vec.filled<u64>(128u64, 0u64)
@@ -1449,7 +1449,7 @@ priv fn run_diff_epoch(
             ok = false
         }
     }
-    if err is Option.Some(e) { KvDb.close_quiet(move db); fail e }
+    if err is Option.Some(e) { Db.close_quiet(move db); fail e }
     db.close()?
     ok
 }
@@ -1465,7 +1465,7 @@ test "streaming scan bounds, >256B keys/prefixes, small cache eviction, and 12k-
             durability: Durability.Async,
             auto_compact: true,
         }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let bounds_ok: bool = true
         let err: Option<Error> = try {
             let long_pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
@@ -1486,7 +1486,7 @@ test "streaming scan bounds, >256B keys/prefixes, small cache eviction, and 12k-
             if lr != 2u64 || lcnt != 2u64 || fr != 1u64 || er1 != 0u64 || er2 != 0u64 { bounds_ok = false }
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        if err is Option.Some(e) { KvDb.close_quiet(move db); fail e }
+        if err is Option.Some(e) { Db.close_quiet(move db); fail e }
         db.close()?
         assert bounds_ok
 
@@ -1910,14 +1910,15 @@ priv fn check_mem_table_ranges(
             fences.push(owned_vec(raw.view_of()[fa + 4u64..fa + 4u64 + fl]))
         }
     }
+    let block_count = meta.block_count
     let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
     tables.push_linear(OpenTable { id: 1u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
     populate_table_index(mut tables[0u64])
-    let indexed: bool = idx_has_prefixes(tables[0u64].idx_prefixes.view_of(), meta.block_count.to_u64())
+    let indexed: bool = idx_has_prefixes(tables[0u64].idx_prefixes.view_of(), block_count.to_u64())
     let empty_v: Vec<u64> = Vec.new<u64>()
     let full_v: Vec<u64> = Vec.new<u64>()
-    let _ = bitset_append(mut full_v, meta.block_count)
-    for bi in 0u64..meta.block_count.to_u64() { bit_set(mut full_v, bi) }
+    let _ = bitset_append(mut full_v, block_count)
+    for bi in 0u64..block_count.to_u64() { bit_set(mut full_v, bi) }
     let ok_res: Result<bool, Error> = try {
         let ok: bool = indexed
         for si in 0u64..snaps.len {
@@ -2705,11 +2706,12 @@ test "MergeIter.step stops at hi without reading a corrupt following SST block" 
     assert b1_off > 0u64 && b1_off < meta.filter_off
     raw[b1_off] = raw[b1_off] ^ 0xffu8
     let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let file_len = meta.file_len
     tables.push_linear(OpenTable { id: 1u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
     let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
     let sm: ManifestState = ManifestState.empty()
     sm.levels[0u64].push(SstFileMeta {
-        id: 1u32, level: 0u8, file_size: meta.file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
+        id: 1u32, level: 0u8, file_size: file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
         min_key: owned_vec(b"k0"), max_key: owned_vec(b"k2"), seal,
     })
     // Non-empty MemTable (with a key past hi) forces MergeIter rather than single_sst_collect.

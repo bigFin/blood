@@ -1,4 +1,4 @@
-/// Descriptor-backed mapped table reads, KvDb mapped open/remap, and corrupt mapping length
+/// Descriptor-backed mapped table reads, Db mapped open/remap, and corrupt mapping length
 /// validation across MemFs, SimFs, and a forwarding Fs layer.
 namespace kv
 
@@ -25,7 +25,7 @@ priv fn mf_opts() -> Config {
     Config { auto_compact: false, verify_on_open: VerifyMode.Full }
 }
 
-priv fn mf_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn mf_holds(mut db: Db, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(key)? {
         Option.Some { value } => std.bytes.eq(value.view_of(), want)
         Option.None => false
@@ -36,7 +36,7 @@ priv fn mf_sst_is_mapped(r: SstReader) -> bool {
     r.backing.kind is TableBackingKind.Mapped
 }
 
-priv fn mf_kinds_are(mut db: KvDb, mapped: bool) -> bool {
+priv fn mf_kinds_are(mut db: Db, mapped: bool) -> bool {
     let n: u64 = db.tables.len_linear()
     if n == 0u64 { return false }
     let ts: [OpenTable] = db.tables.view_linear()
@@ -55,7 +55,7 @@ priv fn mf_close_sst(move r: SstReader, fault: Option<Error>) needs { std.sys.Fs
     if fault is Option.Some { value: e } { fail e }
 }
 
-priv fn mf_close_db(move db: KvDb, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
+priv fn mf_close_db(move db: Db, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
     db.close()?
     if fault is Option.Some { value: e } { fail e }
 }
@@ -74,9 +74,9 @@ priv fn mf_open_mapped_sst_error(path: str) -> Option<Error> needs { std.sys.Fs 
 }
 
 priv fn mf_open_mapped_db_error(dir: str, opts: Config) -> Option<Error> needs { std.sys.Fs } {
-    let opened: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let opened: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_mapped(dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
     match opened {
         std.Result.Err { error } => Option.Some { value: error }
         std.Result.Ok { value: db } => {
@@ -86,7 +86,7 @@ priv fn mf_open_mapped_db_error(dir: str, opts: Config) -> Option<Error> needs {
     }
 }
 
-/// Exercises mapped SST reads, KvDb.open_mapped, and Pread -> Mapped remapping without naming
+/// Exercises mapped SST reads, Db.open_mapped, and Pread -> Mapped remapping without naming
 /// any host OS capability in its signature.
 priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
     let sst_path: str = "${dir}/one.sst"
@@ -129,10 +129,10 @@ priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
 
     let db_dir: str = "${dir}/db"
     let opts: Config = mf_opts()
-    let opened_db: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(db_dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
-    let write_db: KvDb = match opened_db {
+    let opened_db: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_with(db_dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
+    let write_db: Db = match opened_db {
         std.Result.Err { error } => fail error,
         std.Result.Ok { value: db } => db,
     }
@@ -145,10 +145,10 @@ priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
     } catch { e => Option<Error>.Some { value: e } }
     mf_close_db(move write_db, write_fault)?
 
-    let mapped_db: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(db_dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
-    let mapped_db_handle: KvDb = match mapped_db {
+    let mapped_db: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_mapped(db_dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
+    let mapped_db_handle: Db = match mapped_db {
         std.Result.Err { error } => fail error,
         std.Result.Ok { value: db } => db,
     }
@@ -172,10 +172,10 @@ priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
     mf_close_db(move mapped_db_handle, mapped_fault)?
     assert mapped_ok
 
-    let pread_db: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(db_dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
-    let pread_handle: KvDb = match pread_db {
+    let pread_db: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_with(db_dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
+    let pread_handle: Db = match pread_db {
         std.Result.Err { error } => fail error,
         std.Result.Ok { value: db } => db,
     }
@@ -208,10 +208,10 @@ priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn mf_remap_mismatch(dir: str, opts: Config) needs { std.sys.Fs } fails { Error } {
-    let opened: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
-    let db: KvDb = match opened {
+    let opened: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
+    let db: Db = match opened {
         std.Result.Err { error } => fail error,
         std.Result.Ok { value: db } => db,
     }
@@ -257,10 +257,10 @@ priv fn mf_mismatch_case(dir: str, opts: Config) needs { std.sys.Fs } fails { Er
 
 priv fn mf_reopen_mapped_ok(dir: str, opts: Config) needs { std.sys.Fs } fails { Error } {
     let db_dir: str = "${dir}/db"
-    let opened: std.Result<KvDb, Error> = try {
-        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(db_dir, opts)? }
-    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
-    let db: KvDb = match opened {
+    let opened: std.Result<Db, Error> = try {
+        std.Result<Db, Error>.Ok { value: Db.open_mapped(db_dir, opts)? }
+    } catch { e => std.Result<Db, Error>.Err { error: e } }
+    let db: Db = match opened {
         std.Result.Err { error } => fail error,
         std.Result.Ok { value: db } => db,
     }
@@ -285,7 +285,7 @@ priv fn mf_reopen_mapped_ok(dir: str, opts: Config) needs { std.sys.Fs } fails {
     assert check_ok
 }
 
-test "mapped SST reads, KvDb.open_mapped, and remap_tables succeed on MemFs and SimFs" {
+test "mapped SST reads, Db.open_mapped, and remap_tables succeed on MemFs and SimFs" {
     provide { std.sys.MemFs } {
         run_mapped_suite("/mf")?
     }
@@ -296,7 +296,7 @@ test "mapped SST reads, KvDb.open_mapped, and remap_tables succeed on MemFs and 
     }
 }
 
-test "empty, short, and overlong maps fail Corrupt on SST open, KvDb.open_mapped, and remap_tables without wedging the database" {
+test "empty, short, and overlong maps fail Corrupt on SST open, Db.open_mapped, and remap_tables without wedging the database" {
     provide { std.sys.MemFs } {
         let dir: str = "/mf_bad"
         run_mapped_suite(dir)?

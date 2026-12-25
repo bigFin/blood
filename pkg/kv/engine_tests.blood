@@ -22,14 +22,14 @@ priv fn et_val(seed: u64, len: u64) -> Vec<u8> {
     out
 }
 
-priv fn et_eq(mut db: KvDb, k: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn et_eq(mut db: Db, k: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     match db.get(k)? {
         Option.Some { value } => std.bytes.eq(value.view_of(), want)
         Option.None => false
     }
 }
 
-priv fn et_release_ok(mut db: KvDb, move snap: Snapshot) -> bool {
+priv fn et_release_ok(mut db: Db, move snap: Snapshot) -> bool {
     match db.release_snapshot(move snap) {
         Result.Ok { .. } => true
         Result.Err { error: back } => {
@@ -40,8 +40,8 @@ priv fn et_release_ok(mut db: KvDb, move snap: Snapshot) -> bool {
 }
 
 priv fn et_open_corrupt(dir: str, opts: Config) -> bool needs { std.sys.Fs } {
-    let res: Result<KvDb, Error> = try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-        catch { e => Result<KvDb, Error>.Err { error: e } }
+    let res: Result<Db, Error> = try { Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? } }
+        catch { e => Result<Db, Error>.Err { error: e } }
     match res {
         Result.Ok { value: db } => { let _ = (try db.close()).ok(); false }
         Result.Err { error } => error is Error.Corrupt
@@ -54,14 +54,14 @@ priv fn et_flip_byte(src: [u8], at: u64) -> Vec<u8> {
     out
 }
 
-priv fn et_close_res(move db: KvDb, res: Option<Error>) needs { std.sys.Fs } fails { Error } {
+priv fn et_close_res(move db: Db, res: Option<Error>) needs { std.sys.Fs } fails { Error } {
     let cerr: Option<Error> = try { db.close()?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
     if res is Option.Some(e) { fail e }
     if cerr is Option.Some(e) { fail e }
 }
 
 priv fn run_wal_case(dir: str, opts: Config) needs { std.sys.Fs, std.r#test.Asserts } fails { Error, std.sys.IoError } {
-    let db: KvDb = KvDb.open_with(dir, opts)?
+    let db: Db = Db.open_with(dir, opts)?
     let wp: str = ""
     let e1: Option<Error> = try {
         db.put(b"a", b"1")?
@@ -93,7 +93,7 @@ priv fn run_wal_case(dir: str, opts: Config) needs { std.sys.Fs, std.r#test.Asse
     assert et_open_corrupt(dir, opts)
     let cut: Vec<u8> = owned_vec(orig.view_of()[0u64..f3_start + 5u64])
     std.sys.Fs.write(wp, cut)?
-    let db2: KvDb = KvDb.open_with(dir, opts)?
+    let db2: Db = Db.open_with(dir, opts)?
     let e2: Option<Error> = try {
         assert et_eq(mut db2, b"a", b"1")? && et_eq(mut db2, b"d", b"4")?
         assert !db2.contains(b"e")?
@@ -156,7 +156,7 @@ test "WiscKey blob separation, threshold=0 disable, BLAKE3 seal, and blob_gc" {
         provide { std.sys.SimFs } {
             let opts: Config = Config { blob_threshold: 1024u64, auto_compact: false }
             let big1: Vec<u8> = et_val(2u64, 4096u64)
-            let db: KvDb = KvDb.open_with("/blobs", opts)?
+            let db: Db = Db.open_with("/blobs", opts)?
             let e1: Option<Error> = try {
                 let small: Vec<u8> = et_val(1u64, 512u64)
                 let big2: Vec<u8> = et_val(3u64, 2048u64)
@@ -186,7 +186,7 @@ test "WiscKey blob separation, threshold=0 disable, BLAKE3 seal, and blob_gc" {
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
             et_close_res(move db, e1)?
-            let db_no: KvDb = KvDb.open_with("/no_blobs", Config { blob_threshold: 0u64 })?
+            let db_no: Db = Db.open_with("/no_blobs", Config { blob_threshold: 0u64 })?
             let e2: Option<Error> = try {
                 db_no.put(b"big", big1.view_of())?
                 db_no.flush()?
@@ -206,7 +206,7 @@ test "leveled compaction L0->L1->L3 Zstd, MVCC snapshots, tombstone GC, and mult
                 l0_trigger: 3u32, l1_max_bytes: 2048u64, level_ratio: 2u64,
                 target_file_bytes: 2048u64, blob_threshold: 0u64, auto_compact: true,
             }
-            let db: KvDb = KvDb.open_with("/levels", opts)?
+            let db: Db = Db.open_with("/levels", opts)?
             let mp: str = ""
             let rel_ok: bool = true
             let e1: Option<Error> = try {
@@ -273,7 +273,7 @@ priv fn et_blob_ref_body(key: [u8], vlen: u64) -> std.bytes.Bytes {
 test "wal rejects external BlobRef WriteBatch while replaying internal BlobRef WAL frames" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
-            let db: KvDb = KvDb.open("/blobref_reject")?
+            let db: Db = Db.open("/blobref_reject")?
             let e1: Option<Error> = try {
                 let good_ptr: std.bytes.Bytes = et_blob_ref_body(b"k", BLOB_PTR_LEN)
                 let bad_ptr: std.bytes.Bytes = et_blob_ref_body(b"k", BLOB_PTR_LEN - 1u64)
@@ -304,7 +304,7 @@ test "WriteTx.put and delete enforce MAX_KEY_LEN eagerly without mutating staged
         provide { std.sys.SimFs } {
             let max_key: Vec<u8> = et_val(7u64, MAX_KEY_LEN)
             let big_key: Vec<u8> = et_val(9u64, MAX_KEY_LEN + 1u64)
-            let db: KvDb = KvDb.open("/tx_keylen")?
+            let db: Db = Db.open("/tx_keylen")?
             let tx: WriteTx = db.begin()
             let stage_err: Option<Error> = try {
                 tx.put(b"ok", b"1")?
@@ -321,7 +321,7 @@ test "WriteTx.put and delete enforce MAX_KEY_LEN eagerly without mutating staged
                 assert tx.get(max_key.view_of())? is Option.None
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
-            let db: KvDb = match stage_err {
+            let db: Db = match stage_err {
                 Option.Some(e) => {
                     et_close_res(tx.rollback(), Option<Error>.Some { value: e })?
                     fail e
@@ -348,7 +348,7 @@ test "WriteTx.put and delete enforce MAX_KEY_LEN eagerly without mutating staged
 test "write_batch_with supports Async, Ordered, and Stable durability modes" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
-            let db: KvDb = KvDb.open_with("/dur", Config { durability: Durability.Stable })?
+            let db: Db = Db.open_with("/dur", Config { durability: Durability.Stable })?
             let e1: Option<Error> = try {
                 let ba: WriteBatch = WriteBatch.new(); ba.put(b"k_async", b"1")
                 let bo: WriteBatch = WriteBatch.new(); bo.put(b"k_ord", b"2")
@@ -359,7 +359,7 @@ test "write_batch_with supports Async, Ordered, and Stable durability modes" {
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
             et_close_res(move db, e1)?
-            let db2: KvDb = KvDb.open("/dur")?
+            let db2: Db = Db.open("/dur")?
             let e2: Option<Error> = try {
                 assert et_eq(mut db2, b"k_async", b"1")? && et_eq(mut db2, b"k_ord", b"2")? && et_eq(mut db2, b"k_stab", b"3")?
                 Option<Error>.None
@@ -436,7 +436,7 @@ test "adversarial WAL seq overflow, manifest bounds, huge BlobPtr scan, level_by
     // 5. blob_gc with min_dead_pct = u64::MAX does not overflow when tot > live_bytes.
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let gopts: Config = Config { memtable_bytes: 2048u64, blob_threshold: 8u64, durability: Durability.Async, auto_compact: false }
-        let db: KvDb = KvDb.open_with("/gc_pct_ovf", gopts)?
+        let db: Db = Db.open_with("/gc_pct_ovf", gopts)?
         let err: Option<Error> = try {
             db.put(b"k1", b"0123456789abcdef")?
             db.put(b"k2", b"0123456789abcdef")?
@@ -598,7 +598,7 @@ test "leveled compaction never drops dst_level tombstones overlapping lower leve
             target_file_bytes: 1_000_000u64, blob_threshold: 0u64, auto_compact: false,
         }
         // High-side overhang: L2=[p..z], L1=[k..z] with Delete(z), L0=[a..m] overlaps L1 only.
-        let db: KvDb = KvDb.open_with("/zombie_hi", opts)?
+        let db: Db = Db.open_with("/zombie_hi", opts)?
         let e1: Option<Error> = try {
             db.put(b"p", b"live_p")?
             db.put(b"z", b"RESURRECTED")?
@@ -620,7 +620,7 @@ test "leveled compaction never drops dst_level tombstones overlapping lower leve
         et_close_res(move db, e1)?
 
         // Low-side overhang: L2=[a..c], L1=[a..m] with Delete(a), L0=[k..z] overlaps L1 only.
-        let db2: KvDb = KvDb.open_with("/zombie_lo", opts)?
+        let db2: Db = Db.open_with("/zombie_lo", opts)?
         let e2: Option<Error> = try {
             db2.put(b"a", b"RESURRECTED")?
             db2.put(b"c", b"live_c")?
@@ -644,7 +644,7 @@ test "leveled compaction never drops dst_level tombstones overlapping lower leve
 test "MemTable get_at clamps snap_seq > MAX_SEQ consistently with SST; empty and 65535B keys round-trip across reopen" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let max_k: Vec<u8> = et_val(5u64, MAX_KEY_LEN)
-        let db: KvDb = KvDb.open_with("/seq_edges", Config { auto_compact: false, blob_threshold: 0u64 })?
+        let db: Db = Db.open_with("/seq_edges", Config { auto_compact: false, blob_threshold: 0u64 })?
         let e1: Option<Error> = try {
             db.put(b"", b"")?
             db.put(b"alpha", b"beta")?
@@ -663,7 +663,7 @@ test "MemTable get_at clamps snap_seq > MAX_SEQ consistently with SST; empty and
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
         et_close_res(move db, e1)?
-        let db2: KvDb = KvDb.open_with("/seq_edges", Config { verify_on_open: VerifyMode.Full })?
+        let db2: Db = Db.open_with("/seq_edges", Config { verify_on_open: VerifyMode.Full })?
         let e2: Option<Error> = try {
             assert et_eq(mut db2, b"", b"")? && et_eq(mut db2, b"alpha", b"beta")?
             assert et_eq(mut db2, max_k.view_of(), b"maxval")?
@@ -776,7 +776,7 @@ test "manifest invariants, orphan future WAL sweep, Fast-mode size/count checks,
     assert (try { validate_db_options(Config { l1_max_bytes: 0u64 })?; false } catch { e => e is Error.InvalidOption })
 
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db: KvDb = KvDb.open_with("/inv_dir", Config { blob_threshold: 8u64, auto_compact: false, verify_on_open: VerifyMode.Fast })?
+        let db: Db = Db.open_with("/inv_dir", Config { blob_threshold: 8u64, auto_compact: false, verify_on_open: VerifyMode.Fast })?
         let blob_id: u32 = 0u32
         let e1: Option<Error> = try {
             // 3. write_group rejects u32 op_count overflow cleanly without trapping.
@@ -795,7 +795,7 @@ test "manifest invariants, orphan future WAL sweep, Fast-mode size/count checks,
         // 4. Orphan future WAL (id > st.wal_id) is swept on reopen.
         let orphan_wal: str = wal_file_path("/inv_dir", 999u32)
         std.sys.Fs.write(orphan_wal, [1u8, 2u8])?
-        let db2: KvDb = KvDb.open_with("/inv_dir", Config { blob_threshold: 8u64, verify_on_open: VerifyMode.Fast })?
+        let db2: Db = Db.open_with("/inv_dir", Config { blob_threshold: 8u64, verify_on_open: VerifyMode.Fast })?
         et_close_res(move db2, Option<Error>.None)?
         assert !std.sys.Fs.exists(orphan_wal)?
 
@@ -813,7 +813,7 @@ test "missing CURRENT refuses open as Corrupt without sweeping MANIFEST, SST, bl
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir: str = "/no_current_wipe"
         let opts: Config = Config { blob_threshold: 16u64, auto_compact: false, verify_on_open: VerifyMode.Fast }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let sst_path: str = ""
         let blob_path: str = ""
         let man_path: str = ""
@@ -865,7 +865,7 @@ test "1-byte bit-rot in SST fanout, block index, fence keys, or bloom filter fai
         let opts: Config = Config {
             block_size: 128u64, auto_compact: false, verify_on_open: VerifyMode.Fast,
         }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let sp: str = ""
         let meta: TableMeta = TableMeta {
             entries: 0u64, min_seq: 0u64, max_seq: 0u64, block_count: 0u32, filter_blocks: 0u32,
@@ -906,11 +906,11 @@ test "1-byte bit-rot in SST fanout, block index, fence keys, or bloom filter fai
                 Result.Err { error } => error is Error.Corrupt
             }
             assert pre_bad
-            // KvDb.open under VerifyMode.Fast must fail Corrupt immediately (never returning None on get).
+            // Db.open under VerifyMode.Fast must fail Corrupt immediately (never returning None on get).
             assert et_open_corrupt(dir, opts)
         }
         std.sys.Fs.write(sp, clean_sst)?
-        let db_ok: KvDb = KvDb.open_with(dir, opts)?
+        let db_ok: Db = Db.open_with(dir, opts)?
         let e2: Option<Error> = try {
             assert db_ok.get(b"idx_0017")? is Option.Some
             db_ok.fsck()?
@@ -940,7 +940,7 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
     provide { std.sim.SimDisk, std.sys.SimFs } {
         // 1. Unflushed DB with 21 writes (next_seq = 22): truncating active WAL to 0 bytes must fail Corrupt (never rewind 22 -> 1!).
         let dir1: str = "/wal_zero_unflushed"
-        let db1: KvDb = KvDb.open(dir1)?
+        let db1: Db = Db.open(dir1)?
         let wp1: str = ""
         let e1: Option<Error> = try {
             for i in 0u64..21u64 {
@@ -964,7 +964,7 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
 
         // Restoring the intact WAL recovers all 21 writes and next_seq == 22.
         std.sys.Fs.write(wp1, saved_wal1)?
-        let db1_ok: KvDb = KvDb.open(dir1)?
+        let db1_ok: Db = Db.open(dir1)?
         let e1_ok: Option<Error> = try {
             assert db1_ok.stats().next_seq == 22u64 && db1_ok.count()? == 21u64
             Option<Error>.None
@@ -975,7 +975,7 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
         // even truncating active WAL back to a valid 32-byte segment header must fail Corrupt so next_seq never rewinds!
         let dir2: str = "/wal_manifest_seq_floor"
         let opts2: Config = Config { l0_trigger: 2u32, auto_compact: false }
-        let db2: KvDb = KvDb.open_with(dir2, opts2)?
+        let db2: Db = Db.open_with(dir2, opts2)?
         let wp2: str = ""
         let wid2: u32 = 0u32
         let fseq2: u64 = 0u64
@@ -1004,7 +1004,7 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
     }
 }
 
-priv fn setup_compact_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+priv fn setup_compact_crash(mut db: Db) -> Option<str> needs { std.sys.Fs } fails { Error } {
     for i in 0..4 {
         let k = et_key("s1_", i)
         db.put(k.view_of(), b"flushed_v1")?
@@ -1046,7 +1046,7 @@ priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> boo
     let setup_error: Option<Error> = .None
     provide { std.sys.SimFs } {
         try {
-            let db = KvDb.open_with(dir, opts)?
+            let db = Db.open_with(dir, opts)?
             let e: Option<Error> = .None
             try {
                 failed_stage = setup_compact_crash(mut db)?
@@ -1065,7 +1065,7 @@ priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> boo
     std.sim.Disk.crash_from(mut t)
     provide { std.sys.SimFs } {
         let reopened: Result<bool, Error> = try {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let ok: bool = false
             let e: Option<Error> = try {
                 db.fsck()?
@@ -1092,7 +1092,7 @@ priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> boo
     }
 }
 
-priv fn setup_blob_gc_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+priv fn setup_blob_gc_crash(mut db: Db) -> Option<str> needs { std.sys.Fs } fails { Error } {
     db.put(b"keep", b"0123456789abcdef_keep_blob")?
     db.put(b"dead", b"0123456789abcdef_dead_blob_payload")?
     db.flush()?
@@ -1124,7 +1124,7 @@ priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk
     let setup_error: Option<Error> = .None
     provide { std.sys.SimFs } {
         try {
-            let db = KvDb.open_with(dir, opts)?
+            let db = Db.open_with(dir, opts)?
             let e: Option<Error> = .None
             try {
                 failed_stage = setup_blob_gc_crash(mut db)?
@@ -1143,7 +1143,7 @@ priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk
     std.sim.Disk.crash_from(mut t)
     provide { std.sys.SimFs } {
         let reopened: Result<bool, Error> = try {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let ok: bool = false
             let e: Option<Error> = try {
                 db.fsck()?
@@ -1201,21 +1201,21 @@ test "A16-P1-1: compact_step and blob_gc sync per-batch Async and Ordered WAL fr
 }
 
 /// Writes and flushes a key, then fails after registering a `defer` close: the failing path must
-/// release the exclusive `LOCK` instead of leaking a live `linear KvDb`.
+/// release the exclusive `LOCK` instead of leaking a live `linear Db`.
 priv fn lc_fail_after_flush(dir: str) -> () needs { std.sys.Fs } fails { Error } {
-    let db: KvDb = KvDb.open(dir)?
-    defer KvDb.close_quiet(move db)
+    let db: Db = Db.open(dir)?
+    defer Db.close_quiet(move db)
     db.put(b"kept", b"across-fail")?
     db.flush()?
     fail Error.Usage
 }
 
-test "linear KvDb: mut methods and field borrows compact and scan without destructuring" {
+test "linear Db: mut methods and field borrows compact and scan without destructuring" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
             let opts: Config = Config { blob_threshold: 1024u64, auto_compact: false }
             let big: Vec<u8> = et_val(7u64, 4096u64)
-            let db: KvDb = KvDb.open_with("/linear_lifecycle", opts)?
+            let db: Db = Db.open_with("/linear_lifecycle", opts)?
             let e1: Option<Error> = try {
                 db.put(b"a", b"one")?
                 db.put(b"b", big.view_of())?
@@ -1236,7 +1236,7 @@ test "linear KvDb: mut methods and field borrows compact and scan without destru
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
             et_close_res(move db, e1)?
-            let again: KvDb = KvDb.open_with("/linear_lifecycle", Config { auto_compact: false, verify_on_open: VerifyMode.Full })?
+            let again: Db = Db.open_with("/linear_lifecycle", Config { auto_compact: false, verify_on_open: VerifyMode.Full })?
             let e2: Option<Error> = try {
                 assert et_eq(mut again, b"b", big.view_of())? && !again.contains(b"c")?
                 Option<Error>.None
@@ -1246,12 +1246,12 @@ test "linear KvDb: mut methods and field borrows compact and scan without destru
     }
 }
 
-test "linear KvDb: a failing path closes through defer, releases LOCK, and keeps committed writes" {
+test "linear Db: a failing path closes through defer, releases LOCK, and keeps committed writes" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
             let failed: bool = try { lc_fail_after_flush("/linear_fail")?; false } catch { e => e is Error.Usage }
             assert failed
-            let db: KvDb = KvDb.open("/linear_fail")?
+            let db: Db = Db.open("/linear_fail")?
             let e: Option<Error> = try {
                 assert et_eq(mut db, b"kept", b"across-fail")?
                 Option<Error>.None
@@ -1267,7 +1267,7 @@ test "a Pread get never skips future block checksums, and a flipped block byte f
         let opts: Config = Config {
             block_size: 128u64, auto_compact: false, verify_on_open: VerifyMode.Fast,
         }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let sp: str = ""
         let tid: u32 = 0u32
         let k0: Vec<u8> = et_key("v_", 0u64)
@@ -1293,7 +1293,7 @@ test "a Pread get never skips future block checksums, and a flipped block byte f
         // first read of the block must re-hash and refuse it: a block is never trusted blindly.
         let orig: Vec<u8> = std.sys.Fs.read(sp)?
         std.sys.Fs.write(sp, et_flip_byte(orig.view_of(), 4u64))?
-        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let db2: Db = Db.open_with(dir, opts)?
         let got: Result<Option<Vec<u8>>, Error> = try {
             Result.Ok { value: db_get_at_seq(mut db2, k0.view_of(), db2.manifest.next_seq - 1u64)? }
         } catch { e => Result.Err { error: e } }
@@ -1311,7 +1311,7 @@ test "scan_each and scan_prefix_each stream exactly the rows and bytes the colle
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir: str = "/stream_scan"
         let opts: Config = Config { auto_compact: false }
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let e1: Option<Error> = try {
             for i in 0u64..30u64 {
                 let k: Vec<u8> = et_key("s_", i)
@@ -1442,7 +1442,7 @@ test "MVCC across page splits, an oversize record and arena reuse after clear" {
 }
 
 priv fn et_assert_bad_compact_level(
-    dir: str, opts: Config, mut db: KvDb, level: u8, want_ssts: u64,
+    dir: str, opts: Config, mut db: Db, level: u8, want_ssts: u64,
 ) needs { std.sys.Fs, std.r#test.Asserts } {
     assert (try {
         run_compact_all(dir, opts, mut db.manifest, mut db.tables, level, MAX_SEQ)?
@@ -1460,7 +1460,7 @@ test "run_compact_all and run_compact_all_tracked reject target_level >= NUM_LEV
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let opts: Config = Config { durability: Durability.Async, auto_compact: false }
         let dir: str = "/cmp_bad_lvl"
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let err: Option<Error> = try {
             et_assert_bad_compact_level(dir, opts, mut db, NUM_LEVELS.to_u8(), 0u64)
             et_assert_bad_compact_level(dir, opts, mut db, 255u8, 0u64)
@@ -1481,7 +1481,7 @@ test "run_compact_all and run_compact_all_tracked reject target_level >= NUM_LEV
 
 test "snapshot release compacts pins in place with zero heap allocations" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db: KvDb = KvDb.open_with("/snap_release_alloc", Config { auto_compact: false })?
+        let db: Db = Db.open_with("/snap_release_alloc", Config { auto_compact: false })?
         let s1: Snapshot = db.snapshot()
         let s2: Snapshot = db.snapshot()
         let s3: Snapshot = db.snapshot()
@@ -1511,9 +1511,9 @@ priv fn et_lock_free(dir: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn et_open_res(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
-    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-    catch { e => Result<KvDb, Error>.Err { error: e } }
+priv fn et_open_res(dir: str, opts: Config) -> Result<Db, Error> needs { std.sys.Fs } {
+    try { Result<Db, Error>.Ok { value: Db.open_with(dir, opts)? } }
+    catch { e => Result<Db, Error>.Err { error: e } }
 }
 
 test "reopen syncs directory before sweeping orphans or accepting Stable writes after CURRENT dir-sync EIO" {
@@ -1523,7 +1523,7 @@ test "reopen syncs directory before sweeping orphans or accepting Stable writes 
     let dirty_cut: u64 = 0u64
     for cut: u64 in 1u64..120u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let cur_before: Vec<u8> = Vec.new<u8>()
             let old_wal: str = db.active_wal_path()
             let cur_changed: bool = false
@@ -1547,14 +1547,14 @@ test "reopen syncs directory before sweeping orphans or accepting Stable writes 
                 dirty_hits = dirty_hits + 1u64
                 dirty_cut = cut
                 assert cur_changed && wal_kept
-                let db2: KvDb = KvDb.open_with(dir, opts)?
+                let db2: Db = Db.open_with(dir, opts)?
                 let put_err: Option<Error> = try {
                     db2.put(b"k", b"v")?
                     Option<Error>.None
                 } catch { e => Option<Error>.Some { value: e } }
                 et_close_res(move db2, put_err)?
                 et_crash_drop_pending()
-                let db3: KvDb = KvDb.open_with(dir, opts)?
+                let db3: Db = Db.open_with(dir, opts)?
                 let chk: Option<Error> = try {
                     assert et_eq(mut db3, b"base", b"1")? && et_eq(mut db3, b"k", b"v")?
                     Option<Error>.None
@@ -1568,7 +1568,7 @@ test "reopen syncs directory before sweeping orphans or accepting Stable writes 
     // If fs_sync_dir also fails on reopen, open must fail cleanly without sweeping the old WAL or
     // old manifest, release LOCK, and keep prior committed keys recoverable after pending drop.
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let old_wal: str = db.active_wal_path()
         let old_man: str = db.active_manifest_path()
         let cur_before: Vec<u8> = Vec.new<u8>()
@@ -1598,7 +1598,7 @@ test "reopen syncs directory before sweeping orphans or accepting Stable writes 
 
         et_crash_drop_pending()
         assert std.bytes.eq(std.sys.Fs.read(current_file_path(dir))?.view_of(), cur_before.view_of())
-        let db3: KvDb = KvDb.open_with(dir, opts)?
+        let db3: Db = Db.open_with(dir, opts)?
         let chk: Option<Error> = try {
             assert et_eq(mut db3, b"base", b"1")?
             Option<Error>.None
@@ -1616,7 +1616,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
     for cut: u64 in 1u64..48u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let dir: str = "/async_drop_small"
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
             let step_err: bool = (try db.compact_step()).is_err()
@@ -1628,7 +1628,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
             let close_ok: bool = (try db.close()).is_ok()
             assert put_ok && close_ok
             et_crash_drop_pending()
-            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let db2: Db = Db.open_with(dir, opts)?
             let chk: Option<Error> = try {
                 assert et_eq(mut db2, b"k", b"v")?
                 Option<Error>.None
@@ -1642,7 +1642,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
     for delta: u64 in 1u64..3u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let dir: str = "/async_drop_small_err"
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: small_last_cut, space: 0u64, drop_dirty_on_sync_eio: true })
             let step_err: bool = (try db.compact_step()).is_err()
@@ -1661,7 +1661,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
     for cut: u64 in 1u64..48u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let dir: str = "/async_drop_big"
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let wp: str = db.active_wal_path()
             let put_ok: bool = (try db.put(b"big", big_val.view_of())).is_ok()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
@@ -1682,7 +1682,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
             }
             assert put_ok && dropped && close_ok
             et_crash_drop_pending()
-            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let db2: Db = Db.open_with(dir, opts)?
             let chk: Option<Error> = try {
                 assert et_eq(mut db2, b"big", big_val.view_of())?
                 Option<Error>.None
@@ -1693,7 +1693,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
     assert big_failed >= 1u64
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir: str = "/async_drop_big_stuck"
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let put_ok: bool = (try db.put(b"big", big_val.view_of())).is_ok()
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: big_cut, space: 0u64, drop_dirty_on_sync_eio: true })
         let step_err: bool = (try db.compact_step()).is_err()
@@ -1709,7 +1709,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
     for cut: u64 in 1u64..48u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let dir: str = "/async_drop_mix"
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let put_ok: bool = (try db.put(b"a", b"1")).is_ok()
             let b2: WriteBatch = WriteBatch.new()
             b2.put(b"b", b"2")
@@ -1720,7 +1720,7 @@ test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_ei
             let close_ok: bool = (try db.close()).is_ok()
             assert put_ok && close_ok
             et_crash_drop_pending()
-            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let db2: Db = Db.open_with(dir, opts)?
             let chk: Option<Error> = try {
                 assert et_eq(mut db2, b"a", b"1")?
                 if wb_err { assert db2.get(b"b")? is Option.None } else { assert et_eq(mut db2, b"b", b"2")? }
@@ -1741,7 +1741,7 @@ test "close syncs replayed Async WAL even after CURRENT dir-sync EIO poisons the
     let close_sync_cut: u64 = 0u64
     for cut: u64 in 1u64..48u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
             let c1_err: bool = (try db.close()).is_err()
@@ -1761,14 +1761,14 @@ test "close syncs replayed Async WAL even after CURRENT dir-sync EIO poisons the
     let dirty_cut: u64 = 0u64
     for fcut: u64 in (close_sync_cut + 1u64)..(close_sync_cut + 96u64) {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let db1: KvDb = KvDb.open_with(dir, opts)?
+            let db1: Db = Db.open_with(dir, opts)?
             let put_ok: bool = (try db1.put(b"k", b"v")).is_ok()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: close_sync_cut, space: 0u64, drop_dirty_on_sync_eio: true })
             let c1_err: bool = (try db1.close()).is_err()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
             assert put_ok && c1_err
 
-            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let db2: Db = Db.open_with(dir, opts)?
             let cur_before: Vec<u8> = Vec.new<u8>()
             let saw_k: bool = false
             let flush_err: bool = false
@@ -1793,7 +1793,7 @@ test "close syncs replayed Async WAL even after CURRENT dir-sync EIO poisons the
                 assert cur_changed && c2_ok
                 et_crash_drop_pending()
                 assert std.bytes.eq(std.sys.Fs.read(current_file_path(dir))?.view_of(), cur_before.view_of())
-                let db3: KvDb = KvDb.open_with(dir, opts)?
+                let db3: Db = Db.open_with(dir, opts)?
                 let chk: Option<Error> = try {
                     assert et_eq(mut db3, b"k", b"v")?
                     Option<Error>.None
@@ -1807,14 +1807,14 @@ test "close syncs replayed Async WAL even after CURRENT dir-sync EIO poisons the
     // If the second close's WAL sync also fails under drop_dirty_on_sync_eio, close must report Io
     // (never Ok) and still release LOCK.
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db1: KvDb = KvDb.open_with(dir, opts)?
+        let db1: Db = Db.open_with(dir, opts)?
         let put_ok: bool = (try db1.put(b"k", b"v")).is_ok()
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: close_sync_cut, space: 0u64, drop_dirty_on_sync_eio: true })
         let c1_err: bool = (try db1.close()).is_err()
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
         assert put_ok && c1_err
 
-        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let db2: Db = Db.open_with(dir, opts)?
         let flush_err: bool = false
         let prep: Option<Error> = try {
             assert et_eq(mut db2, b"k", b"v")?
@@ -1844,7 +1844,7 @@ test "current_ambiguous clears after a confirmed manifest commit following a dir
     let dirty_auto_cut: u64 = 0u64
     for acut: u64 in 1u64..160u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let flush_ok: bool = false
             let prep: Option<Error> = try {
                 db.put(b"a", b"1")?
@@ -1875,7 +1875,7 @@ test "current_ambiguous clears after a confirmed manifest commit following a dir
     let recovered_hits: u64 = 0u64
     for scut: u64 in (dirty_auto_cut + 1u64)..(dirty_auto_cut + 120u64) {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let db: KvDb = KvDb.open_with(dir, opts)?
+            let db: Db = Db.open_with(dir, opts)?
             let uncertain: bool = false
             let step_err: bool = false
             let cleared: bool = false
@@ -1903,7 +1903,7 @@ test "current_ambiguous clears after a confirmed manifest commit following a dir
             if step_err && uncertain {
                 recovered_hits = recovered_hits + 1u64
                 et_crash_drop_pending()
-                let db2: KvDb = KvDb.open_with(dir, opts)?
+                let db2: Db = Db.open_with(dir, opts)?
                 let chk: Option<Error> = try {
                     assert et_eq(mut db2, b"a", b"1")?
                         && et_eq(mut db2, b"b", b"2")?
@@ -1919,7 +1919,7 @@ test "current_ambiguous clears after a confirmed manifest commit following a dir
 
     // A successful compact_step also clears current_ambiguous without needing another flush.
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let prep: Option<Error> = try {
             db.put(b"a", b"1")?
             db.flush()?
@@ -2097,7 +2097,7 @@ test "manifest_sweep_orphans and id_in_set_or_slice match linear semantics above
     // Exercise lookup_table_slot (parity with find_table_slot and Corrupt on missing) across >= 20 tables.
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let opts: Config = Config { auto_compact: false }
-        let db: KvDb = KvDb.open_with("/slot_idx", opts)?
+        let db: Db = Db.open_with("/slot_idx", opts)?
         let ok: bool = false
         let err: Option<Error> = try {
             for i: u64 in 0u64..20u64 {
@@ -2134,7 +2134,7 @@ test "manifest_sweep_orphans and id_in_set_or_slice match linear semantics above
 test "blob_slots tracks flushes, lazy lookup, missing blob_id, reopen, and blob_gc across KV_INDEX_MIN" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let opts: Config = Config { auto_compact: false, blob_threshold: 8u64, blob_file_max_bytes: 32u64 }
-        let db: KvDb = KvDb.open_with("/blob_idx_test", opts)?
+        let db: Db = Db.open_with("/blob_idx_test", opts)?
         let ok: bool = false
         let err: Option<Error> = try {
             // Insert 20 distinct blobs (one per flush) to cross KV_INDEX_MIN incrementally via index_blobs_from.
@@ -2200,7 +2200,7 @@ test "blob_slots tracks flushes, lazy lookup, missing blob_id, reopen, and blob_
         if err is Option.Some { value: e } { fail e }
         assert ok
         // Reopen with 20 blobs to verify `open_locked` rebuilds `blob_slots`.
-        let db2: KvDb = KvDb.open_with("/blob_idx_test", opts)?
+        let db2: Db = Db.open_with("/blob_idx_test", opts)?
         let ok2: bool = false
         let err2: Option<Error> = try {
             assert db2.blobs.len_linear() >= 20u64 && !db2.blob_slots.is_empty()
@@ -2247,11 +2247,11 @@ test "blob_slots tracks flushes, lazy lookup, missing blob_id, reopen, and blob_
 test "get_at, get_at_into, and scan_at reject another handle's snapshot with Usage without consuming it" {
     provide { std.sys.MemFs } {
         let opts: Config = Config { auto_compact: false }
-        let db1: KvDb = KvDb.open_with("/snap_owner_1", opts)?
-        let db2: KvDb = match et_open_res("/snap_owner_2", opts) {
+        let db1: Db = Db.open_with("/snap_owner_1", opts)?
+        let db2: Db = match et_open_res("/snap_owner_2", opts) {
             Result.Ok { value } => value
             Result.Err { error } => {
-                KvDb.close_quiet(move db1)
+                Db.close_quiet(move db1)
                 fail error
             }
         }
@@ -2261,8 +2261,8 @@ test "get_at, get_at_into, and scan_at reject another handle's snapshot with Usa
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
         if setup is Option.Some { value: err } {
-            KvDb.close_quiet(move db1)
-            KvDb.close_quiet(move db2)
+            Db.close_quiet(move db1)
+            Db.close_quiet(move db2)
             fail err
         }
         let snap2: Snapshot = db2.snapshot()
@@ -2298,7 +2298,7 @@ test "get_at, get_at_into, and scan_at reject another handle's snapshot with Usa
 
 test "scan, scan_at, and scan_each distinguish None from Some(empty) across memtable and flushed SST" {
     provide { std.sys.MemFs } {
-        let db: KvDb = KvDb.open_with("/opt_bounds", Config { auto_compact: false })?
+        let db: Db = Db.open_with("/opt_bounds", Config { auto_compact: false })?
         let rel_ok: bool = true
         let err: Option<Error> = try {
             db.put(b"", b"z")?
@@ -2346,7 +2346,7 @@ test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without den
         let dir: str = "/sparse_slots_test"
         let opts: Config = Config { auto_compact: false }
         let high_id: u32 = 0x4000_0000u32
-        let db: KvDb = KvDb.open_with(dir, opts)?
+        let db: Db = Db.open_with(dir, opts)?
         let ver: u32 = 0u32
         let old_id: u32 = 0u32
         let e1: Option<Error> = try {
@@ -2366,7 +2366,7 @@ test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without den
         st.next_file_id = high_id + 1u32
         std.sys.Fs.write(mp, encode_manifest(st))?
 
-        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let db2: Db = Db.open_with(dir, opts)?
         let ver2: u32 = 0u32
         let e2: Option<Error> = try {
             assert db2.tables.len_linear() == 1u64 && db2.slots.is_empty()
@@ -2429,7 +2429,7 @@ test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without den
         st2.levels[1u64] = l1_row
         std.sys.Fs.write(mp2, encode_manifest(st2))?
 
-        let db3: KvDb = KvDb.open_with(dir, opts)?
+        let db3: Db = Db.open_with(dir, opts)?
         let e3: Option<Error> = try {
             assert db3.tables.len_linear() == 21u64 && db3.slots.len() == 21u64
             assert et_eq(mut db3, b"k0000", b"v0000")?
@@ -2469,7 +2469,7 @@ test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without den
 }
 
 priv fn collect_each(
-    db: KvDb, from: Option<[u8]>, to: Option<[u8]>, mut out: Vec<Entry>,
+    db: Db, from: Option<[u8]>, to: Option<[u8]>, mut out: Vec<Entry>,
 ) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_each(from, to, { k, v =>
         out.push(Entry { key: owned_vec(k), value: owned_vec(v) })
@@ -2477,7 +2477,7 @@ priv fn collect_each(
 }
 
 priv fn collect_while(
-    db: KvDb, from: Option<[u8]>, to: Option<[u8]>, limit: Option<u64>, mut out: Vec<Entry>,
+    db: Db, from: Option<[u8]>, to: Option<[u8]>, limit: Option<u64>, mut out: Vec<Entry>,
 ) -> ScanStats needs { std.sys.Fs } fails { Error } {
     db.scan_each_while(from, to, { k, v =>
         out.push(Entry { key: owned_vec(k), value: owned_vec(v) })
@@ -2492,7 +2492,7 @@ test "scan_each_while matches scan_each counts, early stop, and lazy-blob steppi
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir = "/stream_scan_while"
         let opts = Config { auto_compact: false, blob_threshold: 8 }
-        let db = KvDb.open_with(dir, opts)?
+        let db = Db.open_with(dir, opts)?
         let err: Option<Error> = try {
             // SST 0: mixed inline (4 B) and lazy-blob (32 B) values.
             for i in 0..10 {
@@ -2637,7 +2637,7 @@ test "scan_each_while defers reading the next SST block on early stop" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let dir = "/stream_scan_while_defer"
         let opts = Config { block_size: 160, auto_compact: false, verify_on_open: .Fast }
-        let db = KvDb.open_with(dir, opts)?
+        let db = Db.open_with(dir, opts)?
         let sp = ""
         let b1_off: u64 = 0
         let expected: Vec<Entry> = []
@@ -2664,7 +2664,7 @@ test "scan_each_while defers reading the next SST block on early stop" {
         let orig = std.sys.Fs.read(sp)?
         std.sys.Fs.write(sp, et_flip_byte(orig.view_of(), b1_off))?
 
-        let db2 = KvDb.open_with(dir, opts)?
+        let db2 = Db.open_with(dir, opts)?
         let e2: Option<Error> = try {
             let snap = db2.manifest.next_seq - 1
             let tables = db2.tables.view_linear()

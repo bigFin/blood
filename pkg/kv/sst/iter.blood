@@ -107,7 +107,6 @@ priv fn iter_load_block(mut it: TableIter, b: TableBacking, meta: TableMeta, idx
     let bv: BlockView = block_parse(it.block_buf.view_range(0u64, plen))?
     it.block_idx = idx
     it.payload_len = plen
-    it.bv = bv
     it.entry_idx = 0u64
     if !it.raw && it.has_cur {
         assign_bytes(mut it.prev_block_key, it.cur_key.view_of())
@@ -120,6 +119,7 @@ priv fn iter_load_block(mut it: TableIter, b: TableBacking, meta: TableMeta, idx
     if bv.common_len > 0u64 {
         it.cur_key.push_bytes(it.block_buf.view_range(BLK_HDR_LEN, BLK_HDR_LEN + bv.common_len))
     }
+    it.bv = move bv
     it.val_off = 0u64
     it.val_len = 0u64
     true

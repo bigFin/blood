@@ -103,27 +103,22 @@ priv fn run_blob_gc_tracked(
         let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
         let blob_hits: u64 = 0u64
         let rerr: Option<Error> = try {
+            let ts: [OpenTable] = tables.view_linear()
             for l: u64 in 0u64..NUM_LEVELS {
                 for i: u64 in 0u64..next_st.levels[l].len() {
                     let tid: u32 = next_st.levels[l][i].id
-                    let (slot, touches, tmeta) = {
-                        let ts: [OpenTable] = tables.view_linear()
-                        let s: u64 = lookup_table_slot(ts, slot_idx, tid)?
-                        (s, table_touches_blobs(ts[s], rewrite_blobs.view_of(), rewrite_set)?, ts[s].meta)
-                    }
-                    if !touches { continue }
+                    let slot = lookup_table_slot(ts, slot_idx, tid)?
+                    let table: view OpenTable = ts[slot]
+                    if !table_touches_blobs(table, rewrite_blobs.view_of(), rewrite_set)? { continue }
                     let nid: u32 = next_st.alloc_id()?
                     let out: SstSink = SstSink.new()
                     let write_r: std.Result<(), Error> = try {
                         SstSink.open(
                             mut out, dir, nid, sst_opts_for_level(opts, l.to_u8()),
-                            tmeta.file_len, tmeta.entries, SST_STREAM_BOUND,
+                            table.meta.file_len, table.meta.entries, SST_STREAM_BOUND,
                         )?
                         let it: TableIter = TableIter.new_raw()
-                        {
-                            let ts: [OpenTable] = tables.view_linear()
-                            table_iter_seek_first_parts(mut it, ts[slot].backing, tmeta)?
-                        }
+                        table_iter_seek_first_parts(mut it, table.backing, table.meta)?
                         while it.valid() {
                             let rewritten: bool = false
                             if it.kind() is ValueKind.BlobRef {
@@ -142,10 +137,7 @@ priv fn run_blob_gc_tracked(
                             if !rewritten {
                                 out.add(it.key_view(), it.seq(), it.kind(), it.val_view())?
                             }
-                            {
-                                let ts: [OpenTable] = tables.view_linear()
-                                table_iter_next_parts(mut it, ts[slot].backing, tmeta)?
-                            }
+                            table_iter_next_parts(mut it, table.backing, table.meta)?
                         }
                         let (fm, ot) = out.install(dir, nid, l.to_u8())?
                         new_tables.push_linear(move ot); next_st.levels[l][i] = fm

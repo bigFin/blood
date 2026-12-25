@@ -419,9 +419,10 @@ test "merge heap stops before corrupt block at hi and evicts invalidated cursor 
             if b1_off == 0u64 || b1_off >= meta.filter_off { code = 2u64 }
             else { raw[b1_off] = raw[b1_off] ^ 0xffu8 }
         }
+        let file_len = meta.file_len
         tables.push_linear(OpenTable { id: 2u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
         st.levels[0u64].push(SstFileMeta {
-            id: 2u32, level: 0u8, file_size: meta.file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
+            id: 2u32, level: 0u8, file_size: file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
             min_key: owned_vec(b"b0"), max_key: owned_vec(b"b2"), seal,
         })
         mh_push_pair(b"a1", 1u64, b"v", b"c0", 1u64, b"v", 3u32, mut st, mut tables)?
