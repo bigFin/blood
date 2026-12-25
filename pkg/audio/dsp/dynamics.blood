@@ -598,6 +598,46 @@ priv const MASTER_MIN_GAIN_DB: f64 = -60.0
 /// by +50 dB into loud constant hiss (still enough to lift a -40 LUFS clip to -16 LUFS).
 priv const MASTER_MAX_GAIN_DB: f64 = 24.0
 
+// Measure the returned window on its own, and across its exact seam when repeated.
+@budget(max_heap_allocs: 0)
+priv fn master_peak_with_tail(samples: [f32], cyclic: bool, r1: [f64; 144], r2: [f64; 144], r3: [f64; 144]) -> f64 {
+    let frames = samples.len() / 2
+    let hist_l: [f64; 12] = [0.0; 12]
+    let hist_r: [f64; 12] = [0.0; 12]
+    let head: u64 = 0
+    let peak: f64 = 0.0
+    for i in 0..frames {
+        let xl = samples[i * 2].to_f64()
+        let xr = samples[i * 2 + 1].to_f64()
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, xl, xr, r1, r2, r3)
+        if tp > peak { peak = tp }
+    }
+    if cyclic {
+        // Wrap the returned samples, not the limiter's independently rendered postroll.
+        let wrap_l = hist_l
+        let wrap_r = hist_r
+        let wrap_head = head
+        for i in 0..11 {
+            let k = (i % frames) * 2
+            let tp = tp_step_stereo(mut wrap_l, mut wrap_r, mut wrap_head, samples[k].to_f64(), samples[k + 1].to_f64(), r1, r2, r3)
+            if tp > peak { peak = tp }
+        }
+    }
+    // The last sample can still affect 11 FIR frames after playback stops.
+    for i in 0..11 {
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, 0.0, 0.0, r1, r2, r3)
+        if tp > peak { peak = tp }
+    }
+    peak
+}
+
+priv fn trim_master_peak(mut work: Vec<f32>, peak_dbtp: f64, ceiling_dbtp: f64) {
+    if peak_dbtp > ceiling_dbtp {
+        let trim = std.f64.pow(10.0, (ceiling_dbtp - peak_dbtp - 0.05) / 20.0).to_f32()
+        for item in mut work { item = item * trim }
+    }
+}
+
 /// Core decimated-search + full-rate true-peak master (up to two `drive_db` polish updates)
 /// evaluating loudness on `[eval_start .. eval_end)`.
 priv fn master_window_lufs(raw: [f32], sr: u32, eval_start: u64, eval_frames: u64, target_lufs: f32, ceiling_dbtp: f32) -> Vec<f32> {
@@ -638,9 +678,25 @@ priv fn master_window_lufs(raw: [f32], sr: u32, eval_start: u64, eval_frames: u6
     }
 
     let (init_lufs, _, _) = gated_lufs_from_hops(meter.hop_e.view_of(), meter.cur_sum, meter.cur_n)
-    if init_lufs <= -100.0 { return raw.to_vec() }
-
     let lim_ceil = clamp_f64(std.f64.pow(10.0, (ceiling_dbtp.to_f64() - 0.10) / 20.0), 0.01, 0.995)
+    if init_lufs <= -100.0 {
+        // A gated-out window can still contain a hot transient. Protect it at unity drive.
+        let ceiling = std.f64.pow(10.0, ceiling_dbtp.to_f64() / 20.0)
+        let window_start = eval_start * 2
+        let window_end = eval_end * 2
+        let cyclic = eval_start > 0 // Only master_loop supplies preroll.
+        if master_peak_with_tail(raw[window_start .. window_end], cyclic, r1, r2, r3) <= ceiling {
+            return raw.to_vec()
+        }
+        let work: Vec<f32> = Vec.filled(raw.len, 0.0)
+        apply_true_peak_limiter(raw, mut work, rate, 1.0, lim_ceil)
+        let peak = master_peak_with_tail(work.view_of()[window_start .. window_end], cyclic, r1, r2, r3)
+        if peak > ceiling {
+            trim_master_peak(mut work, 20.0 * std.f64.log10(peak), ceiling_dbtp.to_f64())
+        }
+        return work
+    }
+
     let drive_db = clamp_f64((target_lufs - init_lufs).to_f64(), MASTER_MIN_GAIN_DB, MASTER_MAX_GAIN_DB)
     let prev_est: f64 = -120.0
 
@@ -676,10 +732,7 @@ priv fn master_window_lufs(raw: [f32], sr: u32, eval_start: u64, eval_frames: u6
         drive_db = next_db
     }
 
-    if last_tp > ceiling_dbtp {
-        let trim = std.f64.pow(10.0, (ceiling_dbtp.to_f64() - last_tp.to_f64() - 0.05) / 20.0).to_f32()
-        for item in mut work { item = item * trim }
-    }
+    trim_master_peak(mut work, last_tp.to_f64(), ceiling_dbtp.to_f64())
     work
 }
 
