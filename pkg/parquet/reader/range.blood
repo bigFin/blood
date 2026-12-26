@@ -52,9 +52,9 @@ pub struct RowGroupScratch {
     priv pool: BufferPool,
 }
 
-/// Create an empty reusable decode workspace whose pooled column buffers are
-/// capped at `max_retained_bytes` (default 4 MiB). Pass `0` to disable buffer
-/// pooling and retain only per-page decompression scratch.
+/// Create an empty reusable decode workspace whose pooled column buffers and
+/// retained decompression scratch vectors are capped at `max_retained_bytes`
+/// (default 4 MiB). Pass `0` to disable cross-row-group retention completely.
 pub fn RowGroupScratch.new(max_retained_bytes: u64 = 4_194_304) -> RowGroupScratch {
     RowGroupScratch {
         query: QueryScratch.new(),
@@ -90,19 +90,29 @@ priv fn nested_scratch_retained_bytes(n: NestedScratch) -> u64 {
 }
 
 /// Total allocated byte capacity currently retained inside `s` across pooled
-/// column buffers and decompression scratch vectors.
+/// column buffers, the pool's free-list backing vector, and all retained
+/// `QueryScratch` / `NestedScratch` vectors. Codec-internal Zstd frame tables
+/// are reset in `trim_row_group_scratch` so no unaccounted codec workspace is
+/// retained across row groups.
 pub fn RowGroupScratch.retained_bytes(s: RowGroupScratch) -> u64 {
+    let pool_meta = std.u64.saturating_mul(s.pool.free.cap(), std.mem.size_of<std.bytes.Bytes>())
+    let pool_total = std.u64.saturating_add(s.pool.retained_bytes, pool_meta)
     std.u64.saturating_add(
-        s.pool.retained_bytes,
+        pool_total,
         std.u64.saturating_add(query_scratch_retained_bytes(s.query), nested_scratch_retained_bytes(s.nested)),
     )
 }
 
-/// Drop any scratch vectors whose individual allocation exceeds `max_retained_bytes`
-/// so one unusually large page or dictionary does not remain pinned across row groups.
+/// Drop Zstd codec frame tables unconditionally and drop any scratch vectors
+/// whose individual allocation exceeds `max_retained_bytes` so no unaccounted
+/// codec workspace or oversized buffer remains pinned across row groups.
+/// When `max_retained_bytes == 0`, releases all retained state completely.
 priv fn trim_row_group_scratch(mut s: RowGroupScratch) {
+    s.query.zstd = std.compress.zstd.DecompressScratch.new()
     let cap_limit = s.pool.max_bytes
     if cap_limit == 0 {
+        s.query = QueryScratch.new()
+        s.nested = NestedScratch {}
         s.pool.free = []
         s.pool.retained_bytes = 0
         return
