@@ -61,6 +61,20 @@ pub fn Buffer.len(b: Buffer) -> u64 {
     b.len
 }
 
+/// Allocated byte capacity of the underlying storage.
+@inline(always)
+pub fn Buffer.cap(b: Buffer) -> u64 {
+    b.data.cap()
+}
+
+/// Unwraps the underlying `std.bytes.Bytes` storage with zero copies.
+/// If `b` was sliced via `into_slice`, this returns the full backing storage
+/// rather than just the active slice; callers reusing capacity should call `.clear()`.
+@inline
+pub fn Buffer.into_bytes(move b: Buffer) -> std.bytes.Bytes {
+    move b.data
+}
+
 /// True iff `b` has zero active bytes.
 @inline(always)
 pub fn Buffer.is_empty(b: Buffer) -> bool {

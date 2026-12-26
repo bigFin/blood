@@ -1,0 +1,50 @@
+namespace arrow
+
+test "Buffer.into_bytes, NullBuffer.into_bitmap, and RecordBatch.drain_buffers return cleared capacity-preserving storage" {
+    let raw = std.bytes.Bytes.with_capacity(256)
+    raw.push_u64_le(42)
+    let buf = Buffer.from_bytes(move raw)
+    assert buf.len() == 8 && buf.cap() >= 256
+    let sliced = buf.into_slice(0, 4)?
+    let unwrapped = sliced.into_bytes()
+    assert unwrapped.cap() >= 256
+
+    let nb_none = NullBuffer.none(4)
+    assert nb_none.into_bitmap().is_none()
+
+    let nb_all = NullBuffer.from_parts(Buffer.zeroed(2), 0, 10, 10)?
+    let .Some(bm) = nb_all.into_bitmap() else { assert false; return }
+    assert bm.cap() >= 2
+
+    let b_int = Int64Builder.new()
+    b_int.append(1); b_int.append_null(); b_int.append(3)
+    let b_str = StringBuilder.new()
+    b_str.append("hello")?; b_str.append("world")?; b_str.append("!")?
+    let b_bool = BooleanBuilder.new()
+    b_bool.append(true); b_bool.append(false); b_bool.append(true)
+
+    let schema = Schema.new([
+        Field.new("i", DataType.Int64, true),
+        Field.new("s", DataType.Utf8, false),
+        Field.new("b", DataType.Boolean, false),
+    ])
+    let batch = RecordBatch.new(move schema, [b_int.finish(), b_str.finish(), b_bool.finish()])?
+    let cols = batch.into_columns()
+    assert cols.len() == 3
+
+    let drained: Vec<std.bytes.Bytes> = []
+    for c in move cols { c.drain_buffers(mut drained) }
+    // Int64 (values + validity) + Utf8 (offsets + data) + Boolean (values) = 5 buffers.
+    assert drained.len() == 5
+    for d in drained {
+        assert d.len() == 0 && d.cap() > 0
+    }
+
+    // Also verify RecordBatch.drain_buffers on sliced batch clears buffers cleanly.
+    let s2 = Schema.new([Field.new("x", DataType.Int64, false)])
+    let b2 = RecordBatch.new(move s2, [Array.from_i64s([10, 20, 30, 40])])?
+    let sub = b2.into_slice(1, 2)?
+    let out2: Vec<std.bytes.Bytes> = []
+    sub.drain_buffers(mut out2)
+    assert out2.len() == 1 && out2[0].len() == 0 && out2[0].cap() >= 32
+}

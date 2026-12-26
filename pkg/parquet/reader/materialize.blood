@@ -43,18 +43,79 @@ priv fn empty_column() -> ColumnOutput {
     ColumnOutput { validity: std.bytes.Bytes.new(), values: std.bytes.Bytes.new(), offsets: std.bytes.Bytes.new() }
 }
 
-priv fn new_column(field: arrow.Field, rows: u64) -> ColumnOutput {
+priv const MAX_POOLED_BUFFERS: u64 = 64
+
+priv struct BufferPool {
+    priv free: Vec<std.bytes.Bytes> = [],
+    priv max_bytes: u64 = 0,
+    priv retained_bytes: u64 = 0,
+}
+
+priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
+    buf.clear()
+    let cap = buf.cap()
+    if cap == 0 || pool.max_bytes == 0 || cap > pool.max_bytes ||
+        pool.free.len() >= MAX_POOLED_BUFFERS ||
+        std.u64.saturating_add(pool.retained_bytes, cap) > pool.max_bytes {
+        return
+    }
+    pool.retained_bytes += cap
+    pool.free.push(move buf)
+}
+
+priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
+    if need == 0 || pool.free.is_empty() { return .None }
+    let max_fit = std.num.max(std.u64.saturating_mul(need, 2), std.u64.saturating_add(need, 65536))
+    let best_idx: Option<u64> = .None
+    let best_cap = std.u64.MAX
+    for i in 0..pool.free.len() {
+        let cap = pool.free[i].cap()
+        if cap >= need && cap <= max_fit && cap < best_cap {
+            best_cap = cap
+            best_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = best_idx else { return .None }
+    let last = pool.free.len() - 1
+    let chosen = if idx == last {
+        pool.free.pop() ?? return .None
+    } else {
+        let tail = pool.free.pop() ?? return .None
+        std.mem.replace(mut pool.free[idx], move tail)
+    }
+    let cap = chosen.cap()
+    pool.retained_bytes = if cap <= pool.retained_bytes { pool.retained_bytes - cap } else { 0 }
+    chosen.clear()
+    .Some(move chosen)
+}
+
+priv fn pool_take(mut pool: BufferPool, need: u64) -> std.bytes.Bytes {
+    if need == 0 { return std.bytes.Bytes.new() }
+    if pool_pop_best_fit(mut pool, need) is .Some(buf) { return move buf }
+    std.bytes.Bytes.with_capacity(need)
+}
+
+priv fn pool_take_zeroed(mut pool: BufferPool, need: u64) -> std.bytes.Bytes {
+    if need == 0 { return std.bytes.Bytes.new() }
+    if pool_pop_best_fit(mut pool, need) is .Some(buf) {
+        buf.resize(need, 0)
+        return move buf
+    }
+    std.bytes.Bytes.zeroed(need)
+}
+
+priv fn new_column(field: arrow.Field, rows: u64, mut pool: BufferPool) -> ColumnOutput {
     let out = empty_column()
     out.total_rows = rows
     let width = scan_value_width(field)
     if width != 0 {
-        out.values = std.bytes.Bytes.with_capacity(rows * width)
+        out.values = pool_take(mut pool, rows * width)
         return out
     }
     match field.data_type {
-        .Boolean => out.values = std.bytes.Bytes.zeroed(scan_bitmap_bytes(rows)),
+        .Boolean => out.values = pool_take_zeroed(mut pool, scan_bitmap_bytes(rows)),
         _ => {
-            out.offsets = std.bytes.Bytes.with_capacity((rows + 1) * 4)
+            out.offsets = pool_take(mut pool, (rows + 1) * 4)
             out.offsets.push_u32_le(0)
         },
     }
@@ -143,9 +204,9 @@ priv fn set_scan_bits_range(mut bits: std.bytes.Bytes, start: u64, count: u64) {
     slice[slice.len() - 1] |= high_mask
 }
 
-priv fn ensure_scan_validity(mut out: ColumnOutput, valid_prefix: u64) {
+priv fn ensure_scan_validity(mut out: ColumnOutput, valid_prefix: u64, mut pool: BufferPool) {
     if !out.validity.is_empty() { return }
-    out.validity = std.bytes.Bytes.zeroed(scan_bitmap_bytes(out.total_rows))
+    out.validity = pool_take_zeroed(mut pool, scan_bitmap_bytes(out.total_rows))
     set_scan_bits_range(mut out.validity, 0, valid_prefix)
 }
 
@@ -157,10 +218,13 @@ priv fn has_single_byte_entries(sc: QueryScratch, count: u64) -> bool {
     true
 }
 
-priv fn append_single_byte_dictionary(codes: [u32], data: [u8], mut out: ColumnOutput, mut left: u64) fails { Error } {
+priv fn append_single_byte_dictionary(codes: [u32], data: [u8], mut out: ColumnOutput, mut pool: BufferPool, mut left: u64) fails { Error } {
     let start = out.values.len()
     if codes.len() > std.i32.MAX.to_u64() - start { fail .SizeLimit }
     charge_scan(mut left, codes.len())?
+    if start == 0 && out.values.cap() == 0 && codes.len() > 0 {
+        out.values = pool_take(mut pool, codes.len())
+    }
     let off = out.offsets.len()
     out.values.resize(start + codes.len(), 0)
     out.offsets.resize(off + 4 * codes.len(), 0)
@@ -182,7 +246,7 @@ priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails
 
 priv fn append_page(
     hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch,
-    mut out: ColumnOutput, mut left: u64,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
     let page = prepare_data_page(hdr, body, col.codec, col.path.field.nullable, mut sc)?
     let payload = if page.in_page_buf {
@@ -203,13 +267,13 @@ priv fn append_page(
     } else if !dict && !bool_rle && page.encoding != .Plain {
         fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
     }
-    append_page_values(payload, page, col.path.field, sc, mut out, mut left)?
+    append_page_values(payload, page, col.path.field, sc, mut pool, mut out, mut left)?
     out.saw_data = true
 }
 
 priv fn append_page_values(
     payload: [u8], page: PreparedPage, field: arrow.Field, sc: QueryScratch,
-    mut out: ColumnOutput, mut left: u64,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
     let dict = page.encoding is .PlainDictionary | .RleDictionary
     let boolean = field.data_type is .Boolean
@@ -235,7 +299,7 @@ priv fn append_page_values(
         }
         if binary {
             if dict && out.single_byte_dictionary {
-                append_single_byte_dictionary(sc.codes.view_of()[..page.num_values], sc.dict_str_data.view_of(), mut out, mut left)?
+                append_single_byte_dictionary(sc.codes.view_of()[..page.num_values], sc.dict_str_data.view_of(), mut out, mut pool, mut left)?
             } else if dict {
                 let dict_count = out.dictionary_count ?? 0
                 for i in 0..page.num_values {
@@ -251,7 +315,11 @@ priv fn append_page_values(
                 let data_bytes = payload.len() - headers
                 if data_bytes > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
                 charge_scan(mut left, data_bytes)?
-                out.values.reserve(data_bytes)
+                if out.values.is_empty() && out.values.cap() == 0 && data_bytes > 0 {
+                    out.values = pool_take(mut pool, data_bytes)
+                } else {
+                    out.values.reserve(data_bytes)
+                }
                 let position: u64 = 0
                 let copied: u64 = 0
                 for _ in 0..page.num_values {
@@ -287,7 +355,7 @@ priv fn append_page_values(
             append_value(payload, field, sc, dict, plain, index, row, mut position, mut out, mut left)?
             value_index += 1
         } else {
-            ensure_scan_validity(mut out, row)
+            ensure_scan_validity(mut out, row, mut pool)
             out.nulls += 1
             if width == 4 { out.values.push_u32_le(0) }
             if width == 8 { out.values.push_u64_le(0) }

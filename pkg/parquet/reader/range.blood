@@ -42,6 +42,111 @@ priv struct PendingPage {
     priv body: ByteRange,
 }
 
+/// Reusable decode workspace shared across `RowGroupReader` instances.
+/// Retains decompression scratch (`QueryScratch` / `NestedScratch`) and a
+/// byte-bounded free-list of cleared Arrow column byte buffers to avoid
+/// per-row-group heap churn while bounding retained memory.
+pub struct RowGroupScratch {
+    priv query: QueryScratch,
+    priv nested: NestedScratch,
+    priv pool: BufferPool,
+}
+
+/// Create an empty reusable decode workspace whose pooled column buffers are
+/// capped at `max_retained_bytes` (default 4 MiB). Pass `0` to disable buffer
+/// pooling and retain only per-page decompression scratch.
+pub fn RowGroupScratch.new(max_retained_bytes: u64 = 4_194_304) -> RowGroupScratch {
+    RowGroupScratch {
+        query: QueryScratch.new(),
+        nested: NestedScratch {},
+        pool: BufferPool { free: [], max_bytes: max_retained_bytes, retained_bytes: 0 },
+    }
+}
+
+/// Configured byte ceiling for pooled column buffers (and individual oversized scratch vectors).
+pub fn RowGroupScratch.max_retained_bytes(s: RowGroupScratch) -> u64 {
+    s.pool.max_bytes
+}
+
+priv fn query_scratch_retained_bytes(q: QueryScratch) -> u64 {
+    let b: u64 = q.page_buf.cap()
+    b = std.u64.saturating_add(b, q.dict_buf.cap())
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.dict_i32.cap(), 4))
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.dict_i64.cap(), 8))
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.dict_f64.cap(), 8))
+    b = std.u64.saturating_add(b, q.dict_str_data.cap())
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.dict_str_off.cap(), 8))
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.codes.cap(), 4))
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.def_bits.cap(), 8))
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(q.sel_bits.cap(), 8))
+    std.u64.saturating_add(b, std.u64.saturating_mul(q.delta_vals.cap(), 8))
+}
+
+priv fn nested_scratch_retained_bytes(n: NestedScratch) -> u64 {
+    let b = std.u64.saturating_mul(n.definitions.cap(), 4)
+    b = std.u64.saturating_add(b, std.u64.saturating_mul(n.repetitions.cap(), 4))
+    b = std.u64.saturating_add(b, n.dictionary.cap())
+    std.u64.saturating_add(b, std.u64.saturating_mul(n.offsets.cap(), 8))
+}
+
+/// Total allocated byte capacity currently retained inside `s` across pooled
+/// column buffers and decompression scratch vectors.
+pub fn RowGroupScratch.retained_bytes(s: RowGroupScratch) -> u64 {
+    std.u64.saturating_add(
+        s.pool.retained_bytes,
+        std.u64.saturating_add(query_scratch_retained_bytes(s.query), nested_scratch_retained_bytes(s.nested)),
+    )
+}
+
+/// Drop any scratch vectors whose individual allocation exceeds `max_retained_bytes`
+/// so one unusually large page or dictionary does not remain pinned across row groups.
+priv fn trim_row_group_scratch(mut s: RowGroupScratch) {
+    let cap_limit = s.pool.max_bytes
+    if cap_limit == 0 {
+        s.pool.free = []
+        s.pool.retained_bytes = 0
+        return
+    }
+    if s.query.page_buf.cap() > cap_limit { s.query.page_buf = Vec.new() }
+    if s.query.dict_buf.cap() > cap_limit { s.query.dict_buf = Vec.new() }
+    if std.u64.saturating_mul(s.query.dict_i32.cap(), 4) > cap_limit { s.query.dict_i32 = Vec.new() }
+    if std.u64.saturating_mul(s.query.dict_i64.cap(), 8) > cap_limit { s.query.dict_i64 = Vec.new() }
+    if std.u64.saturating_mul(s.query.dict_f64.cap(), 8) > cap_limit { s.query.dict_f64 = Vec.new() }
+    if s.query.dict_str_data.cap() > cap_limit { s.query.dict_str_data = Vec.new() }
+    if std.u64.saturating_mul(s.query.dict_str_off.cap(), 8) > cap_limit { s.query.dict_str_off = Vec.new() }
+    if std.u64.saturating_mul(s.query.codes.cap(), 4) > cap_limit { s.query.codes = Vec.new() }
+    if std.u64.saturating_mul(s.query.def_bits.cap(), 8) > cap_limit { s.query.def_bits = Vec.new() }
+    if std.u64.saturating_mul(s.query.sel_bits.cap(), 8) > cap_limit { s.query.sel_bits = Vec.new() }
+    if std.u64.saturating_mul(s.query.delta_vals.cap(), 8) > cap_limit { s.query.delta_vals = Vec.new() }
+    if std.u64.saturating_mul(s.nested.definitions.cap(), 4) > cap_limit { s.nested.definitions = [] }
+    if std.u64.saturating_mul(s.nested.repetitions.cap(), 4) > cap_limit { s.nested.repetitions = [] }
+    if s.nested.dictionary.cap() > cap_limit { s.nested.dictionary = [] }
+    if std.u64.saturating_mul(s.nested.offsets.cap(), 8) > cap_limit { s.nested.offsets = [] }
+}
+
+/// Return a single cleared byte buffer to `s` if it fits within `max_retained_bytes`.
+pub fn RowGroupScratch.recycle_buffer(mut s: RowGroupScratch, move buf: std.bytes.Bytes) {
+    pool_recycle(mut s.pool, move buf)
+}
+
+/// Reclaim cleared column buffers from a finished `arrow.RecordBatch` up to `max_retained_bytes`.
+pub fn RowGroupScratch.recycle_batch(mut s: RowGroupScratch, move batch: arrow.RecordBatch) {
+    if s.pool.max_bytes == 0 || s.pool.free.len() >= MAX_POOLED_BUFFERS { return }
+    let drained: Vec<std.bytes.Bytes> = []
+    batch.drain_buffers(mut drained)
+    for buf in move drained {
+        pool_recycle(mut s.pool, move buf)
+    }
+}
+
+/// Release all retained buffers and reset internal decompression scratch.
+pub fn RowGroupScratch.clear(mut s: RowGroupScratch) {
+    s.query = QueryScratch.new()
+    s.nested = NestedScratch {}
+    s.pool.free = []
+    s.pool.retained_bytes = 0
+}
+
 pub struct RowGroupReader {
     priv plan: RowGroupPlan,
     priv limits: ScanLimits,
@@ -53,11 +158,10 @@ pub struct RowGroupReader {
     priv failed: bool,
     priv output_left: u64,
     priv current: ColumnOutput,
-    priv scratch: QueryScratch,
+    priv scratch: RowGroupScratch,
     priv arrays: Vec<Option<arrow.Array>>,
     priv shapes: Vec<Option<NestedShape>>,
     priv nested: NestedColumn,
-    priv nest_scratch: NestedScratch,
 }
 
 /// Locate the footer from the final eight bytes of the same object version.
@@ -187,6 +291,13 @@ pub fn plan_row_group(meta: FileMetaData, footer: ByteRange, group: u64, columns
 }
 
 pub fn RowGroupReader.new(move plan: RowGroupPlan, limits: ScanLimits) -> RowGroupReader fails { Error } {
+    RowGroupReader.new_with_scratch(move plan, limits, RowGroupScratch.new(0))?
+}
+
+/// Construct a `RowGroupReader` that reuses decompression scratch and pooled
+/// Arrow column buffers from `scratch`. Recover `scratch` with
+/// `RowGroupReader.finish_with_scratch` (or `RowGroupReader.into_scratch` on error).
+pub fn RowGroupReader.new_with_scratch(move plan: RowGroupPlan, limits: ScanLimits, move scratch: RowGroupScratch) -> RowGroupReader fails { Error } {
     if plan.rows > limits.max_rows || plan.columns.len() > limits.max_columns { fail .SizeLimit }
     let output_left = limits.max_output_bytes
     for col in plan.columns {
@@ -198,8 +309,8 @@ pub fn RowGroupReader.new(move plan: RowGroupPlan, limits: ScanLimits) -> RowGro
     for _ in plan.nodes { arrays.push(.None); shapes.push(.None) }
     let r = RowGroupReader {
         column: 0, position: 0, prefix: 0, pending: .None, pages: 0, failed: false,
-        output_left, current: empty_column(), scratch: QueryScratch.new(),
-        arrays: move arrays, shapes: move shapes, nested: NestedColumn {}, nest_scratch: NestedScratch {},
+        output_left, current: empty_column(), scratch: move scratch,
+        arrays: move arrays, shapes: move shapes, nested: NestedColumn {},
         plan: move plan, limits,
     }
     start_columns(mut r)?
@@ -222,7 +333,7 @@ priv fn prefix_limit(r: RowGroupReader) -> u64 {
 priv fn start_columns(mut r: RowGroupReader) fails { Error } {
     while r.column < r.plan.columns.len() {
         let col = r.plan.columns[r.column]
-        if col.flat { r.current = new_column(col.path.field, r.plan.rows) } else {
+        if col.flat { r.current = new_column(col.path.field, r.plan.rows, mut r.scratch.pool) } else {
             r.current = empty_column()
             r.nested = NestedColumn {}
             for _ in 1..col.path.steps.len() { r.nested.shapes.push(NestedShape {}) }
@@ -270,18 +381,18 @@ priv fn accept_page(mut r: RowGroupReader, page: PendingPage, body: [u8]) fails 
     let col = r.plan.columns[r.column]
     if page.header.page_type == .DictionaryPage {
         let count = if col.flat {
-            load_scan_dictionary(page.header, body, col, mut r.scratch)?
+            load_scan_dictionary(page.header, body, col, mut r.scratch.query)?
         } else {
-            load_nested_dictionary(page.header, body, col.path, col.codec, mut r.scratch, mut r.nest_scratch)?
+            load_nested_dictionary(page.header, body, col.path, col.codec, mut r.scratch.query, mut r.scratch.nested)?
         }
         r.current.dictionary_count = .Some(count)
         if col.flat && col.path.field.data_type is .Binary | .Utf8 {
-            r.current.single_byte_dictionary = has_single_byte_entries(r.scratch, count)
+            r.current.single_byte_dictionary = has_single_byte_entries(r.scratch.query, count)
         }
     } else if page.header.page_type != .IndexPage {
-        if col.flat { append_page(page.header, body, col, mut r.scratch, mut r.current, mut r.output_left)? }
+        if col.flat { append_page(page.header, body, col, mut r.scratch.query, mut r.scratch.pool, mut r.current, mut r.output_left)? }
         else {
-            append_nested_page(page.header, body, col, mut r.scratch, mut r.nest_scratch,
+            append_nested_page(page.header, body, col, mut r.scratch.query, mut r.scratch.nested,
                 mut r.current, mut r.nested, r.plan.rows, mut r.output_left)?
         }
     }
@@ -363,6 +474,13 @@ pub fn RowGroupReader.push_range(mut r: RowGroupReader, range: ByteRange, bytes:
 }
 
 pub fn RowGroupReader.finish(move r: RowGroupReader) -> arrow.RecordBatch fails { Error } {
+    let (batch, _) = RowGroupReader.finish_with_scratch(move r)?
+    move batch
+}
+
+/// Finish decoding and return both the materialized `arrow.RecordBatch` and the
+/// trimmed `RowGroupScratch` for reuse on subsequent row groups.
+pub fn RowGroupReader.finish_with_scratch(move r: RowGroupReader) -> (arrow.RecordBatch, RowGroupScratch) fails { Error } {
     if r.failed || r.column != r.plan.columns.len() { fail .InvalidPage }
     let fields: Vec<arrow.Field> = Vec.with_capacity(r.plan.roots.len())
     let columns: Vec<arrow.Array> = Vec.with_capacity(r.plan.roots.len())
@@ -374,5 +492,15 @@ pub fn RowGroupReader.finish(move r: RowGroupReader) -> arrow.RecordBatch fails 
         columns.push(move array)
     }
     let schema = arrow.Schema.new(move fields)
-    arrow.RecordBatch.with_row_count(move schema, move columns, r.plan.rows) catch { _ => fail .InvalidPage }
+    let batch = arrow.RecordBatch.with_row_count(move schema, move columns, r.plan.rows) catch { _ => fail .InvalidPage }
+    let scratch = move r.scratch
+    trim_row_group_scratch(mut scratch)
+    (move batch, move scratch)
+}
+
+/// Recover the trimmed `RowGroupScratch` from `r` (for example after a failed or aborted scan).
+pub fn RowGroupReader.into_scratch(move r: RowGroupReader) -> RowGroupScratch {
+    let scratch = move r.scratch
+    trim_row_group_scratch(mut scratch)
+    move scratch
 }
