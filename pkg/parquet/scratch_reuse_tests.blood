@@ -153,7 +153,9 @@ test "RowGroupScratch resets Zstd codec state and enforces zero retention when m
     let cols: Vec<u64> = [0]
     let limits = ScanLimits {}
 
-    // Non-zero ceiling: Zstd decode matches fresh decode and leaves zstd frame state reset.
+    // Non-zero ceiling: Zstd single-page decode hands page_buf directly to the
+    // returned Array (zero-copy, so retained_bytes == 0 before recycle) and
+    // returns it cleanly to the scratch pool on recycle_batch.
     let sc = RowGroupScratch.new(65_536)
     let want = decode_rg_fresh(file.view_of(), meta, footer, 0, cols.view_of(), limits)?
     let (got, sc2) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move sc)?
@@ -162,13 +164,85 @@ test "RowGroupScratch resets Zstd codec state and enforces zero retention when m
         (.Primitive(wp), .Primitive(gp)) => assert wp.raw_values().eq(gp.raw_values()),
         _ => assert false,
     }
-    assert sc2.retained_bytes() > 0 && sc2.retained_bytes() <= 65_536
-    sc2.clear()
     assert sc2.retained_bytes() == 0
+    sc2.recycle_batch(move got)
+    assert sc2.retained_bytes() >= 4096 && sc2.retained_bytes() <= 65_536
+    let (got2, sc3) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move sc2)?
+    match (want.column(0), got2.column(0)) {
+        (.Primitive(wp), .Primitive(gp)) => assert wp.raw_values().eq(gp.raw_values()),
+        _ => assert false,
+    }
+    sc3.recycle_batch(move got2)
+    assert sc3.retained_bytes() >= 4096 && sc3.retained_bytes() <= 65_536
+    sc3.clear()
+    assert sc3.retained_bytes() == 0
 
-    // Zero ceiling: decoding Zstd leaves retained_bytes == 0.
+    // Zero ceiling: decoding Zstd leaves retained_bytes == 0 even after recycle.
     let zero = RowGroupScratch.new(0)
     let (got_z, zero_after) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move zero)?
     assert got_z.num_rows() == 512
     assert zero_after.retained_bytes() == 0
+    zero_after.recycle_batch(move got_z)
+    assert zero_after.retained_bytes() == 0
+}
+
+test "zero-copy single-page Snappy PLAIN decode preserves exact values across nullable def-level offsets and reuses buffers" {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("k", arrow.DataType.Int64, true),
+        arrow.Field.new("x", arrow.DataType.Float64, true),
+        arrow.Field.new("d", arrow.DataType.Date32, false),
+    ])
+    let bytes = std.bytes.Bytes.new()
+    let writer = Writer.new(schema.clone(), Writer.Options { codec: .Snappy }, mut bytes)?
+    for rg in 0u64..3u64 {
+        let bk = arrow.Int64Builder.new()
+        let bx = arrow.Float64Builder.new()
+        let bd = std.bytes.Bytes.with_capacity(1024 * 4)
+        for r in 0u64..1024u64 {
+            let n = (rg * 10_000 + r).to_i64()
+            bk.append(n)
+            bx.append(n.to_f64() * 0.125 - 10.0)
+            bd.push_u32_le((n % 1000).to_i32().to_u32())
+        }
+        let d_arr = arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+            arrow.DataType.Date32, arrow.Buffer.from_bytes(move bd), arrow.NullBuffer.none(1024), 0, 1024)?)
+        let batch = arrow.RecordBatch.new(schema.clone(), [bk.finish(), bx.finish(), move d_arr])?
+        writer.write_row_group(batch, mut bytes)?
+    }
+    Writer.finish(move writer, mut bytes)?
+
+    let slice = bytes.view_of()
+    let footer = footer_range(slice.len(), slice[slice.len() - 8..])?
+    let meta = read_footer(slice[0..4], slice[footer.offset..footer.offset + footer.length], footer)?
+    let cols: Vec<u64> = [0, 1, 2]
+    let limits = ScanLimits {}
+
+    let scratch = RowGroupScratch.new(262_144)
+    let steady_bytes: u64 = 0
+    for rg in 0u64..3u64 {
+        let want = decode_rg_fresh(slice, meta, footer, rg, cols.view_of(), limits)?
+        let (got, next) = decode_rg_reused(slice, meta, footer, rg, cols.view_of(), limits, move scratch)?
+        scratch = move next
+        // All 3 columns used zero-copy handoff so no idle 4K/8K page_buf sits in scratch
+        // (only tiny def_bits + free-list metadata remain).
+        assert scratch.retained_bytes() <= 512
+        for c in 0u64..3u64 {
+            match (want.column(c), got.column(c)) {
+                (.Primitive(wp), .Primitive(gp)) => {
+                    assert wp.len() == 1024 && gp.len() == 1024
+                    assert wp.null_count() == 0 && gp.null_count() == 0
+                    assert wp.raw_values().eq(gp.raw_values())
+                },
+                _ => assert false,
+            }
+        }
+        scratch.recycle_batch(move got)
+        if rg == 0 {
+            steady_bytes = scratch.retained_bytes()
+            assert steady_bytes >= 1024 * (8 + 8 + 4)
+        } else {
+            // Steady-state buffer count and capacity do not grow across row groups.
+            assert scratch.retained_bytes() == steady_bytes
+        }
+    }
 }

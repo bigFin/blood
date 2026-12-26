@@ -8,6 +8,9 @@ priv struct ColumnOutput {
     priv saw_data: bool = false,
     priv dictionary_count: Option<u64> = .None,
     priv single_byte_dictionary: bool = false,
+    priv values_sliced: bool = false,
+    priv values_offset: u64 = 0,
+    priv values_len: u64 = 0,
     priv validity: std.bytes.Bytes,
     priv values: std.bytes.Bytes,
     priv offsets: std.bytes.Bytes,
@@ -52,7 +55,6 @@ priv struct BufferPool {
 }
 
 priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
-    buf.clear()
     let cap = buf.cap()
     if cap == 0 || pool.max_bytes == 0 || cap > pool.max_bytes ||
         pool.free.len() >= MAX_POOLED_BUFFERS ||
@@ -63,7 +65,7 @@ priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
     pool.free.push(move buf)
 }
 
-priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
+priv fn pool_pop_raw_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
     if need == 0 || pool.free.is_empty() { return .None }
     let max_fit = std.num.max(std.u64.saturating_mul(need, 2), std.u64.saturating_add(need, 65536))
     let best_idx: Option<u64> = .None
@@ -85,6 +87,11 @@ priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.B
     }
     let cap = chosen.cap()
     pool.retained_bytes = if cap <= pool.retained_bytes { pool.retained_bytes - cap } else { 0 }
+    .Some(move chosen)
+}
+
+priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
+    let .Some(chosen) = pool_pop_raw_best_fit(mut pool, need) else { return .None }
     chosen.clear()
     .Some(move chosen)
 }
@@ -109,7 +116,6 @@ priv fn new_column(field: arrow.Field, rows: u64, mut pool: BufferPool) -> Colum
     out.total_rows = rows
     let width = scan_value_width(field)
     if width != 0 {
-        out.values = pool_take(mut pool, rows * width)
         return out
     }
     match field.data_type {
@@ -248,7 +254,42 @@ priv fn append_page(
     hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch,
     mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
+    if col.codec != .Uncompressed {
+        let uncomp = hdr.uncompressed_page_size.to_u64()
+        if uncomp > 0 && sc.page_buf.cap() < uncomp {
+            if pool_pop_raw_best_fit(mut pool, uncomp) is .Some(reused) {
+                let old = std.mem.replace(mut sc.page_buf, reused.into_vec())
+                pool_recycle(mut pool, std.bytes.Bytes.from_vec(move old))
+            } else if uncomp >= 4096 {
+                // Round slightly to a 256-byte bucket so sibling pages whose
+                // RLE definition-level headers differ by a few bytes reuse each
+                // other cleanly after zero-copy buffer handoff.
+                let aligned = std.u64.saturating_add(uncomp, 255) & (std.u64.MAX - 255)
+                let old = std.mem.replace(mut sc.page_buf, Vec.with_capacity_u8(aligned))
+                pool_recycle(mut pool, std.bytes.Bytes.from_vec(move old))
+            }
+        }
+    }
     let page = prepare_data_page(hdr, body, col.codec, col.path.field.nullable, mut sc)?
+    let width = scan_value_width(col.path.field)
+    if width != 0 && !out.values_sliced && out.rows == 0 && page.all_valid &&
+        page.encoding == .Plain && page.in_page_buf &&
+        page.num_values == out.total_rows && page.num_values > 0 &&
+        page.val_start <= 4096 {
+        let need = page.non_null * width
+        if page.val_len < need { fail .Truncated }
+        if page.val_len != need { fail .InvalidPage }
+        if page.val_start + page.val_len <= sc.page_buf.len() &&
+            sc.page_buf.cap() <= std.u64.saturating_add(page.val_len, 4096) {
+            out.values = std.bytes.Bytes.from_vec(std.mem.replace(mut sc.page_buf, Vec.new<u8>()))
+            out.values_sliced = true
+            out.values_offset = page.val_start
+            out.values_len = page.val_len
+            out.rows = page.num_values
+            out.saw_data = true
+            return
+        }
+    }
     let payload = if page.in_page_buf {
         sc.page_buf.view_of()[page.val_start..page.val_start + page.val_len]
     } else {
@@ -267,6 +308,12 @@ priv fn append_page(
     } else if !dict && !bool_rle && page.encoding != .Plain {
         fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
     }
+    if out.values_sliced {
+        if page.num_values > 0 { fail .InvalidPage }
+        if page.encoding == .Plain && !payload.is_empty() { fail .InvalidPage }
+        out.saw_data = true
+        return
+    }
     append_page_values(payload, page, col.path.field, sc, mut pool, mut out, mut left)?
     out.saw_data = true
 }
@@ -284,6 +331,9 @@ priv fn append_page_values(
         let n = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * width }
         if payload.len() < n { fail .Truncated }
         if payload.len() != n { fail .InvalidPage }
+    }
+    if width != 0 && out.values.cap() == 0 && out.total_rows > 0 && page.num_values > 0 {
+        out.values = pool_take(mut pool, out.total_rows * width)
     }
     if page.all_valid {
         if !out.validity.is_empty() { set_scan_bits_range(mut out.validity, out.rows, page.num_values) }
@@ -320,19 +370,26 @@ priv fn append_page_values(
                 } else {
                     out.values.reserve(data_bytes)
                 }
+                let v_start = out.values.len()
+                let o_start = out.offsets.len()
+                out.offsets.resize(o_start + page.num_values * 4, 0)
+                let offsets_dst = out.offsets.slice_mut(o_start, o_start + page.num_values * 4)
                 let position: u64 = 0
                 let copied: u64 = 0
-                for _ in 0..page.num_values {
+                for idx in 0..page.num_values {
                     if payload.len() - position < 4 { fail .Truncated }
                     let len = std.bytes.load_u32_le(payload, position).to_u64()
                     position += 4
                     if len > payload.len() - position { fail .Truncated }
-                    let bytes = payload[position..position + len]
                     // Keep the reservation valid even if a corrupt length eats a later prefix.
                     if len > data_bytes - copied { fail .Truncated }
                     copied += len
-                    out.values.push_bytes(bytes)
-                    out.offsets.push_u32_le(out.values.len().to_u32())
+                    if len == 1 {
+                        out.values.push_byte(payload[position])
+                    } else if len > 0 {
+                        out.values.push_bytes(payload[position..position + len])
+                    }
+                    std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, (v_start + copied).to_u32())
                     position += len
                 }
                 if position != payload.len() { fail .InvalidPage }
@@ -428,7 +485,10 @@ priv fn finish_column(move out: ColumnOutput, field: arrow.Field, rows: u64) -> 
         arrow.NullBuffer.from_parts(move bits, 0, rows, out.nulls) catch { _ => fail .InvalidPage }
     }
     // Arrow validates the concatenated UTF-8 and checks that offsets never split a codepoint.
-    let values = arrow.Buffer.from_bytes(move out.values)
+    let raw_values = arrow.Buffer.from_bytes(move out.values)
+    let values = if out.values_sliced {
+        raw_values.into_slice(out.values_offset, out.values_len) catch { _ => fail .InvalidPage }
+    } else { move raw_values }
     match field.data_type {
         .Int32 | .Float32 | .Date32 | .Int64 | .Float64 | .Timestamp { .. } => {
             let array = arrow.PrimitiveArray.from_parts(field.data_type.clone(), move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
