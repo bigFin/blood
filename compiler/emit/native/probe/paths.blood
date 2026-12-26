@@ -1361,6 +1361,43 @@ priv fn np_has_include_under(canon_key: str, base: str, allow_framework: bool) -
         || (allow_framework && rest.contains(".framework/"))
 }
 
+/// Recognize Nix header outputs without trusting the whole store or an entire derivation output.
+priv fn np_is_nix_header_path(canon_key: str) -> bool {
+    let prefix = "/nix/store/"
+    if !canon_key.starts_with(prefix) { return false }
+    let rest: view str = canon_key[prefix.len()..canon_key.len()]
+    let .Some(slash) = (try rest.find("/")).ok() else { return false }
+    if slash < 34 || slash > 244 || rest.byte(32) != '-' { return false }
+    let base32 = "0123456789abcdfghijklmnpqrsvwxyz"
+    for i in 0..32 {
+        if !cc_has_byte(base32, rest.byte(i)) { return false }
+    }
+    let name: view str = rest[33..slash]
+    if name.starts_with(".") && (name.len() == 1 || name == ".." || name.starts_with(".-") || name.starts_with("..-")) {
+        return false
+    }
+    for i in 33..slash {
+        let c = rest.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            || cc_has_byte("+-._?=", c)) { return false }
+    }
+    let path: view str = rest[(slash + 1)..rest.len()]
+    if path == "include" || path.starts_with("include/")
+        || path == "lib/dbus-1.0/include" || path.starts_with("lib/dbus-1.0/include/") {
+        return true
+    }
+    if !path.starts_with("lib/clang/") { return false }
+    let versioned: view str = path[10..path.len()]
+    let .Some(end) = (try versioned.find("/")).ok() else { return false }
+    if end == 0 { return false }
+    for i in 0..end {
+        let c = versioned.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.') { return false }
+    }
+    let headers: view str = versioned[(end + 1)..versioned.len()]
+    headers == "include" || headers.starts_with("include/")
+}
+
 /// Whether a canonical, comparison-keyed path `canon_key` lies in an allowed system header tree.
 /// Covers versioned compiler/multiarch header layouts (e.g. `/usr/lib/llvm-*/lib/clang/*/include`,
 /// `/usr/lib/<multiarch>/<pkg>/include`, Homebrew Cellar `include`/frameworks, and auto-detected
@@ -1379,6 +1416,7 @@ priv fn np_is_system_header_path_for(sys_roots: Vec<str>, canon_key: str, is_win
         }
         return false
     }
+    if np_is_nix_header_path(canon_key) { return true }
     for base in ["/usr/lib", "/usr/lib64", "/usr/local/lib"] {
         if np_has_include_under(canon_key, base, false) { return true }
     }

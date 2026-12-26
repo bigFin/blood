@@ -1141,6 +1141,27 @@ test "external C dependencies accept Debian's asm/errno.h target only inside the
     }
 }
 
+test "native probe admits only Nix store header layouts on non-Windows" {
+    let store = "/nix/store"
+    let hash = "0123456789abcdfghijklmnpqrsvwxyz"
+    let entry = "$store/$hash-sdk-21.1.8-dev"
+    for root in ["$entry/include", "$entry/lib/clang/21/include", "$entry/lib/dbus-1.0/include"] {
+        assert np_is_system_header_path_for([], root, false)
+        assert np_is_system_header_path_for([], "$root/sub/header.h", false)
+        assert !np_is_system_header_path_for([], root, true)
+        assert !np_is_system_header_path_for([], "${root}-other/header.h", false)
+    }
+    for other in [store.clone(), "$store/", entry.clone(), "$entry/etc/include/header.h",
+        "$entry/share/include/header.h", "$entry/lib/other/include/header.h",
+        "$entry/lib/clang/include/header.h", "$entry/lib/clang/21/share/header.h",
+        "$entry/lib/clang/evil-ver/include/header.h",
+        "$entry/lib/dbus-1.0/other/include/header.h", "$store/${hash}-/include",
+        "$store/short-hash-sdk/include", "$store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-sdk/include",
+        "$store/$hash-bad name/include", "/nix/store-other/$hash-sdk/include"] {
+        assert !np_is_system_header_path_for([], other, false)
+    }
+}
+
 test "external allow_ffi c_sources confinement blocks host, dotdot, symlink, prefix, and stale-receipt escapes while keeping system headers and workspace packages working" {
     // Pure platform-rule checks for filesystem roots, Apple SDK metadata, and inline-asm flags.
     assert np_is_fs_root("") && np_is_fs_root("/") && np_is_fs_root("C:") && np_is_fs_root("C:/") && !np_is_fs_root("/usr")

@@ -69,8 +69,13 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 
 // On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
 // matching system headers were present above, so headless links never require desktop -dev libs.
+// Clang's lib pragma emits the ELF record without inline asm, which fetched packages cannot use.
+// Blood checks those records against the manifest's `libs` before linking.
+#if defined(__ELF__) && defined(__clang__)
+#  define UI_LINUX_PRAGMA(x) _Pragma(#x)
+#  define UI_LINUX_DEP_LIB(name) UI_LINUX_PRAGMA(comment(lib, name))
+#elif defined(__ELF__) && defined(__GNUC__)
 // Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
-#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
 #else
