@@ -1,0 +1,211 @@
+/// Selection during positioned PLAIN byte-array decoding.
+namespace parquet
+
+priv fn scan_selected_fixture(
+    file: [u8], columns: [u64], limits: ScanLimits, move scratch: RowGroupScratch, mask: [u64],
+) -> (arrow.RecordBatch, RowGroupScratch) fails { Error } {
+    let plan = plan_row_group(read_metadata_slice(file)?, fixture_footer(file)?, 0, columns)?
+    let r = RowGroupReader.new_with_scratch_selected(move plan, limits, move scratch, mask)?
+    while r.next_range() is .Some(req) {
+        r.push_range(req, file[req.offset..req.offset + req.length])?
+    }
+    r.finish_with_scratch()?
+}
+
+priv const SELECTION_ROWS: u64 = 512
+priv const SELECTION_BOUNDARIES: [u64; 5] = [0, 63, 64, 65, SELECTION_ROWS - 1]
+
+priv fn selection_text(row: u64) -> str {
+    match row % 8 {
+        0 => "é🦀$row",
+        1 => "a",
+        2 => "abc",
+        3 => "four",
+        4 => "fives",
+        5 => "sevens!",
+        6 => "",
+        _ => "abcdefghijklmno-pqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-$row",
+    }
+}
+
+priv fn selection_file() -> std.bytes.Bytes fails { Error, arrow.Error } {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("text", .Utf8, false),
+        arrow.Field.new("raw", .Binary, false),
+        arrow.Field.new("id", .Int64, false),
+    ])
+    let text = arrow.StringBuilder.new()
+    let raw = arrow.BinaryBuilder.with_capacity(SELECTION_ROWS, 0)
+    let id = arrow.Int64Builder.new()
+    for row in 0..SELECTION_ROWS {
+        text.append(selection_text(row))?
+        raw.append([0xff, (row & 255).to_u8(), (row >> 8).to_u8()])?
+        id.append(row.to_i64())
+    }
+    let batch = arrow.RecordBatch.new(schema.clone(), [text.finish(), raw.finish(), id.finish()])?
+    let file = std.bytes.Bytes.new()
+    let writer = Writer.new(move schema, Writer.Options { max_rows_per_page: 64 }, mut file)?
+    writer.write_row_group(batch, mut file)?
+    writer.finish(mut file)?
+    file
+}
+
+priv fn assert_selection(actual: arrow.RecordBatch, oracle: arrow.RecordBatch, selected: [u64]) {
+    assert actual.num_rows() == SELECTION_ROWS
+    assert actual.num_columns() == 3
+    let .Primitive(ids) = actual.column(2) else { assert false; return }
+    for row in 0..SELECTION_ROWS { assert ids.i64_at(row) == row.to_i64() }
+    for col in 0..2u64 {
+        let .Binary(a) = actual.column(col) else { assert false; return }
+        let .Binary(b) = oracle.column(col) else { assert false; return }
+        assert a.len() == SELECTION_ROWS && a.null_count() == 0
+        assert a.offsets_bytes().len() == (SELECTION_ROWS + 1) * 4
+        let copied: u64 = 0
+        for row in 0..SELECTION_ROWS {
+            assert a.is_valid(row)
+            if (for active in selected { if active == row { break true } } else { false }) {
+                assert std.bytes.eq(a.bytes_at(row), b.bytes_at(row))
+                copied += b.bytes_at(row).len()
+            } else {
+                assert a.bytes_at(row).is_empty()
+            }
+            assert std.bytes.load_u32_le(a.offsets_bytes(), (row + 1) * 4).to_u64() == copied
+        }
+        assert a.data_bytes().len() == copied
+    }
+}
+
+priv fn assert_selection_retained(scratch: RowGroupScratch) {
+    let pooled: u64 = 0
+    for buf in scratch.pool.free { pooled += buf.cap() }
+    assert pooled == scratch.pool.retained_bytes
+    assert pooled <= scratch.max_retained_bytes()
+    // This fixture is uncompressed and has no definition levels or dictionary.
+    assert scratch.retained_bytes() == pooled + scratch.pool.free.cap() * std.mem.size_of<std.bytes.Bytes>()
+}
+
+test "positioned PLAIN byte arrays match the writer across copy sizes, pages, and bitmap boundaries" {
+    let file = selection_file()?
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let oracle = decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits {})?
+    let .Binary(text) = oracle.column(0) else { assert false; return }
+    let .Binary(raw) = oracle.column(1) else { assert false; return }
+    assert oracle.schema().fields[0].data_type == arrow.DataType.Utf8
+    assert oracle.schema().fields[1].data_type == arrow.DataType.Binary
+    for row in 0..SELECTION_ROWS {
+        assert text.get_str(row)? == .Some(selection_text(row))
+        assert std.bytes.eq(raw.bytes_at(row), [0xff, (row & 255).to_u8(), (row >> 8).to_u8()])
+    }
+    let fixed = (SELECTION_ROWS + 1) * 8 + SELECTION_ROWS * 8
+    let active_bytes: u64 = 0
+    for row in SELECTION_BOUNDARIES { active_bytes += text.bytes_at(row).len() + raw.bytes_at(row).len() }
+    let full = fixed + text.data_bytes().len() + raw.data_bytes().len()
+    let sparse = fixed + active_bytes
+    let mask: [u64; 8] = [0x8000_0000_0000_0001, 3, 0, 0, 0, 0, 0, 0x8000_0000_0000_0000]
+    let all: [u64; 8] = [std.u64.MAX; 8]
+    let zeros: [u64; 8] = [0; 8]
+    let _ = decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: full })?
+    assert (try decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: full - 1 })) is .Err(Error.SizeLimit)
+    assert (try decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: sparse })) is .Err(Error.SizeLimit)
+    assert (try scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: full - 1 }, RowGroupScratch.new(0), all)) is .Err(Error.SizeLimit)
+    assert (try scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse - 1 }, RowGroupScratch.new(0), mask)) is .Err(Error.SizeLimit)
+    let (dense, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: full }, RowGroupScratch.new(0), all)?
+    assert dense.num_rows() == SELECTION_ROWS
+    for col in 0..2u64 { assert_written_column(dense.column(col), oracle.column(col)) }
+
+    let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, RowGroupScratch.new(), mask)?
+    assert_selection(batch, oracle, SELECTION_BOUNDARIES)
+    assert scratch.retained_bytes() == 0
+    scratch.recycle_batch(move batch)
+    assert_selection_retained(scratch)
+    let retained = scratch.retained_bytes()
+    // Neither values buffer should reserve the full unselected text payload.
+    assert retained < fixed + text.data_bytes().len()
+    let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, move scratch, mask)?
+    assert_selection(batch, oracle, SELECTION_BOUNDARIES)
+    scratch.recycle_batch(move batch)
+    assert_selection_retained(scratch)
+    assert scratch.retained_bytes() < fixed + text.data_bytes().len()
+
+    let (zero, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: fixed }, move scratch, zeros)?
+    assert_selection(zero, oracle, [])
+    let (empty, zero_sc) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: fixed }, RowGroupScratch.new(0), [])?
+    assert_selection(empty, oracle, [])
+    zero_sc.recycle_batch(move empty)
+    assert zero_sc.retained_bytes() == 0
+    let (short, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits {}, RowGroupScratch.new(0), [mask[0]])?
+    assert_selection(short, oracle, [0, 63])
+}
+
+test "positioned PLAIN byte arrays check skipped prefixes but skip UTF-8 validation of discarded values" {
+    // These corrupt layouts have two declared rows. Include a prefix that fits
+    // the immediate payload but illegally takes space required for the next prefix.
+    for body in [[1u8, 0, 0, 0, 'a', 3, 0, 0, 0, 'b'], [6u8, 0, 0, 0, 'a', 0, 0, 0, 0, 0]] {
+        let bad = plain_fixture(6, 2, body)
+        assert (try scan_fixture(bad, ScanLimits {})) is .Err(Error.Truncated)
+        assert (try scan_selected_fixture(bad, [0], ScanLimits {}, RowGroupScratch.new(), [1])) is .Err(Error.Truncated)
+        // Unmasked budget failure precedes prefix parsing when the full data size is charged.
+        assert (try scan_fixture(bad, ScanLimits { max_output_bytes: 12 })) is .Err(Error.SizeLimit)
+    }
+    let missing = plain_fixture(6, 2, [1, 0, 0, 0, 'a'])
+    assert (try scan_fixture(missing, ScanLimits { max_output_bytes: 12 })) is .Err(Error.Truncated)
+    assert (try scan_selected_fixture(missing, [0], ScanLimits { max_output_bytes: 12 }, RowGroupScratch.new(), [])) is .Err(Error.Truncated)
+    let trailing = plain_fixture(6, 2, [1, 0, 0, 0, 'a', 0, 0, 0, 0, 'b'])
+    assert (try scan_fixture(trailing, ScanLimits {})) is .Err(Error.InvalidPage)
+    assert (try scan_selected_fixture(trailing, [0], ScanLimits { max_output_bytes: 12 }, RowGroupScratch.new(), [0])) is .Err(Error.InvalidPage)
+
+    let plan = plan_row_group(read_metadata_slice(trailing)?, fixture_footer(trailing)?, 0, [0])?
+    let reader = RowGroupReader.new_with_scratch_selected(move plan, ScanLimits {}, RowGroupScratch.new(), [1])?
+    let failure: Result<(), Error> = try {
+        while reader.next_range() is .Some(req) {
+            reader.push_range(req, trailing.view_of()[req.offset..req.offset + req.length])?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert failure is .Err(Error.InvalidPage)
+    assert reader.next_range().is_none()
+    let recovered = reader.into_scratch()
+
+    let invalid = plain_fixture(6, 2, [1, 0, 0, 0, 'a', 1, 0, 0, 0, 0xff])
+    let utf8 = attach_annotation(invalid, [0x25, 0])?
+    assert (try scan_fixture(utf8, ScanLimits {})) is .Err(Error.InvalidPage)
+    let (batch, _) = scan_selected_fixture(utf8, [0], ScanLimits {}, move recovered, [1])?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert a.get_str(0)? == .Some("a") && a.get_str(1)? == .Some("")
+    assert (try scan_selected_fixture(utf8, [0], ScanLimits {}, RowGroupScratch.new(), [2])) is .Err(Error.InvalidPage)
+}
+
+test "positioned selection leaves nullable pages with nulls and dictionary pages unchanged" {
+    let nullable = build_minimal_parquet("x", 6, 1, 0, 0, 3, [2, 0, 0, 0, 3, 5, 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b'], 16,
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let dict = build_minimal_parquet("x", 6, 0, 0, 8, 4, [1, 8, 0], 3, false, 0, 0, false,
+        [4, 0, 0, 0, 'r', 'u', 'n', 'e'], 1, 8, false, 0, 0)
+    for file in [move nullable, move dict] {
+        let f = attach_annotation(file, [0x25, 0])?
+        let oracle = scan_fixture(f, ScanLimits {})?
+        let (batch, _) = scan_selected_fixture(f, [0], ScanLimits {}, RowGroupScratch.new(), [])?
+        assert batch.num_rows() == oracle.num_rows()
+        assert_written_column(batch.column(0), oracle.column(0))
+    }
+}
+
+test "positioned PLAIN append rolls back values, offsets, and budget on a malformed page" {
+    let pool = BufferPool {}
+    let out = empty_column()
+    let left: u64 = 10
+    for mode in 0..2u64 {
+        let mask: Option<[u64]> = if mode == 0 { .None } else { .Some([1u64]) }
+        append_plain_binary([1, 0, 0, 0, 'a'], 1, mask, mut pool, mut out, mut left)?
+        assert std.bytes.eq(out.values.view_of(), b"a")
+        assert left == 9
+        let bad = try append_plain_binary([1, 0, 0, 0, 'b', 0, 0, 0, 0, 'c'], 2, mask, mut pool, mut out, mut left)
+        assert bad is .Err(Error.InvalidPage)
+        assert std.bytes.eq(out.values.view_of(), b"a")
+        assert std.bytes.eq(out.offsets.view_of(), [1, 0, 0, 0])
+        assert left == 9
+        out.values.clear()
+        out.offsets.clear()
+        left = 10
+    }
+}

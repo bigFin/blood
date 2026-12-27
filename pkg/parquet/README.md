@@ -66,9 +66,16 @@ can be retried; malformed file bytes or a limit failure invalidate the reader.
 The positioned reader supports `Int32`, `Int64`, `Float32`, `Float64`, `Boolean`,
 `Utf8`, and `Binary`, plus the logical and nested types below. It reads V1 and V2
 pages, PLAIN values, RLE Boolean values, and dictionary values for the non-Boolean
-types. It does not
-filter individual rows. The byte-slice sum, stats, and filter APIs still operate
-on flat physical values. Read through Arrow to interpret logical and nested types.
+types. If another scan has already selected rows, use
+`RowGroupReader.new_with_scratch_selected` before feeding ranges, and recover the
+scratch with `finish_with_scratch`. The bitmap uses bit `row & 63` in word
+`row >> 6`, with missing words treated as zero. On flat, all-valid PLAIN
+`Utf8` and `Binary` pages, unselected rows become valid empty values. The reader
+checks every length prefix, but only copies, charges, and UTF-8 validates the
+selected values. Other pages decode normally, and the batch still has every row.
+
+The byte-slice sum, stats, and filter APIs still operate on flat physical values.
+Read through Arrow to interpret logical and nested types.
 
 Use `FileMetaData.column_statistics(group, column)` to inspect chunk statistics
 without reading pages. Missing fields remain absent; modern and legacy bounds

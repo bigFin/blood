@@ -251,7 +251,7 @@ priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails
 }
 
 priv fn append_page(
-    hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch,
+    hdr: PageHeader, body: [u8], col: PlannedColumn, row_mask: Option<[u64]>, mut sc: QueryScratch,
     mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
     if col.codec != .Uncompressed {
@@ -314,12 +314,12 @@ priv fn append_page(
         out.saw_data = true
         return
     }
-    append_page_values(payload, page, col.path.field, sc, mut pool, mut out, mut left)?
+    append_page_values(payload, page, col.path.field, sc, row_mask, mut pool, mut out, mut left)?
     out.saw_data = true
 }
 
 priv fn append_page_values(
-    payload: [u8], page: PreparedPage, field: arrow.Field, sc: QueryScratch,
+    payload: [u8], page: PreparedPage, field: arrow.Field, sc: QueryScratch, row_mask: Option<[u64]>,
     mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
 ) fails { Error } {
     let dict = page.encoding is .PlainDictionary | .RleDictionary
@@ -359,40 +359,7 @@ priv fn append_page_values(
                     out.offsets.push_u32_le(out.values.len().to_u32())
                 }
             } else {
-                // On a valid page, the PLAIN prefixes take exactly four bytes per value.
-                let headers = page.num_values * 4
-                if payload.len() < headers { fail .Truncated }
-                let data_bytes = payload.len() - headers
-                if data_bytes > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
-                charge_scan(mut left, data_bytes)?
-                if out.values.is_empty() && out.values.cap() == 0 && data_bytes > 0 {
-                    out.values = pool_take(mut pool, data_bytes)
-                } else {
-                    out.values.reserve(data_bytes)
-                }
-                let v_start = out.values.len()
-                let o_start = out.offsets.len()
-                out.offsets.resize(o_start + page.num_values * 4, 0)
-                let offsets_dst = out.offsets.slice_mut(o_start, o_start + page.num_values * 4)
-                let position: u64 = 0
-                let copied: u64 = 0
-                for idx in 0..page.num_values {
-                    if payload.len() - position < 4 { fail .Truncated }
-                    let len = std.bytes.load_u32_le(payload, position).to_u64()
-                    position += 4
-                    if len > payload.len() - position { fail .Truncated }
-                    // Keep the reservation valid even if a corrupt length eats a later prefix.
-                    if len > data_bytes - copied { fail .Truncated }
-                    copied += len
-                    if len == 1 {
-                        out.values.push_byte(payload[position])
-                    } else if len > 0 {
-                        out.values.push_bytes(payload[position..position + len])
-                    }
-                    std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, (v_start + copied).to_u32())
-                    position += len
-                }
-                if position != payload.len() { fail .InvalidPage }
+                append_plain_binary(payload, page.num_values, row_mask, mut pool, mut out, mut left)?
             }
             out.rows += page.num_values
             return
@@ -421,6 +388,89 @@ priv fn append_page_values(
     }
     if plain && binary && position != payload.len() { fail .InvalidPage }
     out.rows += page.num_values
+}
+
+// Check both the immediate payload bound and the space left after accounting
+// for every prefix. A corrupt length may otherwise consume a later prefix.
+@inline
+priv fn plain_binary_length(payload: [u8], mut position: u64, data_left: u64) -> u64 fails { Error } {
+    if payload.len() - position < 4 { fail .Truncated }
+    let len = std.bytes.load_u32_le(payload, position).to_u64()
+    position += 4
+    if len > payload.len() - position || len > data_left { fail .Truncated }
+    len
+}
+
+priv fn append_plain_binary(
+    payload: [u8], count: u64, row_mask: Option<[u64]>,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let headers = count * 4
+    if payload.len() < headers { fail .Truncated }
+    let data_bytes = payload.len() - headers
+    let v_start = out.values.len()
+    let o_start = out.offsets.len()
+    let budget_start = left
+    errdefer {
+        out.values.truncate(v_start)
+        out.offsets.truncate(o_start)
+        left = budget_start
+    }
+    if row_mask is .Some(mask) {
+        append_plain_binary_selected(payload, count, data_bytes, mask, mut pool, mut out, mut left)?
+        return
+    }
+
+    // Preserve the unmasked limit checks before inspecting individual lengths.
+    if data_bytes > std.i32.MAX.to_u64() - v_start { fail .SizeLimit }
+    charge_scan(mut left, data_bytes)?
+    if out.values.cap() == 0 && data_bytes > 0 { out.values = pool_take(mut pool, data_bytes) }
+    out.values.resize(v_start + data_bytes, 0)
+    out.offsets.resize(o_start + headers, 0)
+    let values_dst = out.values.slice_mut(v_start, v_start + data_bytes)
+    let offsets_dst = out.offsets.slice_mut(o_start, o_start + headers)
+    let position: u64 = 0
+    let copied: u64 = 0
+    for idx in 0..count {
+        let len = plain_binary_length(payload, mut position, data_bytes - copied)?
+        let end = position + len
+        if len == 1 {
+            values_dst[copied] = payload[position]
+        } else if len > 0 {
+            let _ = std.slice.copy_bytes(mut values_dst[copied..copied + len], payload[position..end])
+        }
+        copied += len
+        std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, (v_start + copied).to_u32())
+        position = end
+    }
+    if position != payload.len() { fail .InvalidPage }
+}
+
+priv fn append_plain_binary_selected(
+    payload: [u8], count: u64, data_bytes: u64, mask: [u64],
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let o_start = out.offsets.len()
+    let o_end = o_start + count * 4
+    out.offsets.resize(o_end, 0)
+    let offsets_dst = out.offsets.slice_mut(o_start, o_end)
+    let position: u64 = 0
+    let data_left = data_bytes
+    for idx in 0..count {
+        let len = plain_binary_length(payload, mut position, data_left)?
+        let end = position + len
+        let row = out.rows + idx
+        if len > 0 && (row >> 6) < mask.len() && bitset_test(mask, row) {
+            if len > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
+            charge_scan(mut left, len)?
+            if out.values.cap() == 0 { out.values = pool_take(mut pool, len) }
+            out.values.push_bytes(payload[position..end])
+        }
+        std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, out.values.len().to_u32())
+        position = end
+        data_left -= len
+    }
+    if position != payload.len() { fail .InvalidPage }
 }
 
 priv fn append_fixed_dictionary(width: u64, codes: [u32], dict: [u8], mut values: std.bytes.Bytes) fails { Error } {

@@ -159,6 +159,7 @@ pub fn RowGroupScratch.clear(mut s: RowGroupScratch) {
 
 pub struct RowGroupReader {
     priv plan: RowGroupPlan,
+    priv selected_words: Option<Vec<u64>>,
     priv limits: ScanLimits,
     priv column: u64,
     priv position: u64,
@@ -308,12 +309,36 @@ pub fn RowGroupReader.new(move plan: RowGroupPlan, limits: ScanLimits) -> RowGro
 /// Arrow column buffers from `scratch`. Recover `scratch` with
 /// `RowGroupReader.finish_with_scratch` (or `RowGroupReader.into_scratch` on error).
 pub fn RowGroupReader.new_with_scratch(move plan: RowGroupPlan, limits: ScanLimits, move scratch: RowGroupScratch) -> RowGroupReader fails { Error } {
+    new_row_group_reader(move plan, limits, move scratch, .None)?
+}
+
+/// Like `new_with_scratch`, but use a row-group bitmap while decoding.
+/// Word `row >> 6`, bit `row & 63` selects a row (least significant bit first).
+/// Missing words select no rows; words beyond the row count are ignored.
+/// Inactive rows on flat, all-valid PLAIN Utf8/Binary pages become valid empty
+/// values. Length prefixes are still checked, but skipped bytes are not UTF-8
+/// validated. Other pages decode normally. This does not change the row count.
+/// Finish with `finish_with_scratch` to recover the scratch.
+pub fn RowGroupReader.new_with_scratch_selected(
+    move plan: RowGroupPlan, limits: ScanLimits, move scratch: RowGroupScratch, selected_words: [u64],
+) -> RowGroupReader fails { Error } {
+    new_row_group_reader(move plan, limits, move scratch, .Some(selected_words))?
+}
+
+priv fn new_row_group_reader(
+    move plan: RowGroupPlan, limits: ScanLimits, move scratch: RowGroupScratch, row_mask: Option<[u64]>,
+) -> RowGroupReader fails { Error } {
     if plan.rows > limits.max_rows || plan.columns.len() > limits.max_columns { fail .SizeLimit }
     let output_left = limits.max_output_bytes
     for col in plan.columns {
         if col.flat { charge_scan(mut output_left, fixed_output_bytes(col.path.field, plan.rows))? }
         if col.span.length > 0 && (limits.max_header_bytes == 0 || limits.max_pages == 0) { fail .SizeLimit }
     }
+    let selected_words: Option<Vec<u64>> = if row_mask is .Some(words) {
+        // Own a stable snapshot for the lifetime of this incremental scan.
+        let count = std.num.min(words.len(), (plan.rows + 63) / 64)
+        .Some(std.slice.to_vec(words[..count]))
+    } else { .None }
     let arrays: Vec<Option<arrow.Array>> = Vec.with_capacity(plan.nodes.len())
     let shapes: Vec<Option<NestedShape>> = Vec.with_capacity(plan.nodes.len())
     for _ in plan.nodes { arrays.push(.None); shapes.push(.None) }
@@ -321,7 +346,7 @@ pub fn RowGroupReader.new_with_scratch(move plan: RowGroupPlan, limits: ScanLimi
         column: 0, position: 0, prefix: 0, pending: .None, pages: 0, failed: false,
         output_left, current: empty_column(), scratch: move scratch,
         arrays: move arrays, shapes: move shapes, nested: NestedColumn {},
-        plan: move plan, limits,
+        plan: move plan, limits, selected_words: move selected_words,
     }
     start_columns(mut r)?
     r
@@ -400,8 +425,10 @@ priv fn accept_page(mut r: RowGroupReader, page: PendingPage, body: [u8]) fails 
             r.current.single_byte_dictionary = has_single_byte_entries(r.scratch.query, count)
         }
     } else if page.header.page_type != .IndexPage {
-        if col.flat { append_page(page.header, body, col, mut r.scratch.query, mut r.scratch.pool, mut r.current, mut r.output_left)? }
-        else {
+        if col.flat {
+            let mask: Option<[u64]> = if r.selected_words is .Some(words) { .Some(words.view_of()) } else { .None }
+            append_page(page.header, body, col, mask, mut r.scratch.query, mut r.scratch.pool, mut r.current, mut r.output_left)?
+        } else {
             append_nested_page(page.header, body, col, mut r.scratch.query, mut r.scratch.nested,
                 mut r.current, mut r.nested, r.plan.rows, mut r.output_left)?
         }
