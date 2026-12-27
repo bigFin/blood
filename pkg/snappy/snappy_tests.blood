@@ -1870,6 +1870,55 @@ test "raw decoder rejects malformed, truncated, and oversized inputs and restore
     )
 }
 
+test "fast decoder stays in its loop across extended literals and copies" {
+    let seed = std.rand.stream_bytes(123, 65_536)
+    for (tag, n) in [(240u8, 1u64), (240u8, 61u64), (240u8, 256u64),
+                     (244u8, 2u64), (244u8, 257u64), (244u8, 65_536u64)] {
+        let body: Vec<u8> = [tag, (n - 1).to_u8()]
+        if tag == 244 { body.push(((n - 1) >> 8).to_u8()) }
+        body.push_bytes(seed.view_of()[..n])
+        push_copy1_token(mut body, 8, 1)
+        push_literal_token(mut body, seed.view_of()[..96])
+        push_copy2_token(mut body, 32, 16)
+        push_literal_token(mut body, seed.view_of()[..96])
+        let target = n + 8 + 96 + 32 + 96
+        let wire = wrap_raw_body(target, body.view_of())
+        let dst = Vec.filled(target + GUARD_LEN, CANARY_BYTE)
+        let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+        decompress_fast(body, target, mut cursor, mut dst.slice_mut(0, target + GUARD_LEN))?
+        assert cursor.in_pos == body.len()
+        assert cursor.out_pos == target
+        let expected = ref_decompress_raw(wire, target)?
+        assert_bytes_eq(dst.view_of()[..target], expected, "extended literals and copies")
+        assert_all_byte(dst.view_of()[target..], CANARY_BYTE, "extended literal canary")
+    }
+}
+
+test "fast decoder defers invalid extended literals to exact error handling" {
+    for tag in [240u8, 244u8] {
+        let body: Vec<u8> = [tag, 255]
+        if tag == 244 { body.push(0) }
+        body.push_bytes(Vec.filled<u8>(80, 0x5a).view_of())
+        let target: u64 = 80
+        let dst = Vec.filled(target + GUARD_LEN, CANARY_BYTE)
+        let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+        // Both bounds fail; the exact decoder must report the missing input first.
+        decompress_fast(body, target, mut cursor, mut dst.slice_mut(0, target + GUARD_LEN))?
+        assert cursor.in_pos == 0 && cursor.out_pos == 0
+        assert_all_byte(dst.view_of(), CANARY_BYTE, "truncated literal not copied")
+        let truncated = wrap_raw_body(target, body.view_of())
+        assert_error((try decompress_slice(truncated, mut dst.slice_mut(0, target))).err(), .Truncated, "extended payload truncated")
+        body.push_bytes(Vec.filled<u8>(176, 0x5a).view_of())
+        let too_long = wrap_raw_body(target, body.view_of())
+        assert_error((try decompress_slice(too_long, mut dst.slice_mut(0, target))).err(), .Corrupt, "extended payload exceeds target")
+        assert_all_byte(dst.view_of(), CANARY_BYTE, "malformed literal leaves output intact")
+
+        let short_header: Vec<u8> = [1, tag]
+        if tag == 244 { short_header.push(0) }
+        assert_error((try decompress_slice(short_header, mut dst.slice_mut(0, target))).err(), .Truncated, "extended header truncated")
+    }
+}
+
 test "raw decoder matches ref_decompress_raw on edges and errors" {
     let seed_bytes = std.rand.stream_bytes(0x9e37_79b9_7f4a_7c15, 66_000)
     let seed_view = seed_bytes.view_of()

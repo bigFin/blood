@@ -48,33 +48,80 @@ priv fn empty_column() -> ColumnOutput {
 
 priv const MAX_POOLED_BUFFERS: u64 = 64
 
+priv struct PooledBuf {
+    priv bytes: std.bytes.Bytes,
+    priv alloc_bytes: u64,
+}
+
 priv struct BufferPool {
-    priv free: Vec<std.bytes.Bytes> = [],
+    priv free: Vec<PooledBuf> = [],
     priv max_bytes: u64 = 0,
     priv retained_bytes: u64 = 0,
 }
 
-priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
+priv fn pool_recycle_with_cap(mut pool: BufferPool, move buf: std.bytes.Bytes, alloc_cap: u64) {
     let cap = buf.cap()
-    if cap == 0 || pool.max_bytes == 0 || cap > pool.max_bytes ||
-        pool.free.len() >= MAX_POOLED_BUFFERS ||
-        std.u64.saturating_add(pool.retained_bytes, cap) > pool.max_bytes {
+    let alloc_bytes = std.num.max(cap, alloc_cap)
+    if cap == 0 || pool.free.len() >= MAX_POOLED_BUFFERS ||
+        alloc_bytes > pool.max_bytes - pool.retained_bytes {
         return
     }
-    pool.retained_bytes += cap
-    pool.free.push(move buf)
+    pool.retained_bytes += alloc_bytes
+    pool.free.push(PooledBuf { bytes: move buf, alloc_bytes })
 }
 
-priv fn pool_pop_raw_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
+priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
+    let orig_len = buf.len()
+    let orig_cap = buf.cap()
+    if orig_cap == 0 || pool.free.len() >= MAX_POOLED_BUFFERS { return }
+    let v = buf.into_vec()
+    let alloc_cap = std.num.max(orig_cap, v.cap())
+    if alloc_cap > pool.max_bytes - pool.retained_bytes { return }
+    // The full-length path just moves the buffer back. Restore any exposed spare
+    // capacity in place before wrapping a shorter buffer, without touching its prefix.
+    if orig_len < orig_cap {
+        v.resize_u8(orig_cap, 0)
+        alloc_cap = std.num.max(alloc_cap, v.cap())
+    }
+    let restored = std.bytes.Bytes.from_vec(move v)
+    if orig_len < orig_cap { restored.truncate(orig_len) }
+    pool_recycle_with_cap(mut pool, move restored, alloc_cap)
+}
+
+priv fn pool_recycle_page(mut pool: BufferPool, move page: Vec<u8>) {
+    if page.is_empty() { return }
+    let alloc_cap = page.cap()
+    pool_recycle_with_cap(mut pool, std.bytes.Bytes.from_vec(move page), alloc_cap)
+}
+
+@derive(Copy)
+priv enum BufferFit {
+    Capacity,
+    PreferInitialized,
+    InitializedOnly,
+}
+
+// Rank by smallest eligible capacity within each initialization class.
+priv fn pool_pop_raw_best_fit(
+    mut pool: BufferPool, need: u64, fit: BufferFit = .PreferInitialized,
+) -> Option<std.bytes.Bytes> {
     if need == 0 || pool.free.is_empty() { return .None }
     let max_fit = std.num.max(std.u64.saturating_mul(need, 2), std.u64.saturating_add(need, 65536))
     let best_idx: Option<u64> = .None
     let best_cap = std.u64.MAX
+    let best_initialized = false
     for i in 0..pool.free.len() {
-        let cap = pool.free[i].cap()
-        if cap >= need && cap <= max_fit && cap < best_cap {
+        let entry = pool.free[i]
+        // Ordinary output can use only the capacity Bytes exposes. Page scratch
+        // converts back to Vec, so it can also use hidden spare capacity.
+        let cap = if fit is .Capacity { entry.bytes.cap() } else { entry.alloc_bytes }
+        if cap < need || entry.alloc_bytes > max_fit { continue }
+        let initialized = !(fit is .Capacity) && entry.bytes.len() >= need
+        if !initialized && (best_initialized || fit is .InitializedOnly) { continue }
+        if best_idx.is_none() || (initialized && !best_initialized) || cap < best_cap {
             best_cap = cap
             best_idx = .Some(i)
+            best_initialized = initialized
         }
     }
     let .Some(idx) = best_idx else { return .None }
@@ -85,13 +132,12 @@ priv fn pool_pop_raw_best_fit(mut pool: BufferPool, need: u64) -> Option<std.byt
         let tail = pool.free.pop() ?? return .None
         std.mem.replace(mut pool.free[idx], move tail)
     }
-    let cap = chosen.cap()
-    pool.retained_bytes = if cap <= pool.retained_bytes { pool.retained_bytes - cap } else { 0 }
-    .Some(move chosen)
+    pool.retained_bytes -= chosen.alloc_bytes
+    .Some(move chosen.bytes)
 }
 
 priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
-    let .Some(chosen) = pool_pop_raw_best_fit(mut pool, need) else { return .None }
+    let .Some(chosen) = pool_pop_raw_best_fit(mut pool, need, .Capacity) else { return .None }
     chosen.clear()
     .Some(move chosen)
 }
@@ -256,17 +302,20 @@ priv fn append_page(
 ) fails { Error } {
     if col.codec != .Uncompressed {
         let uncomp = hdr.uncompressed_page_size.to_u64()
-        if uncomp > 0 && sc.page_buf.cap() < uncomp {
-            if pool_pop_raw_best_fit(mut pool, uncomp) is .Some(reused) {
+        if uncomp > 0 && (sc.page_buf.cap() < uncomp || sc.page_buf.len() < uncomp) {
+            let needs_capacity = sc.page_buf.cap() < uncomp
+            // With enough capacity already, trade only for a fully initialized buffer.
+            let fit: BufferFit = if needs_capacity { .PreferInitialized } else { .InitializedOnly }
+            if pool_pop_raw_best_fit(mut pool, uncomp, fit) is .Some(reused) {
                 let old = std.mem.replace(mut sc.page_buf, reused.into_vec())
-                pool_recycle(mut pool, std.bytes.Bytes.from_vec(move old))
-            } else if uncomp >= 4096 {
+                pool_recycle_page(mut pool, move old)
+            } else if needs_capacity && uncomp >= 4096 {
                 // Round slightly to a 256-byte bucket so sibling pages whose
-                // RLE definition-level headers differ by a few bytes reuse each
-                // other cleanly after zero-copy buffer handoff.
+                // RLE definition-level headers differ by a few bytes can reuse
+                // the same scratch allocation.
                 let aligned = std.u64.saturating_add(uncomp, 255) & (std.u64.MAX - 255)
                 let old = std.mem.replace(mut sc.page_buf, Vec.with_capacity_u8(aligned))
-                pool_recycle(mut pool, std.bytes.Bytes.from_vec(move old))
+                pool_recycle_page(mut pool, move old)
             }
         }
     }
@@ -279,8 +328,12 @@ priv fn append_page(
         let need = page.non_null * width
         if page.val_len < need { fail .Truncated }
         if page.val_len != need { fail .InvalidPage }
+        let alloc_cap = sc.page_buf.cap()
         if page.val_start + page.val_len <= sc.page_buf.len() &&
-            sc.page_buf.cap() <= std.u64.saturating_add(page.val_len, 4096) {
+            alloc_cap <= std.u64.saturating_add(page.val_len, 4096) {
+            // Expose the entire backing allocation so an Arrow drain can account for it.
+            // Resize only initializes the bounded spare tail; the Arrow slice stays unchanged.
+            if sc.page_buf.len() < alloc_cap { sc.page_buf.resize_u8(alloc_cap, 0) }
             out.values = std.bytes.Bytes.from_vec(std.mem.replace(mut sc.page_buf, Vec.new<u8>()))
             out.values_sliced = true
             out.values_offset = page.val_start

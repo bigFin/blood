@@ -20,8 +20,9 @@
 /// - One unified `@overflow(wrap)` SIMD decode loop (`decompress_fast`) covering both prefix and
 ///   steady-state offsets while at least `DECODE_SLACK` bytes remain in both input and output,
 ///   with short-literal plus copy fusion and `u8x16.swizzle` overlap expansion using compile-time
-///   shuffle tables for `1 <= offset < 16`. Extended literals, Copy-4 tokens, and short tails defer
-///   to `decompress_exact`, with a plain bulk-copy loop for large literals (`>= 128` bytes).
+///   shuffle tables for `1 <= offset < 16`. One- and two-byte extended literals use exact
+///   bulk copies in the fast loop; longer headers, Copy-4 tokens, and short tails defer
+///   to `decompress_exact`.
 namespace snappy
 
 priv const WINDOW_SIZE: u64 = 65_536
@@ -805,8 +806,8 @@ priv fn copy_match_exact(offset: u64, copy_len: u64, out_pos: u64, mut dst: [u8]
     }
 }
 
-/// Exact fallback decoder for extended literals, Copy-4 tokens, and tokens reached when either
-/// input or output has fewer than `DECODE_SLACK` bytes remaining.
+/// Exact fallback for tokens not handled by the fast loop, including malformed literals,
+/// Copy-4 tokens, and tails with fewer than `DECODE_SLACK` bytes of input or output.
 @overflow(wrap)
 priv fn decompress_exact(
     src: [u8], target_len: u64, scope: DecodeScope,
@@ -873,9 +874,10 @@ priv fn decompress_exact(
 }
 
 /// Unified SIMD decode loop for both prefix (`out_pos < 65_536`) and steady-state
-/// (`out_pos >= 65_536`) output. Stops early on extended literal tags (low two bits zero and
-/// `tag >= 240`; high tags with non-zero low bits are copies such as 64-byte Copy-2) and Copy-4
-/// tokens so `decompress_exact` can execute them.
+/// (`out_pos >= 65_536`) output. Bulk-copies one- and two-byte extended literals
+/// that fit; leaves other extended literals, invalid literal lengths, and Copy-4
+/// tokens to `decompress_exact`.
+@inline(never)
 @overflow(wrap)
 priv fn decompress_fast(
     src: [u8], target_len: u64, mut cursor: DecodeCursor, mut dst: [u8],
@@ -916,7 +918,30 @@ priv fn decompress_fast(
                 out_pos += literal_len
                 continue
             } else {
-                break
+                // DECODE_SLACK covers the length-byte load, including the two extra
+                // bytes read by load_u32_le. Non-canonical small lengths are legal.
+                let (literal_len, hdr) = if tag == 240 {
+                    (src[in_pos + 1].to_u64() + 1, 2u64)
+                } else if tag == 244 {
+                    ((std.bytes.load_u32_le(src, in_pos + 1).to_u64() & 0xffff) + 1, 3u64)
+                } else {
+                    break
+                }
+                let start = in_pos + hdr
+                if literal_len > src_len - start || literal_len > target_len - out_pos { break }
+                // LLVM emits a faster large copy in the exact decoder. Run one
+                // token there without returning to the driver between literals.
+                if literal_len >= 4096 {
+                    let literal = DecodeCursor { in_pos, out_pos }
+                    decompress_exact(src, target_len, .OneToken, mut literal, mut dst)?
+                    in_pos = literal.in_pos
+                    out_pos = literal.out_pos
+                } else {
+                    copy_exact_bytes(mut dst, out_pos, src, start, literal_len)
+                    in_pos = start + literal_len
+                    out_pos += literal_len
+                }
+                continue
             }
         }
         let kind = tag & 3

@@ -95,7 +95,7 @@ priv fn nested_scratch_retained_bytes(n: NestedScratch) -> u64 {
 /// are reset in `trim_row_group_scratch` so no unaccounted codec workspace is
 /// retained across row groups.
 pub fn RowGroupScratch.retained_bytes(s: RowGroupScratch) -> u64 {
-    let pool_meta = std.u64.saturating_mul(s.pool.free.cap(), std.mem.size_of<std.bytes.Bytes>())
+    let pool_meta = std.u64.saturating_mul(s.pool.free.cap(), std.mem.size_of<PooledBuf>())
     let pool_total = std.u64.saturating_add(s.pool.retained_bytes, pool_meta)
     std.u64.saturating_add(
         pool_total,
@@ -134,16 +134,17 @@ priv fn trim_row_group_scratch(mut s: RowGroupScratch) {
     if std.u64.saturating_mul(s.nested.offsets.cap(), 8) > cap_limit { s.nested.offsets = [] }
 }
 
-/// Return a single cleared byte buffer to `s` if it fits within `max_retained_bytes`.
+/// Return a byte buffer to `s` if it fits within `max_retained_bytes`, preserving its length.
 pub fn RowGroupScratch.recycle_buffer(mut s: RowGroupScratch, move buf: std.bytes.Bytes) {
     pool_recycle(mut s.pool, move buf)
 }
 
-/// Reclaim cleared column buffers from a finished `arrow.RecordBatch` up to `max_retained_bytes`.
+/// Reclaim column buffers from a finished `arrow.RecordBatch` up to `max_retained_bytes`.
+/// Keep their initialized lengths for decompression scratch reuse.
 pub fn RowGroupScratch.recycle_batch(mut s: RowGroupScratch, move batch: arrow.RecordBatch) {
     if s.pool.max_bytes == 0 || s.pool.free.len() >= MAX_POOLED_BUFFERS { return }
     let drained: Vec<std.bytes.Bytes> = []
-    batch.drain_buffers(mut drained)
+    batch.drain_raw_buffers(mut drained)
     for buf in move drained {
         pool_recycle(mut s.pool, move buf)
     }
@@ -478,7 +479,10 @@ pub fn RowGroupReader.push_range(mut r: RowGroupReader, range: ByteRange, bytes:
     if range != expected { fail .InvalidQuery { msg: "range does not match outstanding request" } }
     if bytes.len() < range.length { fail .Truncated }
     if bytes.len() != range.length { fail .InvalidQuery { msg: "range length does not match bytes" } }
-    errdefer r.failed = true
+    errdefer {
+        r.failed = true
+        r.scratch.query.page_buf.clear()
+    }
     let pending = std.mem.take(mut r.pending)
     if move pending is .Some(p) {
         accept_page(mut r, p, bytes)?

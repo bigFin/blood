@@ -77,11 +77,11 @@ priv fn assert_selection(actual: arrow.RecordBatch, oracle: arrow.RecordBatch, s
 
 priv fn assert_selection_retained(scratch: RowGroupScratch) {
     let pooled: u64 = 0
-    for buf in scratch.pool.free { pooled += buf.cap() }
+    for entry in scratch.pool.free { pooled += entry.alloc_bytes }
     assert pooled == scratch.pool.retained_bytes
     assert pooled <= scratch.max_retained_bytes()
     // This fixture is uncompressed and has no definition levels or dictionary.
-    assert scratch.retained_bytes() == pooled + scratch.pool.free.cap() * std.mem.size_of<std.bytes.Bytes>()
+    assert scratch.retained_bytes() == pooled + scratch.pool.free.cap() * std.mem.size_of<PooledBuf>()
 }
 
 test "positioned PLAIN byte arrays match the writer across copy sizes, pages, and bitmap boundaries" {
@@ -113,20 +113,23 @@ test "positioned PLAIN byte arrays match the writer across copy sizes, pages, an
     let (dense, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: full }, RowGroupScratch.new(0), all)?
     assert dense.num_rows() == SELECTION_ROWS
     for col in 0..2u64 { assert_written_column(dense.column(col), oracle.column(col)) }
+    let dense_scratch = RowGroupScratch.new()
+    dense_scratch.recycle_batch(move dense)
+    assert_selection_retained(dense_scratch)
+    let dense_retained = dense_scratch.retained_bytes()
 
     let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, RowGroupScratch.new(), mask)?
     assert_selection(batch, oracle, SELECTION_BOUNDARIES)
     assert scratch.retained_bytes() == 0
     scratch.recycle_batch(move batch)
     assert_selection_retained(scratch)
-    let retained = scratch.retained_bytes()
-    // Neither values buffer should reserve the full unselected text payload.
-    assert retained < fixed + text.data_bytes().len()
+    // Compare actual backing allocations, including allocator rounding, on both sides.
+    assert scratch.retained_bytes() < dense_retained
     let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, move scratch, mask)?
     assert_selection(batch, oracle, SELECTION_BOUNDARIES)
     scratch.recycle_batch(move batch)
     assert_selection_retained(scratch)
-    assert scratch.retained_bytes() < fixed + text.data_bytes().len()
+    assert scratch.retained_bytes() < dense_retained
 
     let (zero, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: fixed }, move scratch, zeros)?
     assert_selection(zero, oracle, [])
@@ -208,4 +211,274 @@ test "positioned PLAIN append rolls back values, offsets, and budget on a malfor
         out.offsets.clear()
         left = 10
     }
+}
+
+priv fn snappy_i64_fixture(body: [u8], uncomp: u64, rows: u64) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 2, 0, codec_code(.Snappy), 0, rows.to_i64(), body, uncomp.to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+}
+
+priv fn assert_page_pool_retained(scratch: RowGroupScratch) {
+    let pooled: u64 = 0
+    for entry in scratch.pool.free { pooled += entry.alloc_bytes }
+    assert scratch.pool.retained_bytes == pooled
+    // No dictionary, definition levels, or output bitmaps in these required Int64 fixtures.
+    assert scratch.retained_bytes() == pooled + scratch.query.page_buf.cap() +
+        scratch.pool.free.cap() * std.mem.size_of<PooledBuf>()
+}
+
+// Stock Vec.cap reports initialized length in the VM; only native can see spare storage.
+priv fn reports_vector_spare_capacity() -> bool {
+    Vec.with_capacity_u8(1).cap() > 0
+}
+
+test "positioned Snappy reuses an initialized zero-copy page allocation on the next row group" {
+    let native_cap = reports_vector_spare_capacity()
+    let raw = std.rand.stream_bytes(175, 8184)
+    let src = snappy.compress(raw)?
+    let file = snappy_i64_fixture(src, raw.len(), 1023)
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let (first, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, RowGroupScratch.new())?
+    assert scratch.retained_bytes() == 0
+    scratch.recycle_batch(move first)
+    assert scratch.pool.free.len() == 1
+    let bucket_cap = scratch.pool.free[0].alloc_bytes
+    assert bucket_cap == (if native_cap { 8192 } else { raw.len() })
+    assert scratch.pool.free[0].bytes.len() == bucket_cap
+    assert scratch.pool.free[0].bytes.cap() == bucket_cap
+    assert std.bytes.eq(scratch.pool.free[0].bytes.view_of()[..raw.len()], raw)
+    assert_page_pool_retained(scratch)
+
+    let next_raw = std.rand.stream_bytes(176, 6152)
+    let next_src = snappy.compress(next_raw)?
+    let next_file = snappy_i64_fixture(next_src, next_raw.len(), 769)
+    // Even with sufficient capacity, the shorter initialized scratch should be replaced.
+    scratch.query.page_buf = Vec.with_capacity_u8(next_raw.len())
+    scratch.query.page_buf.resize_u8(1024, 0xa5)
+    let replaced_cap = scratch.query.page_buf.cap()
+    assert replaced_cap == (if native_cap { next_raw.len() } else { 1024 })
+    let (next, scratch) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move scratch)?
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    assert scratch.query.page_buf.cap() == 0
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.free[0].bytes.len() == 1024
+    assert scratch.pool.retained_bytes == replaced_cap
+    assert_page_pool_retained(scratch)
+    // Native stock exposes the original bucket; the VM can only report decoded length.
+    let reused_cap = if native_cap { bucket_cap } else { next_raw.len() }
+    scratch.recycle_batch(move next)
+    assert scratch.pool.retained_bytes == replaced_cap + reused_cap
+    assert scratch.pool.free[1].alloc_bytes == reused_cap
+    assert scratch.pool.free[1].bytes.len() == reused_cap
+    assert scratch.pool.free[1].bytes.cap() == reused_cap
+    for byte in scratch.pool.free[1].bytes.view_of()[next_raw.len()..] { assert byte == 0 }
+    assert_page_pool_retained(scratch)
+    let output = pool_take(mut scratch.pool, next_raw.len())
+    assert output.len() == 0 && output.cap() == reused_cap
+    assert output.into_vec().cap() == (if native_cap { reused_cap } else { 0 })
+    let .Some(replaced) = pool_pop_raw_best_fit(mut scratch.pool, replaced_cap) else { assert false; return }
+    assert replaced.len() == 1024 && replaced.into_vec().cap() == replaced_cap
+    assert_page_pool_retained(scratch)
+
+    let available = std.bytes.Bytes.zeroed(next_raw.len())
+    scratch.recycle_buffer(move available)
+    scratch.query.page_buf = raw.clone()
+    let (next, scratch) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move scratch)?
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.free[0].bytes.cap() == next_raw.len()
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    assert_page_pool_retained(scratch)
+
+    // Even with a payload that fits the budget, the original allocation cannot enter the pool.
+    let capped = RowGroupScratch.new(if native_cap { 7000 } else { 6100 })
+    capped.query.page_buf = if native_cap { Vec.with_capacity_u8(bucket_cap) } else { raw.clone() }
+    assert capped.query.page_buf.cap() == bucket_cap
+    let (next, capped) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move capped)?
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    capped.recycle_batch(move next)
+    assert capped.pool.free.is_empty() && capped.retained_bytes() == 0
+}
+
+test "page pool charges reported vector capacity when replacing scratch" {
+    let native_cap = reports_vector_spare_capacity()
+    let expected_cap: u64 = if native_cap { 8192 } else { 6152 }
+    let scratch = RowGroupScratch.new(expected_cap)
+    pool_recycle_page(mut scratch.pool, Vec.with_capacity_u8(8192))
+    assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+    let page = Vec.with_capacity_u8(8192)
+    page.resize_u8(6152, 0xa5)
+    let alloc_cap = page.cap()
+    assert alloc_cap == expected_cap
+    pool_recycle_page(mut scratch.pool, move page)
+    assert scratch.pool.free[0].bytes.cap() == 6152
+    assert scratch.pool.free[0].alloc_bytes == alloc_cap
+    assert_page_pool_retained(scratch)
+
+    // Ordinary output cannot use the hidden tail, and another entry may not bypass the charge.
+    if native_cap { assert pool_pop_best_fit(mut scratch.pool, alloc_cap).is_none() }
+    scratch.recycle_buffer(std.bytes.Bytes.with_capacity(64))
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.retained_bytes == alloc_cap
+    let .Some(reused) = pool_pop_raw_best_fit(mut scratch.pool, alloc_cap) else { assert false; return }
+    assert reused.len() == 6152
+    assert reused.into_vec().cap() == alloc_cap
+    assert scratch.pool.retained_bytes == 0
+    assert_page_pool_retained(scratch)
+
+    let capped = RowGroupScratch.new(if native_cap { 7000 } else { 6100 })
+    let page = Vec.with_capacity_u8(8192)
+    page.resize_u8(6152, 0xa5)
+    pool_recycle_page(mut capped.pool, move page)
+    assert capped.pool.free.is_empty() && capped.retained_bytes() == 0
+}
+
+priv fn short_bytes_with_large_backing() -> std.bytes.Bytes {
+    let v = Vec.with_capacity_u8(8192)
+    v.resize_u8(6152, 0xa5)
+    std.bytes.Bytes.from_vec(move v)
+}
+
+test "public buffer recycling charges the reported backing capacity before restoring length" {
+    let expected_cap: u64 = if reports_vector_spare_capacity() { 8192 } else { 6152 }
+    for budget in [6100u64, 7000, 8192] {
+        for len in [6152u64, 100] {
+            let scratch = RowGroupScratch.new(budget)
+            let b = short_bytes_with_large_backing()
+            b.truncate(len)
+            scratch.recycle_buffer(move b)
+            if budget < expected_cap {
+                assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+                continue
+            }
+            assert scratch.pool.free.len() == 1
+            let entry = scratch.pool.free[0]
+            assert entry.alloc_bytes == expected_cap
+            assert entry.bytes.cap() == 6152 && entry.bytes.len() == len
+            for byte in entry.bytes.view_of() { assert byte == 0xa5 }
+            assert_page_pool_retained(scratch)
+
+            let cleared = pool_take(mut scratch.pool, 6152)
+            assert cleared.len() == 0 && cleared.cap() == 6152
+            assert scratch.pool.retained_bytes == 0
+            scratch.recycle_buffer(move cleared)
+            assert scratch.pool.free[0].alloc_bytes == expected_cap
+            assert scratch.pool.free[0].bytes.len() == 0
+            assert scratch.pool.free[0].bytes.cap() == 6152
+            assert_page_pool_retained(scratch)
+        }
+    }
+}
+
+test "public batch recycling charges externally wrapped backing capacity" {
+    let expected_cap: u64 = if reports_vector_spare_capacity() { 8192 } else { 6152 }
+    for budget in [6100u64, 7000, 8192] {
+        let scratch = RowGroupScratch.new(budget)
+        let values = arrow.Buffer.from_bytes(short_bytes_with_large_backing())
+        let a = arrow.PrimitiveArray.from_parts(.Int64, move values, arrow.NullBuffer.none(769), 0, 769)?
+        let schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+        scratch.recycle_batch(arrow.RecordBatch.new(move schema, [.Primitive(move a)])?)
+        if budget < expected_cap {
+            assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+        } else {
+            assert scratch.pool.free.len() == 1
+            assert scratch.pool.free[0].alloc_bytes == expected_cap
+            assert scratch.pool.free[0].bytes.len() == 6152
+            assert_page_pool_retained(scratch)
+        }
+    }
+}
+
+test "positioned Snappy failure clears recycled page length and preserves reported capacity" {
+    let native_cap = reports_vector_spare_capacity()
+    let raw = std.rand.stream_bytes(177, 8192)
+    let src = snappy.compress(raw)?
+    let file = snappy_i64_fixture(src, raw.len(), 1024)
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let short_src = snappy.compress(raw.view_of()[..4096])?
+    for (bad, expected) in [
+        (snappy_i64_fixture(src.view_of()[..src.len() - 1], raw.len(), 1024), Error.InvalidSnappy),
+        (snappy_i64_fixture(short_src, 4096, 1024), Error.Truncated),
+        // A valid 8192-byte preamble with an impossible expansion ratio.
+        (snappy_i64_fixture([0x80, 0x40, 0], raw.len(), 1024), Error.SizeLimit),
+    ] {
+        let (first, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, RowGroupScratch.new())?
+        scratch.recycle_batch(move first)
+        assert_page_pool_retained(scratch)
+        let retained = scratch.retained_bytes()
+        let page_cap = scratch.pool.free[0].bytes.cap()
+        let plan = plan_row_group(read_metadata_slice(bad)?, fixture_footer(bad)?, 0, [0])?
+        let reader = RowGroupReader.new_with_scratch(move plan, ScanLimits {}, move scratch)?
+        let failed: Result<bool, Error> = try {
+            while reader.next_range() is .Some(req) {
+                reader.push_range(req, bad.view_of()[req.offset..req.offset + req.length])?
+            }
+            .Ok(true)
+        } catch { e => .Err(e) }
+        assert_err_eq(failed, expected)
+        let scratch = reader.into_scratch()
+        assert scratch.query.page_buf.len() == 0
+        assert scratch.query.page_buf.cap() == (if native_cap { page_cap } else { 0 })
+        assert scratch.pool.free.is_empty()
+        assert scratch.retained_bytes() == (if native_cap { retained } else { 0 })
+        assert_page_pool_retained(scratch)
+        let (good, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, move scratch)?
+        let .Primitive(p) = good.column(0) else { assert false; return }
+        assert std.bytes.eq(p.raw_values(), raw)
+        scratch.recycle_batch(move good)
+        assert scratch.pool.free[0].bytes.len() == raw.len()
+        assert scratch.retained_bytes() == retained
+    }
+}
+
+test "raw page pool prefers initialized best fit without changing cleared or zeroed output reuse" {
+    let scratch = RowGroupScratch.new()
+    let partial = std.bytes.Bytes.with_capacity(64)
+    partial.push_byte(255)
+    scratch.recycle_buffer(move partial)
+    scratch.recycle_buffer(std.bytes.Bytes.with_capacity(96))
+    let smaller = std.bytes.Bytes.with_capacity(128)
+    smaller.resize(64, 255)
+    scratch.recycle_buffer(move smaller)
+    let larger = std.bytes.Bytes.with_capacity(256)
+    larger.resize(64, 255)
+    scratch.recycle_buffer(move larger)
+    let too_large = std.bytes.Bytes.with_capacity(131_072)
+    too_large.resize(64, 255)
+    scratch.recycle_buffer(move too_large)
+
+    let .Some(first) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert first.cap() == 128 && first.len() == 64
+    let .Some(second) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert second.cap() == 256 && second.len() == 64
+    assert pool_pop_raw_best_fit(mut scratch.pool, 64, .InitializedOnly).is_none()
+    let .Some(fallback) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert fallback.cap() == 64 && fallback.len() == 1
+    scratch.recycle_buffer(move first)
+    let cleared = pool_take(mut scratch.pool, 64)
+    assert cleared.cap() == 96 && cleared.len() == 0
+    let zeroed = pool_take_zeroed(mut scratch.pool, 64)
+    assert zeroed.cap() == 128 && zeroed.len() == 64
+    for byte in zeroed.view_of() { assert byte == 0 }
+    assert_page_pool_retained(scratch)
+}
+
+test "page scratch resize leaves the initialized prefix untouched" {
+    let page_buf = Vec.filled<u8>(128, 0xa5)
+    let cap = page_buf.cap()
+    page_buf.resize_u8(64, 0)
+    assert page_buf.cap() == (if reports_vector_spare_capacity() { cap } else { 64 })
+    assert page_buf.len() == 64
+    for byte in page_buf.view_of() { assert byte == 0xa5 }
+    page_buf.resize_u8(128, 0)
+    assert page_buf.cap() == cap && page_buf.len() == 128
+    for byte in page_buf.view_of()[..64] { assert byte == 0xa5 }
+    for byte in page_buf.view_of()[64..] { assert byte == 0 }
 }
