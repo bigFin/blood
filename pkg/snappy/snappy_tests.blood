@@ -276,27 +276,29 @@ test "literal followers and fused stores agree at the decode slack boundary" {
             // input threshold with only 80 output bytes remaining.
             let dst = Vec.filled<u8>(start + 80 + 8, GUARD)
             let cursor = DecodeCursor { in_pos: 1, out_pos: 0 }
-            decompress_fast(wire, start + 80, mut cursor, mut dst)?
-            let fused = slack >= 80
-            assert cursor.in_pos == pos + (if fused { 20 } else { 0 })
-            assert cursor.out_pos == start + (if fused { 80 } else { 0 })
+            decompress_fast(wire, start + 80, mut cursor, mut dst)
+            let entered = slack >= 80
+            assert cursor.in_pos == pos + (if entered { 17 } else { 0 })
+            assert cursor.out_pos == start + (if entered { 16 } else { 0 })
             guarded(dst[start + 80..])
             compare_raw(wire, start + 80)?
             wire.truncate(pos + 20)
             let want = ref_decompress_raw(wire, start + 80)?
-            if fused { assert std.bytes.eq(dst[..start + 80], want) }
+            if entered { assert std.bytes.eq(dst[..start + 16], want[..start + 16]) }
             raw_bytes(wire, start + 80, want)?
             let full = preamble(start + 170)
             full.push_bytes(wire[1..])
             literal(mut full, bytes[..90])
             raw_bytes(full, start + 170, ref_decompress_raw(full, start + 170)?)?
-            let limits = Vec.filled<u8>(start + 89, GUARD)
-            for available in 79..82 {
+            let limits = Vec.filled<u8>(start + 105, GUARD)
+            for available in [79u64, 80, 81, 95, 96, 97] {
+                std.slice.fill<u8>(mut limits, GUARD)
                 let cursor = DecodeCursor { in_pos: 2, out_pos: 0 }
-                decompress_fast(full, start + available, mut cursor, mut limits)?
-                let fused = available >= 80
-                assert cursor.in_pos == pos + (if fused { 21 } else { 1 })
-                assert cursor.out_pos == start + (if fused { 80 } else { 0 })
+                decompress_fast(full, start + available, mut cursor, mut limits)
+                let fused = available >= 96
+                let entered_lit = available >= 80
+                assert cursor.in_pos == pos + (if fused { 21 } else if entered_lit { 18 } else { 1 })
+                assert cursor.out_pos == start + (if fused { 80 } else if entered_lit { 16 } else { 0 })
                 guarded(limits[start + available..])
             }
         }
@@ -312,7 +314,9 @@ priv fn zero_offset(size: u64, prefix: [u8], width: u64, n: u64, tail: [u8])
     if size >= 80 {
         let cursor = DecodeCursor { in_pos: bind.varint_len(size), out_pos: 0 }
         let dst = Vec.zeroed_u8(size)
-        assert (try decompress_fast(wire, size, mut cursor, mut dst)) is .Err(.Corrupt)
+        decompress_fast(wire, size, mut cursor, mut dst)
+        assert cursor.out_pos == prefix.len()
+        assert (try decompress_exact(wire, size, .OneToken, mut cursor, mut dst)) is .Err(.Corrupt)
     }
     assert (try ref_decompress_raw(wire, size)) is .Err(.Corrupt)
     compare_raw(wire, size)?
@@ -475,5 +479,145 @@ test "scalar and optimized decoders agree on mutations and random bytes" (seed: 
         compare_raw(wire, 8_192)?
         let offset = r.below(1_020)
         compare_raw(pool[offset..offset + r.below(181)], 512)?
+    }
+}
+
+priv fn wrap_raw_body(target_len: u64, body: [u8]) -> Vec<u8> {
+    let wire = preamble(target_len)
+    wire.push_bytes(body)
+    wire
+}
+
+test "raw driver resumes fast decoding after exact extended literals" {
+    let seed = std.rand.stream_bytes(123, 65_536)
+    for (tag, n) in [(240u8, 1u64), (240u8, 61u64), (240u8, 256u64),
+                     (244u8, 2u64), (244u8, 257u64), (244u8, 65_536u64)] {
+        let body: Vec<u8> = [tag, (n - 1).to_u8()]
+        if tag == 244 { body.push(((n - 1) >> 8).to_u8()) }
+        body.push_bytes(seed[..n])
+        copy_token(mut body, 1, 8, 1)
+        literal(mut body, seed[..96])
+        copy_token(mut body, 2, 32, 16)
+        literal(mut body, seed[..96])
+        let target = n + 8 + 96 + 32 + 96
+        let wire = wrap_raw_body(target, body)
+        let dst = Vec.filled<u8>(target + 8, GUARD)
+        let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+        decompress_fast(body, target, mut cursor, mut dst)
+        assert cursor.in_pos == 0 && cursor.out_pos == 0
+        guarded(dst)
+        decompress_exact(body, target, .OneToken, mut cursor, mut dst)?
+        let header_len: u64 = if tag == 240 { 2 } else { 3 }
+        assert cursor.in_pos == header_len + n && cursor.out_pos == n
+        decompress_fast(body, target, mut cursor, mut dst)
+        assert cursor.in_pos > header_len + n && cursor.out_pos > n
+        let output = Vec.filled<u8>(target + 8, GUARD)
+        assert decompress_slice(wire, mut output)? == target
+        let expected = ref_decompress_raw(wire, target)?
+        assert std.bytes.eq(output[..target], expected)
+        guarded(output[target..])
+    }
+}
+
+test "fast decoder defers invalid extended literals to exact error handling" {
+    for tag in [240u8, 244u8] {
+        let body: Vec<u8> = [tag, 255]
+        if tag == 244 { body.push(0) }
+        body.push_bytes(Vec.filled<u8>(80, 0x5a))
+        let target: u64 = 80
+        let dst = Vec.filled<u8>(target + 8, GUARD)
+        let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+        // Both bounds fail; the exact decoder must report the missing input first.
+        decompress_fast(body, target, mut cursor, mut dst)
+        assert cursor.in_pos == 0 && cursor.out_pos == 0
+        guarded(dst)
+        let truncated = wrap_raw_body(target, body)
+        assert (try decompress_slice(truncated, mut dst[..target])) is .Err(.Truncated)
+        body.push_bytes(Vec.filled<u8>(176, 0x5a))
+        let too_long = wrap_raw_body(target, body)
+        assert (try decompress_slice(too_long, mut dst[..target])) is .Err(.Corrupt)
+        guarded(dst)
+
+        let short_header: Vec<u8> = [1, tag]
+        if tag == 244 { short_header.push(0) }
+        assert (try decompress_slice(short_header, mut dst[..target])) is .Err(.Truncated)
+    }
+}
+
+test "fused copies stop at the updated output limit and defer corrupt offsets" {
+    let seed = std.rand.stream_bytes(175, 80)
+    for out_limit in [15u64, 16, 17] {
+        let target = out_limit + DECODE_SLACK
+        for kind in [1u64, 2] {
+            for offset in [0u64, 16, 17] {
+                let body: Vec<u8> = []
+                literal(mut body, seed[..16])
+                copy_token(mut body, kind, 8, offset)
+                literal(mut body, seed[..target - 24])
+                assert body.len() >= DECODE_SLACK
+                let dst = Vec.filled<u8>(target + 8, GUARD)
+                let cursor = DecodeCursor { in_pos: 0, out_pos: 0 }
+                decompress_fast(body, target, mut cursor, mut dst)
+                let fused = out_limit >= 16 && offset == 16
+                assert cursor.in_pos == (if fused { 18 + kind } else { 17 })
+                assert cursor.out_pos == (if fused { 24 } else { 16 })
+                let wire = wrap_raw_body(target, body)
+                compare_raw(wire, target)?
+                if offset != 16 {
+                    assert (try decompress_slice(wire, mut dst[..target])) is .Err(.Corrupt)
+                }
+                guarded(dst[target..])
+            }
+        }
+    }
+}
+
+test "differential fast vs exact decoder agrees on diverse payloads, overlaps, and exact tails" {
+    let seed = std.rand.stream_bytes(0x51a9_77c1, 8_192)
+    let payloads: Vec<Vec<u8>> = [
+        Vec.new<u8>(),
+        Vec.filled<u8>(4_096, 0x41),
+        std.slice.to_vec<u8>(seed[..4_096]),
+        mixed(8_192, 9_001),
+        Vec.from_fn<u8>(6_000, { i => seed[i % 3] }),
+        Vec.from_fn<u8>(6_000, { i => seed[i % 16] }),
+    ]
+    for plain in payloads {
+        let wire = compress(plain)?
+        let (target, body_pos) = read_varint32(wire)?
+        assert target == plain.len()
+        let fast_out = decompress(wire, target)?
+        let ref_out = ref_decompress_raw(wire, target)?
+        let exact_out = Vec.filled<u8>(target + 8, GUARD)
+        let cursor = DecodeCursor { in_pos: body_pos, out_pos: 0 }
+        decompress_exact(wire, target, .ToEnd, mut cursor, mut exact_out)?
+        assert cursor.in_pos == wire.len() && cursor.out_pos == target
+        assert std.bytes.eq(fast_out, plain)
+        assert std.bytes.eq(ref_out, plain)
+        assert std.bytes.eq(exact_out[..target], plain)
+        guarded(exact_out[target..])
+    }
+    // Overlapping copies (offsets 1, 2, 3, 4, 8, 16) across exact tail boundaries around DECODE_SLACK.
+    for offset in [1u64, 2, 3, 4, 8, 16] {
+        for tail in [0u64, 1, 15, 16, 63, 64, 79, 80, 81, 95, 96, 97] {
+            let body: Vec<u8> = []
+            literal(mut body, seed[..16])
+            copy_token(mut body, 2, 64, offset)
+            literal(mut body, seed[16..16 + tail])
+            let target = 16 + 64 + tail
+            let wire = wrap_raw_body(target, body)
+            let (_, body_pos) = read_varint32(wire)?
+            let fast_out = Vec.filled<u8>(target + 8, GUARD)
+            assert decompress_slice(wire, mut fast_out)? == target
+            let exact_out = Vec.filled<u8>(target + 8, GUARD)
+            let cursor = DecodeCursor { in_pos: body_pos, out_pos: 0 }
+            decompress_exact(wire, target, .ToEnd, mut cursor, mut exact_out)?
+            assert cursor.in_pos == wire.len() && cursor.out_pos == target
+            let ref_out = ref_decompress_raw(wire, target)?
+            assert std.bytes.eq(fast_out[..target], exact_out[..target])
+            assert std.bytes.eq(fast_out[..target], ref_out)
+            guarded(fast_out[target..])
+            guarded(exact_out[target..])
+        }
     }
 }
