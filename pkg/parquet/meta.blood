@@ -225,6 +225,42 @@ pub fn Statistics.empty() -> Statistics {
     }
 }
 
+/// Raw modern minimum, including an explicitly present empty byte array.
+/// This does not check type order or whether the bound is exact.
+pub fn Statistics.min_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_min_value { .Some(st.min_value.view_of()) } else { .None }
+}
+
+/// Raw modern maximum. Does not fall back to the legacy field.
+pub fn Statistics.max_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_max_value { .Some(st.max_value.view_of()) } else { .None }
+}
+
+/// Raw legacy minimum; its order is not necessarily the column's logical order.
+pub fn Statistics.legacy_min_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_legacy_min { .Some(st.legacy_min.view_of()) } else { .None }
+}
+
+/// Raw legacy maximum; its order is not necessarily the column's logical order.
+pub fn Statistics.legacy_max_bytes(st: Statistics) -> Option<[u8]> from { st } {
+    if st.has_legacy_max { .Some(st.legacy_max.view_of()) } else { .None }
+}
+
+/// An annotation understood by the flat Arrow reader, or one it must not reinterpret.
+@derive(Copy, Eq, Show)
+pub enum LogicalAnnotation {
+    Absent,
+    String,
+    SignedInt32,
+    SignedInt64,
+    Date,
+    Timestamp { unit: arrow.TimeUnit, adjusted: bool },
+    Decimal { precision: i32, scale: i32 },
+    List,
+    Map,
+    Other,
+}
+
 /// Parquet `SchemaElement`.
 @derive(Eq, Show)
 pub struct SchemaElement {
@@ -234,6 +270,7 @@ pub struct SchemaElement {
     pub name: str,
     pub num_children: Option<i32>,
     pub converted_type: Option<i32>,
+    pub logical_type: LogicalAnnotation = .Absent,
     pub scale: Option<i32>,
     pub precision: Option<i32>,
     pub field_id: Option<i32>,
@@ -241,7 +278,7 @@ pub struct SchemaElement {
     pub is_non_lex_bytes: bool,
 }
 
-/// Resolved flat leaf column descriptor.
+/// Resolved physical leaf column descriptor.
 @derive(Eq, Show)
 pub struct LeafColumn {
     pub col_index: u64,
@@ -252,6 +289,10 @@ pub struct LeafColumn {
     pub is_unsigned: bool,
     pub is_non_lex_bytes: bool,
     pub has_type_defined_order: bool,
+    pub annotation: LogicalAnnotation = .Absent,
+    pub schema_path: Vec<u64> = [], // SchemaElement indices, excluding the root
+    pub max_def_level: u64 = 0,
+    pub max_rep_level: u64 = 0,
 }
 
 /// Parquet `ColumnMetaData`.
@@ -358,8 +399,8 @@ priv fn parse_footer_len(tail8: [u8], file_len: u64) -> u64 fails { Error } {
     if !has_parquet_magic(tail8, 4) {
         fail .InvalidMagic
     }
-    let raw_len: i32 = std.bytes.load_i32_le(tail8, 0)
-    if raw_len <= 0 {
+    let raw_len: u32 = std.bytes.load_u32_le(tail8, 0)
+    if raw_len == 0 {
         fail .InvalidFooterLength
     }
     let flen: u64 = raw_len.to_u64()
@@ -433,20 +474,23 @@ priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyVa
     }
 }
 
-/// Decode `LogicalType.INTEGER` (`IntType`), returning `true` if unsigned (or missing `isSigned`).
-priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u64) -> bool fails { Error } {
+/// Decode the signedness and width of a modern integer annotation.
+priv fn decode_int_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, u8) fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
     let is_signed: bool = false
     let has_is_signed: bool = false
+    let width: u8 = 0
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return !has_is_signed || !is_signed
+            return (!has_is_signed || !is_signed, if has_is_signed && is_signed { width } else { 0 })
         }
-        if fh.field_id == 2 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
+        if fh.field_id == 1 && fh.wire_type == CT_BYTE {
+            width = thrift_read_u8(data, mut cur)?
+        } else if fh.field_id == 2 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
             is_signed = fh.wire_type == CT_BOOL_TRUE
             has_is_signed = true
         } else {
@@ -455,27 +499,104 @@ priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u6
     }
 }
 
-/// Decode `SchemaElement.logicalType`, returning `(is_unsigned_int, is_non_lex_bytes)`.
-priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, bool) fails { Error } {
+priv fn decode_time_unit(data: [u8], mut cur: ThriftCursor, depth: u64) -> Option<arrow.TimeUnit> fails { Error } {
+    let last: i16 = 0
+    let unit: Option<arrow.TimeUnit> = .None
+    let seen = false
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last)?
+        if fh.wire_type == CT_STOP { return unit }
+        unit = if seen || fh.wire_type != CT_STRUCT { .None } else {
+            match fh.field_id {
+                1 => .Some(.Millisecond),
+                2 => .Some(.Microsecond),
+                3 => .Some(.Nanosecond),
+                _ => .None,
+            }
+        }
+        seen = true
+        thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+    }
+}
+
+priv fn decode_timestamp_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalAnnotation fails { Error } {
+    let last: i16 = 0
+    let adjusted: Option<bool> = .None
+    let unit: Option<arrow.TimeUnit> = .None
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last)?
+        if fh.wire_type == CT_STOP {
+            if adjusted is .Some(a) && unit is .Some(u) { return .Timestamp { unit: u, adjusted: a } }
+            return .Other
+        }
+        if fh.field_id == 1 && fh.wire_type is CT_BOOL_TRUE | CT_BOOL_FALSE {
+            adjusted = .Some(fh.wire_type == CT_BOOL_TRUE)
+        } else if fh.field_id == 2 && fh.wire_type == CT_STRUCT {
+            unit = decode_time_unit(data, mut cur, depth + 1)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+priv fn decode_decimal_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalAnnotation fails { Error } {
+    let last: i16 = 0
+    let scale: Option<i32> = .None
+    let precision: Option<i32> = .None
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last)?
+        if fh.wire_type == CT_STOP {
+            if precision is .Some(p) && scale is .Some(s) { return .Decimal { precision: p, scale: s } }
+            return .Other
+        }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            scale = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            precision = .Some(thrift_read_i32(data, mut cur)?)
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+/// Retain supported logical types and the existing sum/pruning hints.
+priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (LogicalAnnotation, bool, bool) fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
     let is_unsigned: bool = false
     let is_non_lex: bool = false
+    let annotation: LogicalAnnotation = .Other
+    let seen: bool = false
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return (is_unsigned, is_non_lex)
+            return (annotation, is_unsigned, is_non_lex)
         }
+        let member: LogicalAnnotation = .Other
         if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            is_unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?
-        } else if (fh.field_id == 5 || fh.field_id == 14 || fh.field_id == 15) && fh.wire_type == CT_STRUCT {
+            let (unsigned, width) = decode_int_type(data, mut cur, depth + 1)?
+            is_unsigned = unsigned
+            if width == 32 { member = .SignedInt32 }
+            if width == 64 { member = .SignedInt64 }
+        } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            member = decode_timestamp_type(data, mut cur, depth + 1)?
+        } else if fh.field_id == 5 && fh.wire_type == CT_STRUCT {
+            member = decode_decimal_type(data, mut cur, depth + 1)?
             is_non_lex = true
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         } else {
+            if fh.wire_type == CT_STRUCT {
+                if fh.field_id == 1 { member = .String }
+                if fh.field_id == 2 { member = .Map }
+                if fh.field_id == 3 { member = .List }
+                if fh.field_id == 6 { member = .Date }
+                if fh.field_id == 14 || fh.field_id == 15 { is_non_lex = true }
+            }
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
+        annotation = if seen { .Other } else { member }
+        seen = true
     }
 }
 
@@ -512,6 +633,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
     let has_name: bool = false
     let num_children: Option<i32> = .None
     let converted_type: Option<i32> = .None
+    let logical_type: LogicalAnnotation = .Absent
     let scale: Option<i32> = .None
     let precision: Option<i32> = .None
     let field_id: Option<i32> = .None
@@ -531,6 +653,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 name: move name,
                 num_children: num_children,
                 converted_type: converted_type,
+                logical_type: logical_type,
                 scale: scale,
                 precision: precision,
                 field_id: field_id,
@@ -565,8 +688,14 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             precision = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 9 && fh.wire_type == CT_I32 {
             field_id = .Some(thrift_read_i32(data, mut cur)?)
-        } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            let (lt_unsigned, lt_non_lex) = decode_logical_type(data, mut cur, depth + 1)?
+        } else if fh.field_id == 10 {
+            if fh.wire_type != CT_STRUCT {
+                logical_type = .Other
+                thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+                continue
+            }
+            let (annotation, lt_unsigned, lt_non_lex) = decode_logical_type(data, mut cur, depth + 1)?
+            logical_type = if logical_type is .Absent { annotation } else { .Other }
             if lt_unsigned {
                 is_unsigned = true
             }
@@ -770,52 +899,98 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
     }
 }
 
-/// Build the flat leaf column list from the Parquet schema tree, rejecting nested/repeated schemas.
-priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<LeafColumn> fails { Error } {
-    if schema.is_empty() {
-        fail .UnsupportedSchema { msg: "empty schema" }
+priv fn resolve_annotation(element: SchemaElement) -> LogicalAnnotation {
+    let legacy: LogicalAnnotation = match element.converted_type {
+        .None => .Absent,
+        .Some(0) => .String,
+        .Some(1) | .Some(2) => .Map,
+        .Some(3) => .List,
+        .Some(5) => {
+            if element.precision is .Some(p) && element.scale is .Some(s) { .Decimal { precision: p, scale: s } }
+            else { .Other }
+        },
+        .Some(6) => .Date,
+        .Some(9) => .Timestamp { unit: .Millisecond, adjusted: true },
+        .Some(10) => .Timestamp { unit: .Microsecond, adjusted: true },
+        .Some(17) => .SignedInt32,
+        .Some(18) => .SignedInt64,
+        .Some(_) => .Other,
     }
-    let root_children: i32 = match schema[0].num_children {
-        .Some(c) => c,
-        .None => fail .UnsupportedSchema { msg: "root schema element missing num_children" },
+    let modern = element.logical_type
+    if modern is .Decimal { precision, scale } {
+        if (element.precision ?? precision) != precision || (element.scale ?? scale) != scale { return .Other }
+    } else if !(legacy is .Decimal { .. }) && (element.scale.is_some() || element.precision.is_some()) {
+        return .Other
     }
-    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
-        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
+    if modern is .Absent { return legacy }
+    if legacy is .Absent || legacy == modern { return modern }
+    // Some writers include the legacy timestamp tag even for local timestamps.
+    if modern is .Timestamp { unit, .. } && legacy is .Timestamp { unit: old, .. } && unit == old { return modern }
+    .Other
+}
+
+@derive(Copy)
+priv struct SchemaLevels {
+    priv def: u64 = 0,
+    priv rep: u64 = 0,
+}
+
+priv fn schema_repetition(element: SchemaElement) -> RepetitionType { element.repetition ?? .Optional }
+
+priv fn walk_schema_leaves(
+    schema: [SchemaElement], mut index: u64, mut path: Vec<u64>, levels: SchemaLevels,
+    allow_repeated: bool, mut leaves: Vec<LeafColumn>,
+) fails { Error } {
+    if path.len() >= arrow.MAX_NESTING_DEPTH { fail .DepthLimit }
+    if index >= schema.len() { fail .InvalidThrift }
+    let element = schema[index]
+    let repetition = schema_repetition(element)
+    if repetition == .Repeated && !allow_repeated {
+        fail .UnsupportedSchema { msg: "REPEATED field outside a LIST or MAP" }
     }
-    let orders_match: bool = col_orders.len() == root_children.to_u64()
-    let leaves: Vec<LeafColumn> = Vec.with_capacity(root_children.to_u64())
-    for i in 1..schema.len() {
-        let pt: PhysicalType = match schema[i].phys_type {
-            .Some(t) => t,
-            .None => fail .UnsupportedSchema { msg: "nested group column is not supported" },
-        }
-        let rep: RepetitionType = match schema[i].repetition {
-            .Some(r) => r,
-            .None => .Optional,
-        }
-        if rep == .Repeated {
-            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
-        }
-        let tlen: i32 = match schema[i].type_length {
-            .Some(n) => n,
-            .None => 0,
-        }
-        let has_tdo: bool = if orders_match { col_orders[i - 1] } else { false }
+    let next = SchemaLevels {
+        def: levels.def + if repetition == .Required { 0 } else { 1 },
+        rep: levels.rep + if repetition == .Repeated { 1 } else { 0 },
+    }
+    path.push(index)
+    index += 1
+    let children = element.num_children ?? 0
+    let annotation = resolve_annotation(element)
+    if element.phys_type is .Some(phys_type) {
+        if children != 0 { fail .InvalidThrift }
         leaves.push(LeafColumn {
-            col_index: i - 1,
-            name: schema[i].name.clone(),
-            phys_type: pt,
-            repetition: rep,
-            type_length: tlen,
-            is_unsigned: schema[i].is_unsigned,
-            is_non_lex_bytes: schema[i].is_non_lex_bytes,
-            has_type_defined_order: has_tdo,
+            col_index: leaves.len(), name: element.name.clone(), phys_type, repetition,
+            type_length: element.type_length ?? 0, is_unsigned: element.is_unsigned,
+            is_non_lex_bytes: element.is_non_lex_bytes, has_type_defined_order: false, annotation,
+            schema_path: path.clone(), max_def_level: next.def, max_rep_level: next.rep,
         })
+    } else {
+        if children <= 0 { fail .UnsupportedSchema { msg: "empty Parquet group" } }
+        for _ in 0..children.to_u64() {
+            walk_schema_leaves(schema, mut index, mut path, next, annotation is .List | .Map, mut leaves)?
+        }
+    }
+    let _ = path.pop() catch { _ => fail .InvalidThrift }
+}
+
+/// Flatten the preorder schema while retaining the path and Dremel levels of every leaf.
+priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<LeafColumn> fails { Error } {
+    if schema.is_empty() || schema[0].phys_type.is_some() {
+        fail .UnsupportedSchema { msg: "missing Parquet root group" }
+    }
+    let children = schema[0].num_children ?? -1
+    if children < 0 { fail .UnsupportedSchema { msg: "root schema element missing num_children" } }
+    let index: u64 = 1
+    let path: Vec<u64> = []
+    let leaves: Vec<LeafColumn> = []
+    for _ in 0..children.to_u64() { walk_schema_leaves(schema, mut index, mut path, SchemaLevels {}, false, mut leaves)? }
+    if index != schema.len() { fail .InvalidThrift }
+    if col_orders.len() == leaves.len() {
+        for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] }
     }
     leaves
 }
 
-/// Decode a `FileMetaData` Thrift struct from `footer_bytes`.
 priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } {
     let cur = ThriftCursor.new(0, footer_bytes.len())
     let version: i32 = 0
@@ -1090,8 +1265,8 @@ priv fn decode_dict_page_header(data: [u8], mut cur: ThriftCursor, depth: u64) -
     }
 }
 
-/// Decode a Parquet `PageHeader` starting at `offset` in `data`, returning `(header, body_offset)`.
-priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { Error } {
+/// Decode the header even when the page body has not been fetched.
+priv fn parse_page_header_prefix(data: [u8], offset: u64) -> (PageHeader, u64) fails { Error } {
     if offset >= data.len() {
         fail .Truncated
     }
@@ -1139,9 +1314,6 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
     if uncomp_size.to_u64() > MAX_PAGE_BYTES || comp_size.to_u64() > MAX_PAGE_BYTES {
         fail .SizeLimit
     }
-    if comp_size.to_u64() > data.len() - cur.pos {
-        fail .Truncated
-    }
     let hdr = PageHeader {
         page_type: page_type,
         uncompressed_page_size: uncomp_size,
@@ -1152,6 +1324,19 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
         dictionary: dictionary,
     }
     (hdr, cur.pos)
+}
+
+/// Check a decoded page's body against the enclosing chunk or input slice.
+priv fn page_end(hdr: PageHeader, body_offset: u64, limit: u64) -> u64 fails { Error } {
+    let length = hdr.compressed_page_size.to_u64()
+    if body_offset > limit || length > limit - body_offset { fail .Truncated }
+    body_offset + length
+}
+
+priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { Error } {
+    let (hdr, body_offset) = parse_page_header_prefix(data, offset)?
+    let _ = page_end(hdr, body_offset, data.len())?
+    (hdr, body_offset)
 }
 
 /// Compute the `[start, len)` file byte span for a `ColumnMetaData` chunk.

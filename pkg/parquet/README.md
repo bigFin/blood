@@ -87,6 +87,12 @@ Writer capabilities and limits:
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
 - `writer.blood` (and `writer/{thrift,schema,encode,stats,page}.blood`) — streaming and one-shot flat Parquet writer (`Writer`, `Writer.Options`, `Writer.Error`, `Field`, `ColumnType`, `TimeUnit`, `Column`, `Column.Values`, `encode`).
+- `arrow_writer.blood` (and `arrow_writer/{thrift_write,footer,levels,nested,page,stats}.blood`, `decimal.blood`) — drainable Arrow-to-Parquet writer (`ArrowWriter`, `ArrowWriter.Options`, `ArrowWriter.Codec`) supporting `arrow.Schema`/`arrow.RecordBatch`, standard 3-level annotated `LIST` and `STRUCT` nesting, `Decimal128`, `Date32`, `Timestamp`, NaN counts, and `Uncompressed`/`Snappy`/`Zstd`.
+- `reader/{range,projection,materialize,nested,nested_page}.blood` — positioned range-read Parquet scanner (`footer_range`, `read_footer`, `plan_row_group`, `RowGroupReader`, `RowGroupScratch`, `ScanLimits`, `ByteRange`) with bounded scratch reuse, bitmap-selected PLAIN byte-array decoding, zero-copy single-page fixed-width PLAIN handoff, and nested Arrow materialization.
+
+### Nested Repetition Scope
+
+Nested metadata parsing and positioned Arrow reading/writing cover standard Parquet 3-level annotated `LIST`/`MAP` groups (plus legacy 2-level annotated `LIST` reads) and `STRUCT` groups. Standalone bare unannotated `REPEATED` fields outside an annotated `LIST` or `MAP` group are intentionally rejected fail-closed (`Error.UnsupportedSchema` during metadata parsing in `meta.blood`, and rejected during projection in `reader/projection.blood`). Projected `MAP` leaves must be omitted from Arrow projections (they fail closed with `Error.UnsupportedSchema`).
 
 ## Supported vs Missing (Reader)
 
@@ -95,7 +101,7 @@ Writer capabilities and limits:
 | Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
+| Repetition | Byte-slice reader: `REQUIRED` and `OPTIONAL`; positioned Arrow reader/writer: `REQUIRED`, `OPTIONAL`, and annotated `LIST`/`MAP` & `STRUCT` groups (`LIST` materialized; `MAP` leaves rejected if projected) | Standalone bare unannotated `REPEATED` fields (intentionally rejected fail-closed), `MAP` materialization |
 | Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |

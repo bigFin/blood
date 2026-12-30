@@ -4,5 +4,5 @@ Package {
     name: "parquet"
     src: "."
     caps: []
-    deps: [Dep { name: "snappy" }]
+    deps: [Dep { name: "arrow" }, Dep { name: "snappy" }]
 }

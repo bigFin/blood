@@ -1,0 +1,223 @@
+/// Materialize a leaf stream and reconstruct its parent's validity and list offsets.
+namespace parquet
+
+priv struct NestedShape {
+    priv rows: u64 = 0,
+    priv nulls: u64 = 0,
+    priv items: u64 = 0,
+    priv validity: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv offsets: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv struct NestedColumn {
+    priv entries: u64 = 0,
+    priv prev_def: u64 = 0,
+    priv shapes: Vec<NestedShape> = [],
+}
+
+priv fn bitmap_append(mut bits: std.bytes.Bytes, row: u64, valid: bool, mut left: u64) fails { Error } {
+    if row % 8 == 0 {
+        charge_scan(mut left, 1)?
+        bits.push_byte(0)
+    }
+    if valid { set_scan_bit(mut bits, row) }
+}
+
+priv fn push_shape(mut shape: NestedShape, step: ScanStep, rep: u64, def: u64, mut left: u64) fails { Error } {
+    if rep <= step.levels.rep {
+        let present = !step.nullable || def >= step.levels.def
+        if step.nullable { bitmap_append(mut shape.validity, shape.rows, present, mut left)? }
+        if !present { shape.nulls += 1 }
+        if step.kind == .List {
+            charge_scan(mut left, 4)?
+            shape.offsets.push_u32_le(shape.items.to_u32())
+        }
+        shape.rows += 1
+    }
+    if step.kind == .List && rep <= step.levels.rep + 1 && def > step.levels.def {
+        if shape.items == std.i32.MAX.to_u64() { fail .SizeLimit }
+        shape.items += 1
+    }
+}
+
+priv fn scan_nulls(move validity: std.bytes.Bytes, rows: u64, count: u64) -> arrow.NullBuffer fails { Error } {
+    if count == 0 { return arrow.NullBuffer.none(rows) }
+    let bits = arrow.Buffer.from_bytes(move validity)
+    arrow.NullBuffer.from_parts(move bits, 0, rows, count) catch { _ => fail .InvalidPage }
+}
+
+priv fn append_nested_value(path: ScanPath, bytes: [u8], mut out: ColumnOutput, mut left: u64) fails { Error } {
+    if path.field.data_type is .Decimal128 { .. } {
+        let le = decimal_little_endian(path, bytes)?
+        out.values.push_bytes(le)
+    } else if path.seconds {
+        let milliseconds = std.bytes.load_i64_le(bytes, 0)
+        if milliseconds % 1000 != 0 { fail .InvalidPage }
+        out.values.push_u64_le((milliseconds / 1000).to_u64())
+    } else if path.physical == .ByteArray {
+        if path.field.data_type is .Utf8 { validate_scan_text(bytes)? }
+        copy_scan_bytes(mut out, mut left, bytes)?
+    } else {
+        out.values.push_bytes(bytes)
+    }
+}
+
+priv fn append_nested_page(
+    hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch, mut scratch: NestedScratch,
+    mut out: ColumnOutput, mut nested: NestedColumn, rows: u64, mut left: u64,
+) fails { Error } {
+    let path = col.path
+    let page = prepare_nested_page(hdr, body, col.codec, path, mut sc, mut scratch)?
+    let payload = if page.in_page_buf { sc.page_buf.view_of()[page.val_start..page.val_start + page.val_len] }
+        else { body[page.val_start..page.val_start + page.val_len] }
+    let dict = page.encoding is .PlainDictionary | .RleDictionary
+    let boolean = path.physical == .Boolean
+    let rle = boolean && page.encoding == .Rle
+    let plain = page.encoding == .Plain
+    let width = parquet_width(path)
+    let bytes = path.physical == .ByteArray
+    let arrow_width = path.field.data_type.primitive_byte_width() ?? 0
+    let binary = path.field.data_type is .Utf8 | .Binary
+    if dict {
+        if page.non_null > 0 {
+            if out.dictionary_count.is_none() { fail .InvalidDictionary }
+            decode_dict_codes(payload, page.non_null, mut sc.codes)?
+        }
+    } else if rle {
+        if page.non_null > 0 || !payload.is_empty() {
+            if payload.len() < 4 { fail .Truncated }
+            if std.bytes.load_u32_le(payload, 0).to_u64() != payload.len() - 4 { fail .InvalidRle }
+            let used = decode_rle_u32(payload[4..], 1, page.non_null, mut sc.codes)?
+            if used != payload.len() - 4 { fail .InvalidRle }
+        }
+    } else if plain {
+        if !bytes {
+            let size = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * width }
+            if payload.len() != size { fail .InvalidPage }
+        }
+    } else { fail .UnsupportedEncoding { code: encoding_code(page.encoding) } }
+    let index: u64 = 0
+    let pos: u64 = 0
+    let depth = path.steps.len() - 1
+    let raw_dict = scratch.dictionary.view_of()
+    for i in 0..page.num_values {
+        let rep = if path.levels.rep == 0 { 0 } else { scratch.repetitions[i].to_u64() }
+        let def = if path.levels.def == 0 { 0 } else { scratch.definitions[i].to_u64() }
+        if nested.entries == 0 && rep != 0 { fail .InvalidPage }
+        let reaches_leaf = for d in 0..depth {
+            let step = path.steps[d]
+            if step.kind == .List && rep >= step.levels.rep + 1 && (def <= step.levels.def || nested.prev_def <= step.levels.def) {
+                fail .InvalidPage
+            }
+            push_shape(mut nested.shapes[d], step, rep, def, mut left)?
+            if d == 0 && nested.shapes[0].rows > rows { fail .InvalidPage }
+            if step.kind == .List && def <= step.levels.def { break false }
+        } else { true }
+        nested.entries += 1
+        nested.prev_def = def
+        if !reaches_leaf { continue }
+        if depth == 0 && out.rows == rows { fail .InvalidPage }
+        let present = def == path.levels.def
+        if path.field.nullable {
+            bitmap_append(mut out.validity, out.rows, present, mut left)?
+            if !present { out.nulls += 1 }
+        }
+        if boolean {
+            let on = if !present { false } else if rle { sc.codes[index] != 0 }
+                else { (payload[index / 8] & (1u8 << (index % 8).to_u8())) != 0 }
+            bitmap_append(mut out.values, out.rows, on, mut left)?
+        } else {
+            charge_scan(mut left, arrow_width)?
+            if present {
+                let val_index = index
+                if dict {
+                    val_index = sc.codes[index].to_u64()
+                    if val_index >= (out.dictionary_count ?? 0) { fail .InvalidDictionary }
+                }
+                let source = if dict { raw_dict } else { payload }
+                if bytes {
+                    if dict {
+                        let start = scratch.offsets[val_index] + 4
+                        let length = std.bytes.load_u32_le(source, start - 4).to_u64()
+                        append_nested_value(path, source[start..start + length], mut out, mut left)?
+                    } else {
+                        let value = pull_plain_bytes(source, mut pos)?
+                        append_nested_value(path, value, mut out, mut left)?
+                    }
+                } else {
+                    append_nested_value(path, source[val_index * width..(val_index + 1) * width], mut out, mut left)?
+                }
+            } else {
+                for _ in 0..arrow_width { out.values.push_byte(0) }
+            }
+        }
+        if binary {
+            charge_scan(mut left, 4)?
+            out.offsets.push_u32_le(out.values.len().to_u32())
+        }
+        if present { index += 1 }
+        out.rows += 1
+    }
+    if index != page.non_null || (bytes && plain && pos != payload.len()) { fail .InvalidPage }
+    out.saw_data = true
+}
+
+priv fn finish_nested_leaf(move out: ColumnOutput, field: arrow.Field) -> arrow.Array fails { Error } {
+    let rows = out.rows
+    let nulls = scan_nulls(move out.validity, rows, out.nulls)?
+    let values = arrow.Buffer.from_bytes(move out.values)
+    if field.data_type is .Boolean {
+        let array = arrow.BooleanArray.from_parts(move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+        return .Boolean(move array)
+    }
+    if field.data_type is .Utf8 | .Binary {
+        let kind: arrow.BinaryKind = if field.data_type is .Utf8 { .Utf8 } else { .Binary }
+        let offsets = arrow.Buffer.from_bytes(move out.offsets)
+        let array = arrow.BinaryArray.from_parts(kind, move offsets, move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+        return .Binary(move array)
+    }
+    let array = arrow.PrimitiveArray.from_parts(field.data_type.clone(), move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+    .Primitive(move array)
+}
+
+priv fn merge_nested_shape(mut dst: Option<NestedShape>, move src: NestedShape, mut left: u64) fails { Error } {
+    if dst is .Some(first) {
+        if first.rows != src.rows || first.items != src.items || first.nulls != src.nulls ||
+            !std.slice.eq(first.validity.view_of(), src.validity.view_of()) || !std.slice.eq(first.offsets.view_of(), src.offsets.view_of()) {
+            fail .InvalidPage
+        }
+        left += src.validity.len() + src.offsets.len()
+    } else { dst = .Some(move src) }
+}
+
+priv fn finish_scan_field(id: u64, plan: RowGroupPlan, mut arrays: Vec<Option<arrow.Array>>,
+    mut shapes: Vec<Option<NestedShape>>) -> (arrow.Field, arrow.Array) fails { Error } {
+    let node = plan.nodes[id]
+    let field = node.field.clone()
+    if node.kind == .Leaf {
+        let .Some(array) = std.mem.take(mut arrays[id]) else { fail .InvalidPage }
+        return (move field, move array)
+    }
+    let .Some(shape) = std.mem.take(mut shapes[id]) else { fail .InvalidPage }
+    let rows = shape.rows
+    let nulls = scan_nulls(move shape.validity, rows, shape.nulls)?
+    if node.kind == .List {
+        if node.children.len() != 1 { fail .InvalidPage }
+        let (item, values) = finish_scan_field(node.children[0], plan, mut arrays, mut shapes)?
+        if values.len() != shape.items { fail .InvalidPage }
+        let offsets = arrow.Buffer.from_bytes(move shape.offsets)
+        field.data_type = .List { item: Box.new(item.clone()) }
+        let array = arrow.ListArray.from_parts(move item, false, move offsets, move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+        return (move field, .List(move array))
+    }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(node.children.len())
+    let columns: Vec<arrow.Array> = Vec.with_capacity(node.children.len())
+    for child in node.children {
+        let (child_field, child_array) = finish_scan_field(child, plan, mut arrays, mut shapes)?
+        fields.push(move child_field)
+        columns.push(move child_array)
+    }
+    field.data_type = .Struct { fields: fields.clone() }
+    let array = arrow.StructArray.from_parts(move fields, move columns, move nulls, rows) catch { _ => fail .InvalidPage }
+    (move field, .Struct(move array))
+}
