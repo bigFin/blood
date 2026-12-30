@@ -92,7 +92,7 @@ Writer capabilities and limits:
 
 ### Nested Repetition Scope
 
-Nested metadata parsing and positioned Arrow reading/writing cover standard Parquet 3-level annotated `LIST`/`MAP` groups (plus legacy 2-level annotated `LIST` reads) and `STRUCT` groups. Standalone bare unannotated `REPEATED` fields outside an annotated `LIST` or `MAP` group are intentionally rejected fail-closed (`Error.UnsupportedSchema` during metadata parsing in `meta.blood`, and rejected during projection in `reader/projection.blood`). Projected `MAP` leaves must be omitted from Arrow projections (they fail closed with `Error.UnsupportedSchema`).
+Nested metadata parsing accepts standard Parquet 3-level annotated `LIST`/`MAP` groups (plus legacy 2-level annotated `LIST` reads) and `STRUCT` groups. Positioned Arrow reading and `ArrowWriter` support `STRUCT` and annotated `LIST` groups (`ArrowWriter` does not emit `MAP` groups, and positioned projection requires omitting `MAP` leaves—projecting a `MAP` leaf fails closed with `Error.UnsupportedSchema`). Standalone bare unannotated `REPEATED` fields outside an annotated `LIST` or `MAP` group are intentionally rejected fail-closed (`Error.UnsupportedSchema` during metadata parsing in `meta.blood`, and rejected during projection in `reader/projection.blood`).
 
 ## Supported vs Missing (Reader)
 
@@ -101,7 +101,7 @@ Nested metadata parsing and positioned Arrow reading/writing cover standard Parq
 | Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | Byte-slice reader: `REQUIRED` and `OPTIONAL`; positioned Arrow reader/writer: `REQUIRED`, `OPTIONAL`, and annotated `LIST`/`MAP` & `STRUCT` groups (`LIST` materialized; `MAP` leaves rejected if projected) | Standalone bare unannotated `REPEATED` fields (intentionally rejected fail-closed), `MAP` materialization |
+| Repetition | Byte-slice reader: `REQUIRED` and `OPTIONAL`; positioned Arrow reader & `ArrowWriter`: `REQUIRED`, `OPTIONAL`, `STRUCT`, and annotated `LIST` groups (metadata parsing accepts `MAP` groups, but `ArrowWriter` does not emit them and positioned projection rejects `MAP` leaves) | Standalone bare unannotated `REPEATED` fields (intentionally rejected fail-closed), `MAP` read/write materialization |
 | Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
