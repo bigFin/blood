@@ -379,3 +379,121 @@ test "bounded IPC round-trips non-byte-aligned nullable slices via 1-byte chunks
     assert (try dec.push(wire.view_of()[8..wire.len()])) is .Err(.InvalidHeader)
     assert (try dec.finish()) is .Err(.InvalidHeader)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn preflight_schema_rejects_without_allocating(fb_bytes: [u8], limit: u64) -> bool {
+    let .Ok(root) = (try FbTable.root(fb_bytes)) else { return false }
+    let .Ok((tag, body_len)) = (try ipc_message_header(root)) else { return false }
+    let .Ok(table) = (try stream_schema_table(root, tag, body_len)) else { return false }
+    (try preflight_schema_fb_metadata(table, limit)) is .Err(.SizeLimit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decoder_rejects_final_schema_byte_without_allocating(mut dec: StreamDecoder, tail: [u8]) -> bool {
+    (try dec.push(tail)) is .Err(.SizeLimit)
+}
+
+test "schema preflight rejects over-budget multi-field schemas before allocating fields" {
+    let fields: Vec<Field> = []
+    for i in 0u64..32u64 {
+        let dt: DataType = if i % 4 == 0 {
+            .Timestamp { unit: .Microsecond, timezone: .Some("America/New_York") }
+        } else if i % 4 == 1 {
+            .Utf8
+        } else if i % 4 == 2 {
+            .Float64
+        } else {
+            .Int64
+        }
+        fields.push(Field {
+            name: "column_$i",
+            data_type: move dt,
+            nullable: i % 2 == 0,
+            dict_id: .None,
+            metadata: [MetadataEntry { key: "k$i", value: "val_$i" }],
+        })
+    }
+    let schema = Schema {
+        fields: move fields,
+        metadata: [MetadataEntry { key: "table", value: "preflight_test" }],
+    }
+    let wire = std.bytes.Bytes.new()
+    let enc = StreamEncoder.start(schema.clone(), IpcWriteOptions {}, FramingLimits {}, mut wire)?
+    enc.finish_into(mut wire)?
+
+    let probe = RecordBudget { data: 0, metadata: 1_000_000 }
+    charge_ipc_budget(mut probe.metadata, std.mem.size_of<Schema>())?
+    charge_schema_contents(mut probe, schema, .Collection)?
+    let logical_cost = 1_000_000u64 - probe.metadata
+    let wire_meta_len = std.bytes.load_i32_le(wire.view_of(), 4).to_u64()
+    assert logical_cost > wire_meta_len
+
+    // 1. Direct FlatBuffer preflight rejects at logical_cost - 1 with zero heap allocations.
+    assert preflight_schema_rejects_without_allocating(wire.view_of()[8..8 + wire_meta_len], logical_cost - 1)
+
+    // 2. StreamDecoder.push rejects on the completing byte with zero heap allocations
+    //    (proving Schema.fields / field strings are never allocated on budget rejection).
+    let dec = StreamDecoder.new(FramingLimits { max_metadata_bytes: logical_cost - 1 })
+    let split1 = 8 + wire_meta_len - 10
+    let split2 = 8 + wire_meta_len - 1
+    let (u1, e1) = dec.push(wire.view_of()[0..split1])?
+    assert u1 == split1 && e1 is .NeedMore
+    let (u2, e2) = dec.push(wire.view_of()[split1..split2])?
+    assert u2 == split2 - split1 && e2 is .NeedMore
+    assert decoder_rejects_final_schema_byte_without_allocating(mut dec, wire.view_of()[split2..8 + wire_meta_len])
+
+    // 3. Exact logical_cost succeeds and decodes the full schema intact.
+    let ok_dec = StreamDecoder.new(FramingLimits { max_metadata_bytes: logical_cost })
+    let (used, ev) = ok_dec.push(wire.view_of())?
+    let .Schema(decoded) = move ev else { assert false; return }
+    assert decoded == schema
+    let (used2, ev2) = ok_dec.push(wire.view_of()[used..wire.len()])?
+    assert ev2 is .End && used + used2 == wire.len()
+    ok_dec.finish()?
+}
+
+test "mid-frame cancellation and abandonment of StreamDecoder leaves fresh streams unaffected" {
+    let batch1 = framing_test_batch()?
+    let s2 = Schema.new([Field.new("k", .Int64, false), Field.new("msg", .Utf8, true)])
+    let b2_k = PrimitiveBuilder.with_capacity<i64>(5)
+    let b2_m = StringBuilder.with_capacity(5, 32)
+    for i in 0u64..5u64 {
+        b2_k.append((i * 100 + 7).to_i64())
+        if i == 2 { b2_m.append_null() } else { b2_m.append("fresh_$i")? }
+    }
+    let batch2 = RecordBatch.new(move s2, [b2_k.finish(), b2_m.finish()])?
+
+    for options in [IpcWriteOptions {}, IpcWriteOptions { compression: .Lz4Frame }] {
+        let wire1 = frame_test_wire(batch1, options)?
+        let wire2 = frame_test_wire(batch2, options)?
+
+        // Case A: Abandon mid-prefix (5 bytes) and mid-metadata header (24 bytes).
+        {
+            let cancelled_prefix = StreamDecoder.new(FramingLimits {})
+            let (u, ev) = cancelled_prefix.push(wire1.view_of()[0..5])?
+            assert u == 5 && ev is .NeedMore
+        }
+        {
+            let cancelled_meta = StreamDecoder.new(FramingLimits {})
+            let (u, ev) = cancelled_meta.push(wire1.view_of()[0..24])?
+            assert u == 24 && ev is .NeedMore
+        }
+        // Immediately decode full wire1 on a fresh independent decoder.
+        frame_test_chunks(wire1.view_of(), batch1, [17, 64, 128])?
+
+        // Case B: Consume schema, feed partial batch body bytes (receiving .NeedMore),
+        // then abandon the decoder mid-body without finishing.
+        {
+            let cancelled_body = StreamDecoder.new(FramingLimits {})
+            let (s_used, s_ev) = cancelled_body.push(wire1.view_of())?
+            assert s_ev is .Schema(_)
+            let rest = wire1.len() - s_used
+            assert rest > 32
+            let cut = s_used + rest / 2
+            let (b_used, b_ev) = cancelled_body.push(wire1.view_of()[s_used..cut])?
+            assert b_used == cut - s_used && b_ev is .NeedMore
+        }
+        // Immediately decode an unrelated valid stream on a fresh independent decoder.
+        frame_test_chunks(wire2.view_of(), batch2, [1, 7, 19])?
+    }
+}

@@ -351,6 +351,7 @@ pub fn StreamDecoder.push(mut dec: StreamDecoder, bytes: [u8]) -> (u64, StreamEv
                 if dec.schema is .None {
                     let table = stream_schema_table(root, tag, body_len)?
                     check_wire_flat_schema(table)?
+                    preflight_schema_fb_metadata(table, dec.limits.max_metadata_bytes)?
                     let schema = decode_schema_fb_bounded(table, dec.limits.max_metadata_bytes, dec.limits.max_metadata_bytes)?
                     let budget = framing_record_budget(dec.limits)
                     charge_ipc_budget(mut budget.metadata, std.mem.size_of<Schema>())?
