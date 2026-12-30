@@ -392,33 +392,34 @@ test "snapshot streams unwind cleanly on callback abort and mid-scan I/O faults 
                 assert db.stats().active_snapshots == 1 && !db.is_poisoned()
 
                 // 2. Mid-scan EIO fault across all four snapshot-streaming APIs propagates cleanly.
-                // Fault at read call 3 so at least one block/row is delivered before the fault.
+                // Each Pread blob value performs 4 reads (header, key, value, checksum), so faulting
+                // at read 20 fires mid-scan after several callbacks have already been delivered.
                 SvCountCtrl.reset()
-                SvCountCtrl.set_eio_at(3)
+                SvCountCtrl.set_eio_at(20)
                 let r_calls: u64 = 0
                 let r_res = try db.scan_at_each(.Some(b"f_"), .Some(b"f`"), snap, { _, _ => r_calls += 1 })
-                assert r_res is .Err(Error.Io) && r_calls < 200
+                assert r_res is .Err(Error.Io) && 0 < r_calls && r_calls < 200
                 assert db.stats().active_snapshots == 1 && !db.is_poisoned()
 
                 SvCountCtrl.reset()
-                SvCountCtrl.set_eio_at(3)
+                SvCountCtrl.set_eio_at(20)
                 let p_calls: u64 = 0
                 let p_res = try db.scan_prefix_at_each(b"f_", snap, { _, _ => p_calls += 1 })
-                assert p_res is .Err(Error.Io) && p_calls < 200
+                assert p_res is .Err(Error.Io) && 0 < p_calls && p_calls < 200
                 assert db.stats().active_snapshots == 1 && !db.is_poisoned()
 
                 SvCountCtrl.reset()
-                SvCountCtrl.set_eio_at(3)
+                SvCountCtrl.set_eio_at(20)
                 let rw_calls: u64 = 0
                 let rw_res = try db.scan_at_each_while(.Some(b"f_"), .Some(b"f`"), snap, { _, _ => rw_calls += 1; true })
-                assert rw_res is .Err(Error.Io) && rw_calls < 200
+                assert rw_res is .Err(Error.Io) && 0 < rw_calls && rw_calls < 200
                 assert db.stats().active_snapshots == 1 && !db.is_poisoned()
 
                 SvCountCtrl.reset()
-                SvCountCtrl.set_eio_at(3)
+                SvCountCtrl.set_eio_at(20)
                 let pw_calls: u64 = 0
                 let pw_res = try db.scan_prefix_at_each_while(b"f_", snap, { _, _ => pw_calls += 1; true })
-                assert pw_res is .Err(Error.Io) && pw_calls < 200
+                assert pw_res is .Err(Error.Io) && 0 < pw_calls && pw_calls < 200
                 assert db.stats().active_snapshots == 1 && !db.is_poisoned()
 
                 // 3. Clearing the fault leaves the pinned snapshot intact and scannable to completion.
