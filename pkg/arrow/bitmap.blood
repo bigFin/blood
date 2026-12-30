@@ -299,6 +299,12 @@ pub fn NullBuffer.raw_bytes(nb: NullBuffer) -> [u8] from { nb } {
     nb.buf.as_bytes()
 }
 
+/// Unwraps the underlying validity bitmap `Buffer` if one was allocated.
+@inline
+pub fn NullBuffer.into_bitmap(move nb: NullBuffer) -> Option<Buffer> {
+    if nb.has_bitmap() { .Some(move nb.buf) } else { .None }
+}
+
 /// Borrow as a zero-copy `NullView`.
 @inline(always)
 pub fn NullBuffer.view(nb: NullBuffer) -> NullView from { nb } {

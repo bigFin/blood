@@ -87,6 +87,8 @@ Writer capabilities and limits:
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
 - `writer.blood` (and `writer/{thrift,schema,encode,stats,page}.blood`) — streaming and one-shot flat Parquet writer (`Writer`, `Writer.Options`, `Writer.Error`, `Field`, `ColumnType`, `TimeUnit`, `Column`, `Column.Values`, `encode`).
+- `arrow_writer.blood` (and `arrow_writer/{thrift_write,footer,levels,nested,page,stats}.blood`, `decimal.blood`) — drainable Arrow-to-Parquet writer (`ArrowWriter`, `ArrowWriter.Options`, `ArrowWriter.Codec`) supporting `arrow.Schema`/`arrow.RecordBatch`, `LIST`/`STRUCT`/`REPEATED`, `Decimal128`, `Date32`, `Timestamp`, NaN counts, and `Uncompressed`/`Snappy`/`Zstd`.
+- `reader/{range,projection,materialize,nested,nested_page}.blood` — positioned range-read Parquet scanner (`footer_range`, `read_footer`, `plan_row_group`, `RowGroupReader`, `RowGroupScratch`, `ScanLimits`, `ByteRange`) with bounded scratch reuse, bitmap-selected PLAIN byte-array decoding, zero-copy single-page fixed-width PLAIN handoff, and nested Arrow materialization.
 
 ## Supported vs Missing (Reader)
 

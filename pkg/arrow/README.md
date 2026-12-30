@@ -19,13 +19,14 @@ No capabilities required, no FFI (`caps: []`).
 
 ## Core API
 
-- **Buffers & Bitmaps:** `Buffer` (O(1) `into_slice`, compact `slice`), `BufferView`,
+- **Buffers & Bitmaps:** `Buffer` (`Vec<u8>`-backed, O(1) `into_slice`, compact `slice`,
+  `cap`, zero-copy `from_vec`/`into_vec`/`from_bytes`/`into_bytes`), `BufferView`,
   `NullBuffer` (zero-allocation when all-valid, bit-offset aware, SIMD `u8x32.popcount`,
-  `NullBuffer.and`), `NullView`, `BitmapBuilder`, `NullBuilder` (lazy allocation until first null),
+  `NullBuffer.and`, `into_bitmap`), `NullView`, `BitmapBuilder`, `NullBuilder` (lazy allocation until first null),
   `count_set_bits`, `copy_bit_slice`
 - **Schema & Batches:** `DataType`, `TimeUnit`, `DictKeyType`, `Field`, `MetadataEntry`, `Schema`
   (`index_of`, `project`, `validate`), `RecordBatch` (`new`, `with_row_count`, `new_empty`,
-  `column`, `column_by_name`, `project`, zero-copy `into_slice` (O(columns) with column-vector
+  `column`, `column_by_name`, `into_columns`, `drain_buffers`, `drain_raw_buffers`, `project`, zero-copy `into_slice` (O(columns) with column-vector
   allocation across top-level and nested structs, plus O(len) per partially null column
   including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
@@ -42,6 +43,7 @@ No capabilities required, no FFI (`caps: []`).
 - **Interoperable Arrow IPC (v5 FlatBuffers):**
   - **Streaming format:** `StreamWriter`, `StreamReader` (`next_batch` owned and `next_layout`
     zero-copy over `[u8]`), `write_stream`, `write_stream_with`, `read_stream`, `read_stream_with`
+  - **Bounded streaming:** `StreamEncoder`, `StreamDecoder`, `StreamEvent`, `FramingLimits`
   - **File format (Feather v2):** `FileWriter`, `FileReader` (`num_batches`, `read_batch`,
     `read_batch_layout`), `write_file`, `write_file_with`, `read_file`, `read_file_with`
   - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` (other values coerce to `8`),
@@ -108,8 +110,25 @@ No capabilities required, no FFI (`caps: []`).
   primitive, boolean, fixed-size binary, and binary/UTF-8 (including large) dictionary values;
   concatenating `Null` or nested (including dictionary-valued) values fails closed with
   `Error.UnsupportedType`.
-- **Compute scope:** Provides core scan, reduction, predicate, and filter kernels for flat
-  columns. `filter_array` and `filter_batch` support `Null`, `Boolean`, fixed-width primitive, and
-  variable-size binary/UTF-8 (`BinaryArray`) columns; `FixedSizeBinary`, nested, and dictionary
-  columns fail closed with `Error.UnsupportedType`. Take, hash joins, and sorting are outside this
-  package.
+- **Compute scope:** Provides core scan, reduction, predicate, filter, and gather (`take_array`,
+  `take_batch`, `TakeLimits`) kernels for flat columns. `filter_array` and `filter_batch` support
+  `Null`, `Boolean`, fixed-width primitive, and variable-size binary/UTF-8 (`BinaryArray`) columns;
+  `FixedSizeBinary`, nested, and dictionary columns fail closed with `Error.UnsupportedType`. Hash
+  joins and sorting are outside this package.
+
+## Drainable IPC
+
+`StreamEncoder.start(move schema, options, limits, mut out)` appends a schema frame. For each batch,
+call `encoder.write_batch_into(batch, mut out)`. Drain and clear `out` between frames, then call
+`encoder.finish_into(mut out)` to append the explicit end marker. `StreamDecoder.new(limits)` accepts
+arbitrary chunks via `decoder.push(chunk)` and emits discrete `.Schema`, `.Batch`, `.End`, or
+`.NeedMore` events while enforcing `FramingLimits` (metadata, wire frame, aggregate decoded bytes,
+and LZ4 scratch) before allocating output buffers.
+
+## Gather Rows & Buffer Recycling
+
+`take_array` and `take_batch` gather rows in arbitrary repeated or reordered index order while
+preflighting all indices and `TakeLimits.max_output_bytes` before allocation. `Buffer.into_bytes`,
+`Buffer.into_vec`, `NullBuffer.into_bitmap`, `Array.drain_buffers`/`drain_raw_buffers`, and
+`RecordBatch.drain_buffers`/`drain_raw_buffers` move backing allocations out for caller-managed
+pooling while preserving full backing capacities.

@@ -1,0 +1,484 @@
+/// Selection during positioned PLAIN byte-array decoding.
+namespace parquet
+
+priv fn scan_selected_fixture(
+    file: [u8], columns: [u64], limits: ScanLimits, move scratch: RowGroupScratch, mask: [u64],
+) -> (arrow.RecordBatch, RowGroupScratch) fails { Error } {
+    let plan = plan_row_group(read_metadata_slice(file)?, fixture_footer(file)?, 0, columns)?
+    let r = RowGroupReader.new_with_scratch_selected(move plan, limits, move scratch, mask)?
+    while r.next_range() is .Some(req) {
+        r.push_range(req, file[req.offset..req.offset + req.length])?
+    }
+    r.finish_with_scratch()?
+}
+
+priv const SELECTION_ROWS: u64 = 512
+priv const SELECTION_BOUNDARIES: [u64; 5] = [0, 63, 64, 65, SELECTION_ROWS - 1]
+
+priv fn selection_text(row: u64) -> str {
+    match row % 8 {
+        0 => "é🦀$row",
+        1 => "a",
+        2 => "abc",
+        3 => "four",
+        4 => "fives",
+        5 => "sevens!",
+        6 => "",
+        _ => "abcdefghijklmno-pqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-$row",
+    }
+}
+
+priv fn selection_file() -> std.bytes.Bytes fails { Error, arrow.Error } {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("text", .Utf8, false),
+        arrow.Field.new("raw", .Binary, false),
+        arrow.Field.new("id", .Int64, false),
+    ])
+    let text = arrow.StringBuilder.new()
+    let raw = arrow.BinaryBuilder.with_capacity(SELECTION_ROWS, 0)
+    let id = arrow.PrimitiveBuilder.new<i64>()
+    for row in 0..SELECTION_ROWS {
+        text.append(selection_text(row))?
+        raw.append([0xff, (row & 255).to_u8(), (row >> 8).to_u8()])?
+        id.append(row.to_i64())
+    }
+    let batch = arrow.RecordBatch.new(schema.clone(), [text.finish(), raw.finish(), id.finish()])?
+    let file = std.bytes.Bytes.new()
+    let writer = ArrowWriter.new(move schema, ArrowWriter.Options { max_rows_per_page: 64 }, mut file)?
+    writer.write_row_group(batch, mut file)?
+    writer.finish(mut file)?
+    file
+}
+
+priv fn assert_selection(actual: arrow.RecordBatch, oracle: arrow.RecordBatch, selected: [u64]) {
+    assert actual.num_rows() == SELECTION_ROWS
+    assert actual.num_columns() == 3
+    let .Primitive(ids) = actual.column(2) else { assert false; return }
+    for row in 0..SELECTION_ROWS { assert ids.i64_at(row) == row.to_i64() }
+    for col in 0..2u64 {
+        let .Binary(a) = actual.column(col) else { assert false; return }
+        let .Binary(b) = oracle.column(col) else { assert false; return }
+        assert a.len() == SELECTION_ROWS && a.null_count() == 0
+        assert a.offsets_bytes().len() == (SELECTION_ROWS + 1) * 4
+        let copied: u64 = 0
+        for row in 0..SELECTION_ROWS {
+            assert a.is_valid(row)
+            if (for active in selected { if active == row { break true } } else { false }) {
+                assert std.bytes.eq(a.bytes_at(row), b.bytes_at(row))
+                copied += b.bytes_at(row).len()
+            } else {
+                assert a.bytes_at(row).is_empty()
+            }
+            assert std.bytes.load_u32_le(a.offsets_bytes(), (row + 1) * 4).to_u64() == copied
+        }
+        assert a.data_bytes().len() == copied
+    }
+}
+
+priv fn assert_selection_retained(scratch: RowGroupScratch) {
+    let pooled: u64 = 0
+    for entry in scratch.pool.free { pooled += entry.alloc_bytes }
+    assert pooled == scratch.pool.retained_bytes
+    assert pooled <= scratch.max_retained_bytes()
+    // This fixture is uncompressed and has no definition levels or dictionary.
+    assert scratch.retained_bytes() == pooled + scratch.pool.free.cap() * std.mem.size_of<PooledBuf>()
+}
+
+test "positioned PLAIN byte arrays match the writer across copy sizes, pages, and bitmap boundaries" {
+    let file = selection_file()?
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let oracle = decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits {})?
+    let .Binary(text) = oracle.column(0) else { assert false; return }
+    let .Binary(raw) = oracle.column(1) else { assert false; return }
+    assert oracle.schema().fields[0].data_type == arrow.DataType.Utf8
+    assert oracle.schema().fields[1].data_type == arrow.DataType.Binary
+    for row in 0..SELECTION_ROWS {
+        assert text.get_str(row)? == .Some(selection_text(row))
+        assert std.bytes.eq(raw.bytes_at(row), [0xff, (row & 255).to_u8(), (row >> 8).to_u8()])
+    }
+    let fixed = (SELECTION_ROWS + 1) * 8 + SELECTION_ROWS * 8
+    let active_bytes: u64 = 0
+    for row in SELECTION_BOUNDARIES { active_bytes += text.bytes_at(row).len() + raw.bytes_at(row).len() }
+    let full = fixed + text.data_bytes().len() + raw.data_bytes().len()
+    let sparse = fixed + active_bytes
+    let mask: [u64; 8] = [0x8000_0000_0000_0001, 3, 0, 0, 0, 0, 0, 0x8000_0000_0000_0000]
+    let all: [u64; 8] = [std.u64.MAX; 8]
+    let zeros: [u64; 8] = [0; 8]
+    let _ = decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: full })?
+    assert (try decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: full - 1 })) is .Err(Error.SizeLimit)
+    assert (try decode_rg_fresh(file, meta, footer, 0, [0, 1, 2], ScanLimits { max_output_bytes: sparse })) is .Err(Error.SizeLimit)
+    assert (try scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: full - 1 }, RowGroupScratch.new(0), all)) is .Err(Error.SizeLimit)
+    assert (try scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse - 1 }, RowGroupScratch.new(0), mask)) is .Err(Error.SizeLimit)
+    let (dense, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: full }, RowGroupScratch.new(0), all)?
+    assert dense.num_rows() == SELECTION_ROWS
+    for col in 0..2u64 { assert_written_column(dense.column(col), oracle.column(col)) }
+    let dense_scratch = RowGroupScratch.new()
+    dense_scratch.recycle_batch(move dense)
+    assert_selection_retained(dense_scratch)
+    let dense_retained = dense_scratch.retained_bytes()
+
+    let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, RowGroupScratch.new(), mask)?
+    assert_selection(batch, oracle, SELECTION_BOUNDARIES)
+    assert scratch.retained_bytes() == 0
+    scratch.recycle_batch(move batch)
+    assert_selection_retained(scratch)
+    // Compare actual backing allocations, including allocator rounding, on both sides.
+    assert scratch.retained_bytes() < dense_retained
+    let (batch, scratch) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: sparse }, move scratch, mask)?
+    assert_selection(batch, oracle, SELECTION_BOUNDARIES)
+    scratch.recycle_batch(move batch)
+    assert_selection_retained(scratch)
+    assert scratch.retained_bytes() < dense_retained
+
+    let (zero, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: fixed }, move scratch, zeros)?
+    assert_selection(zero, oracle, [])
+    let (empty, zero_sc) = scan_selected_fixture(file, [0, 1, 2], ScanLimits { max_output_bytes: fixed }, RowGroupScratch.new(0), [])?
+    assert_selection(empty, oracle, [])
+    zero_sc.recycle_batch(move empty)
+    assert zero_sc.retained_bytes() == 0
+    let (short, _) = scan_selected_fixture(file, [0, 1, 2], ScanLimits {}, RowGroupScratch.new(0), [mask[0]])?
+    assert_selection(short, oracle, [0, 63])
+}
+
+test "positioned PLAIN byte arrays check skipped prefixes but skip UTF-8 validation of discarded values" {
+    // These corrupt layouts have two declared rows. Include a prefix that fits
+    // the immediate payload but illegally takes space required for the next prefix.
+    for body in [[1u8, 0, 0, 0, 'a', 3, 0, 0, 0, 'b'], [6u8, 0, 0, 0, 'a', 0, 0, 0, 0, 0]] {
+        let bad = plain_fixture(6, 2, body)
+        assert (try scan_fixture(bad, ScanLimits {})) is .Err(Error.Truncated)
+        assert (try scan_selected_fixture(bad, [0], ScanLimits {}, RowGroupScratch.new(), [1])) is .Err(Error.Truncated)
+        // Unmasked budget failure precedes prefix parsing when the full data size is charged.
+        assert (try scan_fixture(bad, ScanLimits { max_output_bytes: 12 })) is .Err(Error.SizeLimit)
+    }
+    let missing = plain_fixture(6, 2, [1, 0, 0, 0, 'a'])
+    assert (try scan_fixture(missing, ScanLimits { max_output_bytes: 12 })) is .Err(Error.Truncated)
+    assert (try scan_selected_fixture(missing, [0], ScanLimits { max_output_bytes: 12 }, RowGroupScratch.new(), [])) is .Err(Error.Truncated)
+    let trailing = plain_fixture(6, 2, [1, 0, 0, 0, 'a', 0, 0, 0, 0, 'b'])
+    assert (try scan_fixture(trailing, ScanLimits {})) is .Err(Error.InvalidPage)
+    assert (try scan_selected_fixture(trailing, [0], ScanLimits { max_output_bytes: 12 }, RowGroupScratch.new(), [0])) is .Err(Error.InvalidPage)
+
+    let plan = plan_row_group(read_metadata_slice(trailing)?, fixture_footer(trailing)?, 0, [0])?
+    let reader = RowGroupReader.new_with_scratch_selected(move plan, ScanLimits {}, RowGroupScratch.new(), [1])?
+    let failure: Result<(), Error> = try {
+        while reader.next_range() is .Some(req) {
+            reader.push_range(req, trailing.view_of()[req.offset..req.offset + req.length])?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert failure is .Err(Error.InvalidPage)
+    assert reader.next_range().is_none()
+    let recovered = reader.into_scratch()
+
+    let invalid = plain_fixture(6, 2, [1, 0, 0, 0, 'a', 1, 0, 0, 0, 0xff])
+    let utf8 = attach_annotation(invalid, [0x25, 0])?
+    assert (try scan_fixture(utf8, ScanLimits {})) is .Err(Error.InvalidPage)
+    let (batch, _) = scan_selected_fixture(utf8, [0], ScanLimits {}, move recovered, [1])?
+    let .Binary(a) = batch.column(0) else { assert false; return }
+    assert a.get_str(0)? == .Some("a") && a.get_str(1)? == .Some("")
+    assert (try scan_selected_fixture(utf8, [0], ScanLimits {}, RowGroupScratch.new(), [2])) is .Err(Error.InvalidPage)
+}
+
+test "positioned selection leaves nullable pages with nulls and dictionary pages unchanged" {
+    let nullable = build_minimal_parquet("x", 6, 1, 0, 0, 3, [2, 0, 0, 0, 3, 5, 1, 0, 0, 0, 'a', 1, 0, 0, 0, 'b'], 16,
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let dict = build_minimal_parquet("x", 6, 0, 0, 8, 4, [1, 8, 0], 3, false, 0, 0, false,
+        [4, 0, 0, 0, 'r', 'u', 'n', 'e'], 1, 8, false, 0, 0)
+    for file in [move nullable, move dict] {
+        let f = attach_annotation(file, [0x25, 0])?
+        let oracle = scan_fixture(f, ScanLimits {})?
+        let (batch, _) = scan_selected_fixture(f, [0], ScanLimits {}, RowGroupScratch.new(), [])?
+        assert batch.num_rows() == oracle.num_rows()
+        assert_written_column(batch.column(0), oracle.column(0))
+    }
+}
+
+test "positioned PLAIN append rolls back values, offsets, and budget on a malformed page" {
+    let pool = BufferPool {}
+    let out = empty_column()
+    let left: u64 = 10
+    for mode in 0..2u64 {
+        let mask: Option<[u64]> = if mode == 0 { .None } else { .Some([1u64]) }
+        append_plain_binary([1, 0, 0, 0, 'a'], 1, mask, mut pool, mut out, mut left)?
+        assert std.bytes.eq(out.values.view_of(), b"a")
+        assert left == 9
+        let bad = try append_plain_binary([1, 0, 0, 0, 'b', 0, 0, 0, 0, 'c'], 2, mask, mut pool, mut out, mut left)
+        assert bad is .Err(Error.InvalidPage)
+        assert std.bytes.eq(out.values.view_of(), b"a")
+        assert std.bytes.eq(out.offsets.view_of(), [1, 0, 0, 0])
+        assert left == 9
+        out.values.clear()
+        out.offsets.clear()
+        left = 10
+    }
+}
+
+priv fn snappy_i64_fixture(body: [u8], uncomp: u64, rows: u64) -> std.bytes.Bytes {
+    build_minimal_parquet("x", 2, 0, codec_code(.Snappy), 0, rows.to_i64(), body, uncomp.to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+}
+
+priv fn assert_page_pool_retained(scratch: RowGroupScratch) {
+    let pooled: u64 = 0
+    for entry in scratch.pool.free { pooled += entry.alloc_bytes }
+    assert scratch.pool.retained_bytes == pooled
+    // No dictionary, definition levels, or output bitmaps in these required Int64 fixtures.
+    assert scratch.retained_bytes() == pooled + scratch.query.page_buf.cap() +
+        scratch.pool.free.cap() * std.mem.size_of<PooledBuf>()
+}
+
+// Stock Vec.cap reports initialized length in the VM; only native can see spare storage.
+priv fn reports_vector_spare_capacity() -> bool {
+    Vec.with_capacity<u8>(1).cap() > 0
+}
+
+test "positioned Snappy reuses an initialized zero-copy page allocation on the next row group" {
+    let native_cap = reports_vector_spare_capacity()
+    let raw = std.rand.stream_bytes(175, 8184)
+    let src = snappy.compress(raw)?
+    let file = snappy_i64_fixture(src, raw.len(), 1023)
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let (first, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, RowGroupScratch.new())?
+    assert scratch.retained_bytes() == 0
+    scratch.recycle_batch(move first)
+    assert scratch.pool.free.len() == 1
+    let bucket_cap = scratch.pool.free[0].alloc_bytes
+    assert bucket_cap == (if native_cap { 8192 } else { raw.len() })
+    assert scratch.pool.free[0].bytes.len() == bucket_cap
+    assert scratch.pool.free[0].bytes.cap() == bucket_cap
+    assert std.bytes.eq(scratch.pool.free[0].bytes.view_of()[..raw.len()], raw)
+    assert_page_pool_retained(scratch)
+
+    let next_raw = std.rand.stream_bytes(176, 6152)
+    let next_src = snappy.compress(next_raw)?
+    let next_file = snappy_i64_fixture(next_src, next_raw.len(), 769)
+    // Even with sufficient capacity, the shorter initialized scratch should be replaced.
+    scratch.query.page_buf = Vec.with_capacity<u8>(next_raw.len())
+    scratch.query.page_buf.resize_u8(1024, 0xa5)
+    let replaced_cap = scratch.query.page_buf.cap()
+    assert replaced_cap == (if native_cap { next_raw.len() } else { 1024 })
+    let (next, scratch) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move scratch)?
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    assert scratch.query.page_buf.cap() == 0
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.free[0].bytes.len() == 1024
+    assert scratch.pool.retained_bytes == replaced_cap
+    assert_page_pool_retained(scratch)
+    // Native stock exposes the original bucket; the VM can only report decoded length.
+    let reused_cap = if native_cap { bucket_cap } else { next_raw.len() }
+    scratch.recycle_batch(move next)
+    assert scratch.pool.retained_bytes == replaced_cap + reused_cap
+    assert scratch.pool.free[1].alloc_bytes == reused_cap
+    assert scratch.pool.free[1].bytes.len() == reused_cap
+    assert scratch.pool.free[1].bytes.cap() == reused_cap
+    for byte in scratch.pool.free[1].bytes.view_of()[next_raw.len()..] { assert byte == 0 }
+    assert_page_pool_retained(scratch)
+    let output = pool_take(mut scratch.pool, next_raw.len())
+    assert output.len() == 0 && output.cap() == reused_cap
+    assert output.into_vec().cap() == (if native_cap { reused_cap } else { 0 })
+    let .Some(replaced) = pool_pop_raw_best_fit(mut scratch.pool, replaced_cap) else { assert false; return }
+    assert replaced.len() == 1024 && replaced.into_vec().cap() == replaced_cap
+    assert_page_pool_retained(scratch)
+
+    let available = std.bytes.Bytes.zeroed(next_raw.len())
+    scratch.recycle_buffer(move available)
+    scratch.query.page_buf = raw.clone()
+    let (next, scratch) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move scratch)?
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.free[0].bytes.cap() == next_raw.len()
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    assert_page_pool_retained(scratch)
+
+    // Even with a payload that fits the budget, the original allocation cannot enter the pool.
+    let capped = RowGroupScratch.new(if native_cap { 7000 } else { 6100 })
+    capped.query.page_buf = if native_cap { Vec.with_capacity<u8>(bucket_cap) } else { raw.clone() }
+    assert capped.query.page_buf.cap() == bucket_cap
+    let (next, capped) = decode_rg_reused(next_file, read_metadata_slice(next_file)?, fixture_footer(next_file)?,
+        0, [0], ScanLimits {}, move capped)?
+    let .Primitive(p) = next.column(0) else { assert false; return }
+    assert std.bytes.eq(p.raw_values(), next_raw)
+    capped.recycle_batch(move next)
+    assert capped.pool.free.is_empty() && capped.retained_bytes() == 0
+}
+
+test "page pool charges reported vector capacity when replacing scratch" {
+    let native_cap = reports_vector_spare_capacity()
+    let expected_cap: u64 = if native_cap { 8192 } else { 6152 }
+    let scratch = RowGroupScratch.new(expected_cap)
+    pool_recycle_page(mut scratch.pool, Vec.with_capacity<u8>(8192))
+    assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+    let page = Vec.with_capacity<u8>(8192)
+    page.resize_u8(6152, 0xa5)
+    let alloc_cap = page.cap()
+    assert alloc_cap == expected_cap
+    pool_recycle_page(mut scratch.pool, move page)
+    assert scratch.pool.free[0].bytes.cap() == 6152
+    assert scratch.pool.free[0].alloc_bytes == alloc_cap
+    assert_page_pool_retained(scratch)
+
+    // Ordinary output cannot use the hidden tail, and another entry may not bypass the charge.
+    if native_cap { assert pool_pop_best_fit(mut scratch.pool, alloc_cap).is_none() }
+    scratch.recycle_buffer(std.bytes.Bytes.with_capacity(64))
+    assert scratch.pool.free.len() == 1
+    assert scratch.pool.retained_bytes == alloc_cap
+    let .Some(reused) = pool_pop_raw_best_fit(mut scratch.pool, alloc_cap) else { assert false; return }
+    assert reused.len() == 6152
+    assert reused.into_vec().cap() == alloc_cap
+    assert scratch.pool.retained_bytes == 0
+    assert_page_pool_retained(scratch)
+
+    let capped = RowGroupScratch.new(if native_cap { 7000 } else { 6100 })
+    let page = Vec.with_capacity<u8>(8192)
+    page.resize_u8(6152, 0xa5)
+    pool_recycle_page(mut capped.pool, move page)
+    assert capped.pool.free.is_empty() && capped.retained_bytes() == 0
+}
+
+priv fn short_bytes_with_large_backing() -> std.bytes.Bytes {
+    let v = Vec.with_capacity<u8>(8192)
+    v.resize_u8(6152, 0xa5)
+    std.bytes.Bytes.from_vec(move v)
+}
+
+test "public buffer recycling charges the reported backing capacity before restoring length" {
+    let expected_cap: u64 = if reports_vector_spare_capacity() { 8192 } else { 6152 }
+    for budget in [6100u64, 7000, 8192] {
+        for len in [6152u64, 100] {
+            let scratch = RowGroupScratch.new(budget)
+            let b = short_bytes_with_large_backing()
+            b.truncate(len)
+            scratch.recycle_buffer(move b)
+            if budget < expected_cap {
+                assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+                continue
+            }
+            assert scratch.pool.free.len() == 1
+            let entry = scratch.pool.free[0]
+            assert entry.alloc_bytes == expected_cap
+            assert entry.bytes.cap() == 6152 && entry.bytes.len() == len
+            for byte in entry.bytes.view_of() { assert byte == 0xa5 }
+            assert_page_pool_retained(scratch)
+
+            let cleared = pool_take(mut scratch.pool, 6152)
+            assert cleared.len() == 0 && cleared.cap() == 6152
+            assert scratch.pool.retained_bytes == 0
+            scratch.recycle_buffer(move cleared)
+            assert scratch.pool.free[0].alloc_bytes == expected_cap
+            assert scratch.pool.free[0].bytes.len() == 0
+            assert scratch.pool.free[0].bytes.cap() == 6152
+            assert_page_pool_retained(scratch)
+        }
+    }
+}
+
+test "public batch recycling charges externally wrapped backing capacity" {
+    let expected_cap: u64 = if reports_vector_spare_capacity() { 8192 } else { 6152 }
+    for budget in [6100u64, 7000, 8192] {
+        let scratch = RowGroupScratch.new(budget)
+        let values = arrow.Buffer.from_bytes(short_bytes_with_large_backing())
+        let a = arrow.PrimitiveArray.from_parts(.Int64, move values, arrow.NullBuffer.none(769), 0, 769)?
+        let schema = arrow.Schema.new([arrow.Field.new("x", .Int64, false)])
+        scratch.recycle_batch(arrow.RecordBatch.new(move schema, [.Primitive(move a)])?)
+        if budget < expected_cap {
+            assert scratch.pool.free.is_empty() && scratch.retained_bytes() == 0
+        } else {
+            assert scratch.pool.free.len() == 1
+            assert scratch.pool.free[0].alloc_bytes == expected_cap
+            assert scratch.pool.free[0].bytes.len() == 6152
+            assert_page_pool_retained(scratch)
+        }
+    }
+}
+
+test "positioned Snappy failure clears recycled page length and preserves reported capacity" {
+    let native_cap = reports_vector_spare_capacity()
+    let raw = std.rand.stream_bytes(177, 8192)
+    let src = snappy.compress(raw)?
+    let file = snappy_i64_fixture(src, raw.len(), 1024)
+    let meta = read_metadata_slice(file)?
+    let footer = fixture_footer(file)?
+    let short_src = snappy.compress(raw.view_of()[..4096])?
+    for (bad, expected) in [
+        (snappy_i64_fixture(src.view_of()[..src.len() - 1], raw.len(), 1024), Error.InvalidSnappy),
+        (snappy_i64_fixture(short_src, 4096, 1024), Error.Truncated),
+        // A valid 8192-byte preamble with an impossible expansion ratio.
+        (snappy_i64_fixture([0x80, 0x40, 0], raw.len(), 1024), Error.SizeLimit),
+    ] {
+        let (first, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, RowGroupScratch.new())?
+        scratch.recycle_batch(move first)
+        assert_page_pool_retained(scratch)
+        let retained = scratch.retained_bytes()
+        let page_cap = scratch.pool.free[0].bytes.cap()
+        let plan = plan_row_group(read_metadata_slice(bad)?, fixture_footer(bad)?, 0, [0])?
+        let reader = RowGroupReader.new_with_scratch(move plan, ScanLimits {}, move scratch)?
+        let failed: Result<bool, Error> = try {
+            while reader.next_range() is .Some(req) {
+                reader.push_range(req, bad.view_of()[req.offset..req.offset + req.length])?
+            }
+            .Ok(true)
+        } catch { e => .Err(e) }
+        assert_err_eq(failed, expected)
+        let scratch = reader.into_scratch()
+        assert scratch.query.page_buf.len() == 0
+        assert scratch.query.page_buf.cap() == (if native_cap { page_cap } else { 0 })
+        assert scratch.pool.free.is_empty()
+        assert scratch.retained_bytes() == (if native_cap { retained } else { 0 })
+        assert_page_pool_retained(scratch)
+        let (good, scratch) = decode_rg_reused(file, meta, footer, 0, [0], ScanLimits {}, move scratch)?
+        let .Primitive(p) = good.column(0) else { assert false; return }
+        assert std.bytes.eq(p.raw_values(), raw)
+        scratch.recycle_batch(move good)
+        assert scratch.pool.free[0].bytes.len() == raw.len()
+        assert scratch.retained_bytes() == retained
+    }
+}
+
+test "raw page pool prefers initialized best fit without changing cleared or zeroed output reuse" {
+    let scratch = RowGroupScratch.new()
+    let partial = std.bytes.Bytes.with_capacity(64)
+    partial.push_byte(255)
+    scratch.recycle_buffer(move partial)
+    scratch.recycle_buffer(std.bytes.Bytes.with_capacity(96))
+    let smaller = std.bytes.Bytes.with_capacity(128)
+    smaller.resize(64, 255)
+    scratch.recycle_buffer(move smaller)
+    let larger = std.bytes.Bytes.with_capacity(256)
+    larger.resize(64, 255)
+    scratch.recycle_buffer(move larger)
+    let too_large = std.bytes.Bytes.with_capacity(131_072)
+    too_large.resize(64, 255)
+    scratch.recycle_buffer(move too_large)
+
+    let .Some(first) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert first.cap() == 128 && first.len() == 64
+    let .Some(second) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert second.cap() == 256 && second.len() == 64
+    assert pool_pop_raw_best_fit(mut scratch.pool, 64, .InitializedOnly).is_none()
+    let .Some(fallback) = pool_pop_raw_best_fit(mut scratch.pool, 64) else { assert false; return }
+    assert fallback.cap() == 64 && fallback.len() == 1
+    scratch.recycle_buffer(move first)
+    let cleared = pool_take(mut scratch.pool, 64)
+    assert cleared.cap() == 96 && cleared.len() == 0
+    let zeroed = pool_take_zeroed(mut scratch.pool, 64)
+    assert zeroed.cap() == 128 && zeroed.len() == 64
+    for byte in zeroed.view_of() { assert byte == 0 }
+    assert_page_pool_retained(scratch)
+}
+
+test "page scratch resize leaves the initialized prefix untouched" {
+    let page_buf = Vec.filled<u8>(128, 0xa5)
+    let cap = page_buf.cap()
+    page_buf.resize_u8(64, 0)
+    assert page_buf.cap() == (if reports_vector_spare_capacity() { cap } else { 64 })
+    assert page_buf.len() == 64
+    for byte in page_buf.view_of() { assert byte == 0xa5 }
+    page_buf.resize_u8(128, 0)
+    assert page_buf.cap() == cap && page_buf.len() == 128
+    for byte in page_buf.view_of()[..64] { assert byte == 0xa5 }
+    for byte in page_buf.view_of()[64..] { assert byte == 0 }
+}

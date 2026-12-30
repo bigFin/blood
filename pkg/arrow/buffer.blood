@@ -43,6 +43,12 @@ priv fn buffer_from_vec(move data: Vec<u8>) -> Buffer {
     Buffer { data: move data, offset: 0u64, len: n }
 }
 
+/// Adopts a `Vec<u8>` directly with zero copies.
+@inline
+pub fn Buffer.from_vec(move data: Vec<u8>) -> Buffer {
+    buffer_from_vec(move data)
+}
+
 /// Adopts a `std.bytes.Bytes` directly with zero copies.
 @inline
 pub fn Buffer.from_bytes(move bytes: std.bytes.Bytes) -> Buffer {
@@ -64,6 +70,33 @@ pub fn Buffer.from_slice(src: [u8]) -> Buffer {
 @inline(always)
 pub fn Buffer.len(b: Buffer) -> u64 {
     b.len
+}
+
+/// Allocated byte capacity of the underlying storage.
+@inline(always)
+pub fn Buffer.cap(b: Buffer) -> u64 {
+    b.data.cap()
+}
+
+/// Unwraps the underlying `Vec<u8>` storage with zero copies.
+/// If `b` was sliced via `into_slice`, this returns the full backing storage
+/// rather than just the active slice; callers reusing capacity should call `.clear()`.
+@inline
+pub fn Buffer.into_vec(move b: Buffer) -> Vec<u8> {
+    move b.data
+}
+
+/// Unwraps the underlying storage as `std.bytes.Bytes` with zero copies, preserving
+/// both the full backing length and backing capacity.
+/// If `b` was sliced via `into_slice`, this returns the full backing storage
+/// rather than just the active slice; callers reusing capacity should call `.clear()`.
+@inline
+pub fn Buffer.into_bytes(move b: Buffer) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.with_vec(|mut v| {
+        v = std.mem.replace(mut b.data, Vec.new<u8>())
+    })
+    out
 }
 
 /// True iff `b` has zero active bytes.

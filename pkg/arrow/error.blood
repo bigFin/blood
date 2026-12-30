@@ -32,6 +32,8 @@ pub enum Error {
     OutOfBounds
     /// Arrow data type, metadata version, or feature is not supported.
     UnsupportedType
+    /// Dictionary schema or message is unsupported by bounded stream framing.
+    UnsupportedDictionary
     /// IPC body compression codec or method is not supported.
     UnsupportedCompression
     /// LZ4_FRAME or ZSTD compression or decompression failed or produced a wrong size.

@@ -109,9 +109,8 @@ pub fn read_metadata_slice(file: [u8]) -> FileMetaData fails { Error } {
     if !has_parquet_magic(file, 0) {
         fail .InvalidMagic
     }
-    let footer_len: u64 = parse_footer_len(file[file_len - 8..file_len], file_len)?
-    let footer_start: u64 = file_len - 8 - footer_len
-    parse_file_metadata(file[footer_start..footer_start + footer_len])?
+    let footer = footer_range(file_len, file[file_len - 8..file_len])?
+    read_footer(file[0..4], file[footer.offset..footer.offset + footer.length], footer)?
 }
 
 /// Extract `(codec, num_values, start, len)` for column `col_idx` in row group `rg_idx`.
@@ -143,9 +142,16 @@ priv fn resolve_chunk_loc(
     (cm.codec, nvals, start, clen)
 }
 
+priv fn check_flat_query_column(meta: FileMetaData, index: u64) fails { Error } {
+    check_col_index(meta, index)?
+    if meta.leaves[index].schema_path.len() > 1 {
+        fail .UnsupportedSchema { msg: "byte-slice queries require flat columns" }
+    }
+}
+
 /// Sum an `INT32` or `INT64` column over an in-memory Parquet file slice.
 pub fn sum_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> SumResult fails { Error } {
-    check_col_index(meta, col_idx)?
+    check_flat_query_column(meta, col_idx)?
     let pt: PhysicalType = meta.leaves[col_idx].phys_type
     if pt != .Int32 && pt != .Int64 {
         fail .UnsupportedType { code: physical_type_code(pt) }
@@ -170,7 +176,7 @@ pub fn sum_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> SumResu
 
 /// Compute exact `count`/`nulls`/`min`/`max` for a column over a byte slice.
 pub fn stats_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> ColStatsResult fails { Error } {
-    check_col_index(meta, col_idx)?
+    check_flat_query_column(meta, col_idx)?
     let pt: PhysicalType = meta.leaves[col_idx].phys_type
     let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
     let sc = QueryScratch.new()
@@ -222,12 +228,12 @@ pub fn filter_sum_slice(
 ) -> FilterSumResult fails { Error } {
     for pi in 0..preds.len() {
         let ci: u64 = preds[pi].col_index
-        check_col_index(meta, ci)?
+        check_flat_query_column(meta, ci)?
         check_predicate_type(meta.leaves[ci].phys_type, preds[pi].value)?
     }
     for si in 0..sum_cols.len() {
         let ci: u64 = sum_cols[si]
-        check_col_index(meta, ci)?
+        check_flat_query_column(meta, ci)?
         let pt: PhysicalType = meta.leaves[ci].phys_type
         if pt != .Int32 && pt != .Int64 {
             fail .UnsupportedType { code: physical_type_code(pt) }

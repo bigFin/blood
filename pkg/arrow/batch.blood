@@ -92,6 +92,28 @@ pub fn RecordBatch.column(b: RecordBatch, idx: u64) -> view Array from { b } req
     b.columns[idx]
 }
 
+/// Unwraps the owned column vector from `b` with zero copies.
+@inline
+pub fn RecordBatch.into_columns(move b: RecordBatch) -> Vec<Array> {
+    move b.columns
+}
+
+/// Drains all allocated backing byte buffers from every column of `b` into `out`
+/// with zero copies, clearing each buffer to length 0 while preserving capacity.
+pub fn RecordBatch.drain_buffers(move b: RecordBatch, mut out: Vec<std.bytes.Bytes>) {
+    for col in move b.columns {
+        col.drain_buffers(mut out)
+    }
+}
+
+/// Drains the allocated backing bytes from every column with zero copies,
+/// preserving their initialized lengths and capacities.
+pub fn RecordBatch.drain_raw_buffers(move b: RecordBatch, mut out: Vec<std.bytes.Bytes>) {
+    for col in move b.columns {
+        col.drain_raw_buffers(mut out)
+    }
+}
+
 /// Look up a column by field name.
 pub fn RecordBatch.column_by_name(b: RecordBatch, name: str) -> Option<view Array> from { b } {
     match b.schema.index_of(name) {
