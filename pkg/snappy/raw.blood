@@ -20,8 +20,9 @@
 /// - One unified `@overflow(wrap)` SIMD decode loop (`decompress_fast`) covering both prefix and
 ///   steady-state offsets while at least `DECODE_SLACK` bytes remain in both input and output,
 ///   with short-literal plus copy fusion and `u8x16.swizzle` overlap expansion using compile-time
-///   shuffle tables for `1 <= offset < 16`. Extended literals, Copy-4 tokens, and short tails defer
-///   to `decompress_exact`, with a plain bulk-copy loop for large literals (`>= 128` bytes).
+///   shuffle tables for `1 <= offset < 16`. The fast loop has no helper calls or failures;
+///   the driver sends extended literals, Copy-4 tokens, invalid copies, and short tails to
+///   `decompress_exact`.
 namespace snappy
 
 priv const WINDOW_SIZE: u64 = 65_536
@@ -805,8 +806,9 @@ priv fn copy_match_exact(offset: u64, copy_len: u64, out_pos: u64, mut dst: [u8]
     }
 }
 
-/// Exact fallback decoder for extended literals, Copy-4 tokens, and tokens reached when either
-/// input or output has fewer than `DECODE_SLACK` bytes remaining.
+/// Validates and decodes tokens deferred by the fast loop. The driver uses `.OneToken` to
+/// get past an extended literal or Copy-4, or to report an invalid copy, before trying the
+/// fast loop again. `.ToEnd` handles the tail once either buffer has insufficient slack.
 @overflow(wrap)
 priv fn decompress_exact(
     src: [u8], target_len: u64, scope: DecodeScope,
@@ -872,14 +874,14 @@ priv fn decompress_exact(
     cursor = DecodeCursor { in_pos, out_pos }
 }
 
-/// Unified SIMD decode loop for both prefix (`out_pos < 65_536`) and steady-state
-/// (`out_pos >= 65_536`) output. Stops early on extended literal tags (low two bits zero and
-/// `tag >= 240`; high tags with non-zero low bits are copies such as 64-byte Copy-2) and Copy-4
-/// tokens so `decompress_exact` can execute them.
+/// Call-free SIMD decode loop for short literals and Copy-1/Copy-2. Stops at the
+/// next unconsumed token when slack runs out, or when a token needs exact decoding
+/// or error reporting.
+@inline(never)
 @overflow(wrap)
 priv fn decompress_fast(
     src: [u8], target_len: u64, mut cursor: DecodeCursor, mut dst: [u8],
-) fails { Error } {
+) {
     let src_len = src.len()
     let dst_len = dst.len()
     if src_len < DECODE_SLACK || dst_len < DECODE_SLACK || target_len < DECODE_SLACK
@@ -902,6 +904,9 @@ priv fn decompress_fast(
                 std.simd.u8x16.store(std.simd.u8x16.load(src, in_pos + 1), mut dst, out_pos)
                 in_pos += 1 + literal_len
                 out_pos += literal_len
+                // Re-establish output slack before fusing the next copy. Input still
+                // has room: a short literal plus Copy-2's 4-byte load needs at most 22 bytes.
+                if out_pos > out_limit { break }
                 tag = src[in_pos].to_u64()
                 if (tag & 3) == 0 { continue }
             } else if tag < 240 {
@@ -923,7 +928,7 @@ priv fn decompress_fast(
         if kind == 1 {
             let copy_len = ((tag >> 2) & 7) + 4
             let offset = ((tag & 0xe0) << 3) | src[in_pos + 1].to_u64()
-            if offset == 0 || offset > out_pos { fail Error.Corrupt }
+            if offset == 0 || offset > out_pos { break }
             let from = out_pos - offset
             if offset >= 16 {
                 std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, out_pos)
@@ -947,7 +952,7 @@ priv fn decompress_fast(
             // Use the proved `load_u32_le` intrinsic masked to 16 bits (`DECODE_SLACK` covers the
             // 4-byte read); `load_u16_le` is a library wrapper whose guard survives inlining here.
             let offset = std.bytes.load_u32_le(src, in_pos + 1).to_u64() & 0xffff
-            if offset == 0 || offset > out_pos { fail Error.Corrupt }
+            if offset == 0 || offset > out_pos { break }
             let from = out_pos - offset
             if offset >= 32 {
                 std.simd.u8x32.store(std.simd.u8x32.load(dst, from), mut dst, out_pos)
@@ -1011,7 +1016,7 @@ priv fn decompress_raw_body(
         let in_limit = src_len - DECODE_SLACK
         let out_limit = target_len - DECODE_SLACK
         while cursor.in_pos <= in_limit && cursor.out_pos <= out_limit {
-            decompress_fast(src, target_len, mut cursor, mut dst)?
+            decompress_fast(src, target_len, mut cursor, mut dst)
             if cursor.in_pos <= in_limit && cursor.out_pos <= out_limit {
                 decompress_exact(src, target_len, .OneToken, mut cursor, mut dst)?
             }
