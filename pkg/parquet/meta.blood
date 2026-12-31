@@ -399,8 +399,8 @@ priv fn parse_footer_len(tail8: [u8], file_len: u64) -> u64 fails { Error } {
     if !has_parquet_magic(tail8, 4) {
         fail .InvalidMagic
     }
-    let raw_len: u32 = std.bytes.load_u32_le(tail8, 0)
-    if raw_len == 0 {
+    let raw_len: i32 = std.bytes.load_i32_le(tail8, 0)
+    if raw_len <= 0 {
         fail .InvalidFooterLength
     }
     let flen: u64 = raw_len.to_u64()

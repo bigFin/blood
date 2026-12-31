@@ -43,12 +43,6 @@ priv fn buffer_from_vec(move data: Vec<u8>) -> Buffer {
     Buffer { data: move data, offset: 0u64, len: n }
 }
 
-/// Adopts a `Vec<u8>` directly with zero copies.
-@inline
-pub fn Buffer.from_vec(move data: Vec<u8>) -> Buffer {
-    buffer_from_vec(move data)
-}
-
 /// Adopts a `std.bytes.Bytes` directly with zero copies.
 @inline
 pub fn Buffer.from_bytes(move bytes: std.bytes.Bytes) -> Buffer {

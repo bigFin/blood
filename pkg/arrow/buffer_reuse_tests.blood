@@ -1,6 +1,6 @@
 namespace arrow
 
-test "Buffer.into_bytes, NullBuffer.into_bitmap, and RecordBatch.drain_buffers return cleared capacity-preserving storage" {
+test "Buffer.into_bytes, NullBuffer.into_bitmap, and RecordBatch.drain_raw_buffers return capacity-preserving storage" {
     let raw = std.bytes.Bytes.with_capacity(256)
     raw.push_u64_le(42)
     let buf = Buffer.from_bytes(move raw)
@@ -33,20 +33,20 @@ test "Buffer.into_bytes, NullBuffer.into_bitmap, and RecordBatch.drain_buffers r
     assert cols.len() == 3
 
     let drained: Vec<std.bytes.Bytes> = []
-    for c in move cols { c.drain_buffers(mut drained) }
+    for c in move cols { c.drain_raw_buffers(mut drained) }
     // Int64 (values + validity) + Utf8 (offsets + data) + Boolean (values) = 5 buffers.
     assert drained.len() == 5
     for d in drained {
-        assert d.len() == 0 && d.cap() > 0
+        assert d.len() > 0 && d.cap() >= d.len()
     }
 
-    // Also verify RecordBatch.drain_buffers on sliced batch clears buffers cleanly.
+    // Also verify RecordBatch.drain_raw_buffers on sliced batch preserves full backing storage.
     let s2 = Schema.new([Field.new("x", DataType.Int64, false)])
     let b2 = RecordBatch.new(move s2, [Array.from_i64s([10, 20, 30, 40])])?
     let sub = b2.into_slice(1, 2)?
     let out2: Vec<std.bytes.Bytes> = []
-    sub.drain_buffers(mut out2)
-    assert out2.len() == 1 && out2[0].len() == 0 && out2[0].cap() >= 32
+    sub.drain_raw_buffers(mut out2)
+    assert out2.len() == 1 && out2[0].len() == 32 && out2[0].cap() >= 32
 }
 
 priv fn sliced_reuse_batch() -> (RecordBatch, u64) fails { Error } {
@@ -68,11 +68,6 @@ test "raw drains preserve the full backing length and capacity of sliced arrays"
     assert out.len() == 1
     assert out[0].len() == 32 && out[0].cap() == cap
     for i in 0..4u64 { assert std.bytes.load_u64_le(out[0], i * 8) == (i + 1) * 10 }
-
-    let (batch, cap) = sliced_reuse_batch()?
-    out.clear()
-    batch.drain_buffers(mut out)
-    assert out.len() == 1 && out[0].len() == 0 && out[0].cap() == cap
 
     let b = PrimitiveBuilder.new<i64>()
     b.append(42)
@@ -141,16 +136,17 @@ test "draining nested and dictionary arrays accounts backing capacities and isol
     )?)
 
     let drained: Vec<std.bytes.Bytes> = []
-    struct_arr.drain_buffers(mut drained)
+    struct_arr.drain_raw_buffers(mut drained)
     // List offsets + List child values + Dict keys + Dict string offsets + Dict string data = 5 buffers.
     assert drained.len() == 5
     let saw_vals_cap = false
     let saw_offs_cap = false
     for i in 0..drained.len() {
-        assert drained[i].len() == 0
+        assert drained[i].len() > 0
         if drained[i].cap() == vals_cap { saw_vals_cap = true }
         if drained[i].cap() == offs_cap { saw_offs_cap = true }
         // Poison the recycled storage to verify complete isolation from compact_copy.
+        drained[i].clear()
         drained[i].resize(drained[i].cap(), 0xAAu8)
     }
     assert saw_vals_cap && saw_offs_cap

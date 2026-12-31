@@ -20,13 +20,13 @@ No capabilities required, no FFI (`caps: []`).
 ## Core API
 
 - **Buffers & Bitmaps:** `Buffer` (`Vec<u8>`-backed, O(1) `into_slice`, compact `slice`,
-  `cap`, zero-copy `from_vec`/`into_vec`/`from_bytes`/`into_bytes`), `BufferView`,
+  `cap`, zero-copy `into_vec`/`from_bytes`/`into_bytes`), `BufferView`,
   `NullBuffer` (zero-allocation when all-valid, bit-offset aware, SIMD `u8x32.popcount`,
   `NullBuffer.and`, `into_bitmap`), `NullView`, `BitmapBuilder`, `NullBuilder` (lazy allocation until first null),
   `count_set_bits`, `copy_bit_slice`
 - **Schema & Batches:** `DataType`, `TimeUnit`, `DictKeyType`, `Field`, `MetadataEntry`, `Schema`
   (`index_of`, `project`, `validate`), `RecordBatch` (`new`, `with_row_count`, `new_empty`,
-  `column`, `column_by_name`, `into_columns`, `drain_buffers`, `drain_raw_buffers`, `project`, zero-copy `into_slice` (O(columns) with column-vector
+  `column`, `column_by_name`, `into_columns`, `drain_raw_buffers`, `project`, zero-copy `into_slice` (O(columns) with column-vector
   allocation across top-level and nested structs, plus O(len) per partially null column
   including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
@@ -129,6 +129,6 @@ and LZ4 scratch) before allocating output buffers.
 
 `take_array` and `take_batch` gather rows in arbitrary repeated or reordered index order while
 preflighting all indices and `TakeLimits.max_output_bytes` before allocation. `Buffer.into_bytes`,
-`Buffer.into_vec`, `NullBuffer.into_bitmap`, `Array.drain_buffers`/`drain_raw_buffers`, and
-`RecordBatch.drain_buffers`/`drain_raw_buffers` move backing allocations out for caller-managed
-pooling while preserving full backing capacities.
+`Buffer.into_vec`, `NullBuffer.into_bitmap`, `Array.drain_raw_buffers`, and
+`RecordBatch.drain_raw_buffers` move backing allocations out for caller-managed
+pooling while preserving full backing lengths and capacities.

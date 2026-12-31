@@ -138,58 +138,31 @@ priv fn preflight_metadata_vec_fb(
     }
 }
 
-/// Zero-allocation FlatBuffer preflight for one `Field` and its nested children, matching
-/// `charge_field_contents(..., MetadataCopies { logical: 1, materialized: 0 }, MetadataCopies {}, depth)`.
+/// Zero-allocation FlatBuffer preflight for one flat `Field` (dictionaries and nested
+/// children are rejected earlier by `check_wire_flat_schema`), matching
+/// `charge_field_contents(..., MetadataCopies { logical: 1, materialized: 0 }, MetadataCopies {}, 0)`.
 priv fn preflight_field_fb(
     ft: FbTable,
-    depth: u64,
     mut nodes: u64,
     mut remaining: u64
 ) fails { Error } {
-    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
     if nodes == 0u64 { fail Error.InvalidFlatBuffer }
     nodes -= 1u64
     if ft.get_str_bytes(4u64)? is .Some(name) {
         charge_ipc_budget(mut remaining, name.len())?
     }
     preflight_metadata_vec_fb(ft, 16u64, mut nodes, mut remaining)?
-    let type_depth: u64 = depth
-    if ft.get_table(12u64)? is .Some(_) {
-        charge_ipc_budget(mut remaining, std.mem.size_of<DataType>())?
-        type_depth += 1u64
-        if type_depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
-    }
     let type_tag: u8 = ft.get_u8(8u64, 0u8)?
-    match type_tag {
-        FB_TYPE_TIMESTAMP => {
-            if ft.get_table(10u64)? is .Some(tt) {
-                if tt.get_str_bytes(6u64)? is .Some(tz) {
-                    charge_ipc_budget(mut remaining, tz.len())?
-                }
+    if type_tag == FB_TYPE_TIMESTAMP {
+        if ft.get_table(10u64)? is .Some(tt) {
+            if tt.get_str_bytes(6u64)? is .Some(tz) {
+                charge_ipc_budget(mut remaining, tz.len())?
             }
         }
-        FB_TYPE_LIST | FB_TYPE_LARGE_LIST | FB_TYPE_FIXED_SIZE_LIST => {
-            let .Some((cstart, ccount)) = ft.get_vec_header(14u64, 4u64)? else { fail Error.InvalidSchema }
-            if ccount != 1u64 { fail Error.InvalidSchema }
-            charge_ipc_budget(mut remaining, std.mem.size_of<Field>())?
-            let ct: FbTable = ft.vec_table_at(cstart, ccount, 0u64)?
-            preflight_field_fb(ct, type_depth + 1u64, mut nodes, mut remaining)?
-        }
-        FB_TYPE_STRUCT => {
-            if ft.get_vec_header(14u64, 4u64)? is .Some((cstart, ccount)) {
-                if ccount > nodes { fail Error.InvalidFlatBuffer }
-                for i in 0u64..ccount {
-                    charge_ipc_budget(mut remaining, std.mem.size_of<Field>())?
-                    let ct: FbTable = ft.vec_table_at(cstart, ccount, i)?
-                    preflight_field_fb(ct, type_depth + 1u64, mut nodes, mut remaining)?
-                }
-            }
-        }
-        _ => ()
     }
 }
 
-/// Zero-allocation FlatBuffer preflight of a `Schema` table's logical metadata cost
+/// Zero-allocation FlatBuffer preflight of a flat `Schema` table's logical metadata cost
 /// (`size_of<Schema>() + charge_schema_contents(..., .Collection)`) before materializing
 /// `Schema.fields` or decoding owned strings.
 priv fn preflight_schema_fb_metadata(st: FbTable, max_metadata_bytes: u64) fails { Error } {
@@ -202,7 +175,7 @@ priv fn preflight_schema_fb_metadata(st: FbTable, max_metadata_bytes: u64) fails
         for i in 0u64..fcount {
             charge_ipc_budget(mut remaining, std.mem.size_of<Field>())?
             let ft: FbTable = st.vec_table_at(fstart, fcount, i)?
-            preflight_field_fb(ft, 0u64, mut nodes, mut remaining)?
+            preflight_field_fb(ft, mut nodes, mut remaining)?
         }
     }
 }

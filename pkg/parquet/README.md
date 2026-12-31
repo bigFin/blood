@@ -98,13 +98,13 @@ Nested metadata parsing accepts standard Parquet 3-level annotated `LIST`/`MAP` 
 
 | Area | Supported | Missing |
 |---|---|---|
-| Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
-| Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
+| Direction | Read (`[u8]` slices and positioned range-read scanner `footer_range` / `read_footer` / `plan_row_group` / `RowGroupReader`); write via `Writer` and `ArrowWriter` | Direct host file I/O (`caps: []`; callers supply byte ranges via `std.sys.Fs` or object storage) |
+| Pages | Parquet V1 (`DataPage`) and V2 (`DataPageV2`), flat and nested (`STRUCT` and annotated `LIST` via positioned Arrow reader) | External `file_path` chunks, `MAP` materialization, bare unannotated `REPEATED` fields |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | Byte-slice reader: `REQUIRED` and `OPTIONAL`; positioned Arrow reader & `ArrowWriter`: `REQUIRED`, `OPTIONAL`, `STRUCT`, and annotated `LIST` groups (metadata parsing accepts `MAP` groups, but `ArrowWriter` does not emit them and positioned projection rejects `MAP` leaves) | Standalone bare unannotated `REPEATED` fields (intentionally rejected fail-closed), `MAP` read/write materialization |
-| Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
+| Physical types | Byte-slice reader: `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`); positioned Arrow reader: `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, and `DECIMAL` (`Decimal128` over `INT32`, `INT64`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY(1..=16)`) | `INT96`, non-decimal `FIXED_LEN_BYTE_ARRAY`, unsigned integer projection in positioned Arrow reader |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification on read, modular encryption |
-| Query API | Metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum` | General row or column-vector materialization API |
+| Query API | Byte-slice metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum`; positioned Arrow `RecordBatch` materialization (`RowGroupReader` / `RowGroupScratch`) | Byte-slice nested column-vector materialization |
