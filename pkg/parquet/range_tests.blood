@@ -1,0 +1,244 @@
+namespace parquet
+
+priv struct RecordingSource {
+    priv bytes: [u8],
+    priv reads: Vec<ByteRange>,
+}
+
+priv fn fetch_test_range(mut source: RecordingSource, range: ByteRange) -> [u8] from { source } {
+    source.reads.push(range)
+    source.bytes[range.offset..range.offset + range.length]
+}
+
+priv fn scan_test_plan(move plan: RowGroupPlan, limits: ScanLimits, mut source: RecordingSource) -> arrow.RecordBatch fails { Error } {
+    let r = RowGroupReader.new(move plan, limits)?
+    while r.next_range() is .Some(range) {
+        let bytes = fetch_test_range(mut source, range)
+        r.push_range(range, bytes)?
+    }
+    RowGroupReader.finish(move r)?
+}
+
+priv fn fixture_footer(file: [u8]) -> ByteRange fails { Error } {
+    footer_range(file.len(), file[file.len() - 8..])?
+}
+
+priv fn fixture_i64() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le((-5i64).to_u64())
+    body.push_u64_le(10)
+    body.push_u64_le(20)
+    build_minimal_parquet("x", 2, 0, 0, 0, 3, body, 24, false, 0, 0, false, [], 0, 0, true, -5, 20)
+}
+
+priv fn push_scan_int(mut b: std.bytes.Bytes, delta: u8, tag: u8, value: i64) {
+    b.push_byte((delta << 4) | tag)
+    push_uvarint(mut b, zigzag_i64(value))
+}
+
+priv fn fixture_projection() -> (std.bytes.Bytes, u64) fails { Error } {
+    // Reuse the data page of the one-column fixture, then write a 2 x 3 footer.
+    let one = fixture_i64()
+    let footer = fixture_footer(one)?
+    let chunk = one.view_of()[4..footer.offset]
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+    for i in 0..6u64 {
+        if i == 0 {
+            f.push_bytes(chunk[..chunk.len() - 24])
+            for _ in 0..3u64 { f.push_u64_le(1) }
+        } else {
+            f.push_bytes(chunk)
+        }
+    }
+    let off = f.len()
+    push_scan_int(mut f, 1, CT_I32, 1)
+    f.push_byte(0x19)
+    push_list_hdr(mut f, CT_STRUCT, 4)
+    f.push_byte(0x48)
+    push_tstr(mut f, "root")
+    push_scan_int(mut f, 1, CT_I32, 3)
+    f.push_byte(CT_STOP)
+    let names: Vec<str> = ["x", "y", "z"]
+    for name in names {
+        push_scan_int(mut f, 1, CT_I32, 2)
+        push_scan_int(mut f, 2, CT_I32, 0)
+        f.push_byte(0x18)
+        push_tstr(mut f, name)
+        f.push_byte(CT_STOP)
+    }
+    push_scan_int(mut f, 1, CT_I64, 6)
+    f.push_byte(0x19)
+    push_list_hdr(mut f, CT_STRUCT, 2)
+    for group in 0..2u64 {
+        f.push_byte(0x19)
+        push_list_hdr(mut f, CT_STRUCT, 3)
+        for i in 0..3u64 {
+            let start = 4 + (group * 3 + i) * chunk.len()
+            push_scan_int(mut f, 2, CT_I64, start.to_i64())
+            f.push_byte(0x1c)
+            push_scan_int(mut f, 1, CT_I32, 2)
+            f.push_bytes([0x19, 0x15, 0, 0x19, 0x18])
+            push_tstr(mut f, names[i])
+            push_scan_int(mut f, 1, CT_I32, 0)
+            push_scan_int(mut f, 1, CT_I64, 3)
+            push_scan_int(mut f, 1, CT_I64, chunk.len().to_i64())
+            push_scan_int(mut f, 1, CT_I64, chunk.len().to_i64())
+            push_scan_int(mut f, 2, CT_I64, start.to_i64())
+            if group == 0 && i == 0 {
+                f.push_bytes([0x3c, 0x58, 8]) // Statistics.max_value
+                f.push_u64_le(1)
+                f.push_bytes([0x18, 8]) // Statistics.min_value
+                f.push_u64_le(1)
+                f.push_byte(CT_STOP)
+            }
+            f.push_bytes([CT_STOP, CT_STOP])
+        }
+        push_scan_int(mut f, 1, CT_I64, 3 * chunk.len().to_i64())
+        push_scan_int(mut f, 1, CT_I64, 3)
+        f.push_byte(CT_STOP)
+    }
+    f.push_byte(0x39) // FileMetaData.column_orders
+    push_list_hdr(mut f, CT_STRUCT, 3)
+    for _ in 0..3u64 { f.push_bytes([0x1c, CT_STOP, CT_STOP]) }
+    f.push_byte(CT_STOP)
+    f.push_u32_le((f.len() - off).to_u32())
+    f.push_str("PAR1")
+    (move f, chunk.len())
+}
+
+test "positioned projection never fetches pruned groups or unprojected chunks" {
+    let (file, chunk) = fixture_projection()?
+    let source = RecordingSource { bytes: file.view_of(), reads: [] }
+    let trailer = ByteRange { offset: file.len() - 8, length: 8 }
+    let footer = footer_range(file.len(), fetch_test_range(mut source, trailer))?
+    let header = fetch_test_range(mut source, ByteRange { offset: 0, length: 4 }).to_vec()
+    let meta = read_footer(header, fetch_test_range(mut source, footer), footer)?
+    assert meta == read_metadata_slice(file)?
+    let preds: Vec<Predicate> = [Predicate { col_index: 0, op: .Eq, value: .Int { v: 10 } }]
+    let kept: u64 = 0
+    for group in 0..meta.row_groups.len() {
+        if !row_group_can_match(meta, group, preds)? { continue }
+        assert group == 1
+        kept += 1
+        let plan = plan_row_group(meta, footer, group, [2, 0])?
+        let batch = scan_test_plan(move plan, ScanLimits {}, mut source)?
+        assert batch.num_rows() == 3
+        assert batch.num_columns() == 2
+        assert batch.schema().fields[0].name == "z"
+        assert batch.schema().fields[1].name == "x"
+    }
+    assert kept == 1
+    assert source.reads.len() > 4
+    assert source.reads[3].offset == 4 + 5 * chunk
+    for i in 3..source.reads.len() {
+        let range = source.reads[i]
+        let end = range.offset + range.length
+        assert end <= footer.offset
+        assert (range.offset >= 4 + 3 * chunk && end <= 4 + 4 * chunk) || range.offset >= 4 + 5 * chunk
+    }
+}
+
+test "positioned zero-column projection keeps rows without fetching data" {
+    let file = fixture_i64()
+    let plan = plan_row_group(read_metadata_slice(file)?, fixture_footer(file)?, 0, [])?
+    let reader = RowGroupReader.new(move plan, ScanLimits { max_output_bytes: 0, max_pages: 0 })?
+    assert reader.next_range().is_none()
+    let batch = RowGroupReader.finish(move reader)?
+    assert batch.num_rows() == 3
+    assert batch.num_columns() == 0
+}
+
+test "positioned footer rejects incorrect framing and lengths" {
+    assert (try footer_range(18, [1, 0, 0, 0, 80, 65, 82])) is .Err(Error.Truncated)
+    assert (try footer_range(18, [1, 0, 0, 0, 80, 65, 82, 50])) is .Err(Error.InvalidMagic)
+    assert (try footer_range(18, [7, 0, 0, 0, 80, 65, 82, 49])) is .Err(Error.InvalidFooterLength)
+    let file = fixture_i64()
+    let footer = fixture_footer(file)?
+    let bytes = file.view_of()[footer.offset..footer.offset + footer.length]
+    assert (try read_footer("PAR2", bytes, footer)) is .Err(Error.InvalidMagic)
+    assert (try read_footer("PAR1", bytes[..bytes.len() - 1], footer)) is .Err(Error.Truncated)
+    assert (try read_footer("PAR1", bytes, ByteRange { offset: std.u64.MAX, length: 1 })) is .Err(Error.InvalidFooterLength)
+}
+
+test "positioned planning rejects footer crossings external chunks and overlaps" {
+    let (file, chunk) = fixture_projection()?
+    let footer = fixture_footer(file)?
+    let meta = read_metadata_slice(file)?
+    assert (try plan_row_group(meta, footer, 1, [0, 0])).is_err()
+    assert (try plan_row_group(meta, ByteRange { offset: footer.offset - 1, length: footer.length }, 1, [0])) is .Err(Error.Truncated)
+    meta.row_groups[1].columns[1].file_path = .Some("external.parquet")
+    assert (try plan_row_group(meta, footer, 1, [0])) is .Err(Error.UnsupportedSchema { .. })
+    meta.row_groups[1].columns[1].file_path = .None
+    let .Some(cm) = meta.row_groups[1].columns[1].meta_data else { assert false; return }
+    let shifted = cm.clone()
+    shifted.data_page_offset -= 1
+    meta.row_groups[1].columns[1].meta_data = .Some(move shifted)
+    assert (try plan_row_group(meta, footer, 1, [0])) is .Err(Error.InvalidPage)
+    let .Some(other) = meta.row_groups[0].columns[2].meta_data else { assert false; return }
+    let shifted = other.clone()
+    shifted.data_page_offset += chunk.to_i64()
+    meta.row_groups[0].columns[2].meta_data = .Some(move shifted)
+    assert (try plan_row_group(meta, footer, 0, [0])) is .Err(Error.InvalidPage)
+}
+
+test "positioned push can retry a mismatched or short response" {
+    let file = fixture_i64()
+    let footer = fixture_footer(file)?
+    let plan = plan_row_group(read_metadata_slice(file)?, footer, 0, [0])?
+    let r = RowGroupReader.new(move plan, ScanLimits {})?
+    let .Some(range) = r.next_range() else { assert false; return }
+    assert (try r.push_range(ByteRange { offset: 0, length: range.length }, [])) is .Err(Error.InvalidQuery { .. })
+    assert (try r.push_range(range, [])) is .Err(Error.Truncated)
+    assert r.next_range() == .Some(range)
+    while r.next_range() is .Some(req) {
+        r.push_range(req, file.view_of()[req.offset..req.offset + req.length])?
+    }
+    let batch = RowGroupReader.finish(move r)?
+    let .Primitive(a) = batch.column(0) else { assert false; return }
+    assert a.i64_at(0) == -5
+    assert a.i64_at(2) == 20
+}
+
+test "positioned scanner bounds header prefixes and never requests an invalid body" {
+    let file = fixture_i64()
+    let footer = fixture_footer(file)?
+    let meta = read_metadata_slice(file)?
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    let reader = RowGroupReader.new(move plan, ScanLimits { max_header_bytes: 8 })?
+    let .Some(prefix) = reader.next_range() else { assert false; return }
+    assert prefix.length == 8
+    assert (try reader.push_range(prefix, file.view_of()[4..12])) is .Err(Error.SizeLimit)
+    assert reader.next_range().is_none()
+    assert (try RowGroupReader.finish(move reader)) is .Err(Error.InvalidPage)
+
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    let reader = RowGroupReader.new(move plan, ScanLimits {})?
+    let .Some(initial) = reader.next_range() else { assert false; return }
+    reader.push_range(initial, file.view_of()[initial.offset..initial.offset + initial.length])?
+    let .Some(prefix) = reader.next_range() else { assert false; return }
+    assert prefix.offset == initial.offset
+    assert prefix.length > initial.length
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(file.view_of()[prefix.offset..prefix.offset + prefix.length])
+    let size = bytes.slice_mut(5, 6)
+    size[0] = 126 // 63 compressed bytes, beyond the chunk.
+    assert (try reader.push_range(prefix, bytes)) is .Err(Error.Truncated)
+    assert reader.next_range().is_none()
+}
+
+test "positioned limits preflight rows and fixed output and cap page bytes before body fetch" {
+    let file = fixture_i64()
+    let footer = fixture_footer(file)?
+    let meta = read_metadata_slice(file)?
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    assert (try RowGroupReader.new(move plan, ScanLimits { max_rows: 2 })) is .Err(Error.SizeLimit)
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    assert (try RowGroupReader.new(move plan, ScanLimits { max_output_bytes: 23 })) is .Err(Error.SizeLimit)
+    let plan = plan_row_group(meta, footer, 0, [0])?
+    let source = RecordingSource { bytes: file.view_of(), reads: [] }
+    assert (try scan_test_plan(move plan, ScanLimits { max_page_bytes: 23 }, mut source)) is .Err(Error.SizeLimit)
+    assert source.reads.len() == 2
+    assert source.reads[0].offset == 4
+    assert source.reads[1].offset == 4
+}

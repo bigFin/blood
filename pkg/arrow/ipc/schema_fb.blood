@@ -73,6 +73,7 @@ priv const MIN_SCHEMA_NODES: u64 = 64u64
 priv const MAX_SCHEMA_PREALLOC: u64 = 4_096u64
 priv const SCHEMA_STR_BUDGET_FACTOR: u64 = 4u64
 
+@derive(Copy)
 priv struct SchemaBudget {
     nodes: u64
     str_bytes: u64
@@ -113,6 +114,70 @@ priv fn decode_metadata_vec(t: FbTable, voff: u64, mut budget: SchemaBudget) -> 
         out.push(MetadataEntry { key: move key, value: move value })
     }
     out
+}
+
+/// Zero-allocation FlatBuffer preflight for a `custom_metadata` vector's logical metadata cost.
+priv fn preflight_metadata_vec_fb(
+    t: FbTable,
+    voff: u64,
+    mut nodes: u64,
+    mut remaining: u64
+) fails { Error } {
+    let .Some((start, count)) = t.get_vec_header(voff, 4u64)? else { return }
+    if count > nodes { fail Error.InvalidFlatBuffer }
+    nodes -= count
+    for i in 0u64..count {
+        let kv: FbTable = t.vec_table_at(start, count, i)?
+        charge_ipc_budget(mut remaining, std.mem.size_of<MetadataEntry>())?
+        if kv.get_str_bytes(4u64)? is .Some(key) {
+            charge_ipc_budget(mut remaining, key.len())?
+        }
+        if kv.get_str_bytes(6u64)? is .Some(val) {
+            charge_ipc_budget(mut remaining, val.len())?
+        }
+    }
+}
+
+/// Zero-allocation FlatBuffer preflight for one flat `Field` (dictionaries and nested
+/// children are rejected earlier by `check_wire_flat_schema`), matching
+/// `charge_field_contents(..., MetadataCopies { logical: 1, materialized: 0 }, MetadataCopies {}, 0)`.
+priv fn preflight_field_fb(
+    ft: FbTable,
+    mut nodes: u64,
+    mut remaining: u64
+) fails { Error } {
+    if nodes == 0u64 { fail Error.InvalidFlatBuffer }
+    nodes -= 1u64
+    if ft.get_str_bytes(4u64)? is .Some(name) {
+        charge_ipc_budget(mut remaining, name.len())?
+    }
+    preflight_metadata_vec_fb(ft, 16u64, mut nodes, mut remaining)?
+    let type_tag: u8 = ft.get_u8(8u64, 0u8)?
+    if type_tag == FB_TYPE_TIMESTAMP {
+        if ft.get_table(10u64)? is .Some(tt) {
+            if tt.get_str_bytes(6u64)? is .Some(tz) {
+                charge_ipc_budget(mut remaining, tz.len())?
+            }
+        }
+    }
+}
+
+/// Zero-allocation FlatBuffer preflight of a flat `Schema` table's logical metadata cost
+/// (`size_of<Schema>() + charge_schema_contents(..., .Collection)`) before materializing
+/// `Schema.fields` or decoding owned strings.
+priv fn preflight_schema_fb_metadata(st: FbTable, max_metadata_bytes: u64) fails { Error } {
+    let remaining: u64 = max_metadata_bytes
+    let nodes: u64 = initial_schema_budget(st.buf.len(), max_metadata_bytes).nodes
+    charge_ipc_budget(mut remaining, std.mem.size_of<Schema>())?
+    preflight_metadata_vec_fb(st, 8u64, mut nodes, mut remaining)?
+    if st.get_vec_header(6u64, 4u64)? is .Some((fstart, fcount)) {
+        if fcount > nodes { fail Error.InvalidFlatBuffer }
+        for i in 0u64..fcount {
+            charge_ipc_budget(mut remaining, std.mem.size_of<Field>())?
+            let ft: FbTable = st.vec_table_at(fstart, fcount, i)?
+            preflight_field_fb(ft, mut nodes, mut remaining)?
+        }
+    }
 }
 
 priv fn decode_field_fb(ft: FbTable, depth: u64, mut budget: SchemaBudget) -> Field fails { Error } {

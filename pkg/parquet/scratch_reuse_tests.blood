@@ -1,0 +1,320 @@
+namespace parquet
+
+priv fn decode_rg_fresh(file: [u8], meta: FileMetaData, footer: ByteRange, rg: u64, cols: [u64], limits: ScanLimits) -> arrow.RecordBatch fails { Error } {
+    let plan = plan_row_group(meta, footer, rg, cols)?
+    let reader = RowGroupReader.new(move plan, limits)?
+    while reader.next_range() is .Some(req) {
+        reader.push_range(req, file[req.offset..req.offset + req.length])?
+    }
+    reader.finish()?
+}
+
+priv fn decode_rg_reused(file: [u8], meta: FileMetaData, footer: ByteRange, rg: u64, cols: [u64], limits: ScanLimits, move scratch: RowGroupScratch) -> (arrow.RecordBatch, RowGroupScratch) fails { Error } {
+    let plan = plan_row_group(meta, footer, rg, cols)?
+    let reader = RowGroupReader.new_with_scratch(move plan, limits, move scratch)?
+    while reader.next_range() is .Some(req) {
+        reader.push_range(req, file[req.offset..req.offset + req.length])?
+    }
+    reader.finish_with_scratch()?
+}
+
+test "RowGroupScratch reuses scratch and column buffers across row groups with exact parity, zeroed bitmaps, and bounded retention" {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("id", arrow.DataType.Int64, true),
+        arrow.Field.new("val", arrow.DataType.Float64, false),
+        arrow.Field.new("flag", arrow.DataType.Boolean, true),
+        arrow.Field.new("tag", arrow.DataType.Utf8, true),
+    ])
+    let bytes = std.bytes.Bytes.new()
+    let writer = ArrowWriter.new(schema.clone(), ArrowWriter.Options { codec: .Snappy }, mut bytes)?
+
+    // Write 4 distinct row groups alternating all-valid, heavy-null, all-true, all-false
+    // so recycled validity and boolean buffers must be cleanly zeroed on every reuse.
+    for rg in 0u64..4u64 {
+        let bi = arrow.PrimitiveBuilder.new<i64>()
+        let bf = arrow.PrimitiveBuilder.new<f64>()
+        let bb = arrow.BooleanBuilder.new()
+        let bs = arrow.StringBuilder.new()
+        for r in 0u64..256u64 {
+            let n = (rg * 1000 + r).to_i64()
+            if rg % 2 == 1 && r % 3 == 0 { bi.append_null() } else { bi.append(n) }
+            bf.append(n.to_f64() * 0.25)
+            if rg == 0 { bb.append(true) }
+            else if rg == 1 { bb.append(false) }
+            else if r % 5 == 0 { bb.append_null() }
+            else { bb.append(r % 2 == 0) }
+            if rg == 2 && r % 4 == 0 { bs.append_null() }
+            else { bs.append("rg-${rg}-row-${r}")? }
+        }
+        let batch = arrow.RecordBatch.new(schema.clone(), [bi.finish(), bf.finish(), bb.finish(), bs.finish()])?
+        writer.write_row_group(batch, mut bytes)?
+    }
+    ArrowWriter.finish(move writer, mut bytes)?
+
+    let slice = bytes.view_of()
+    let footer = footer_range(slice.len(), slice[slice.len() - 8..])?
+    let meta = read_footer(slice[0..4], slice[footer.offset..footer.offset + footer.length], footer)?
+    let cols: Vec<u64> = [0, 1, 2, 3]
+    let limits = ScanLimits {}
+
+    let scratch = RowGroupScratch.new(262_144)
+    assert scratch.retained_bytes() == 0
+    assert scratch.max_retained_bytes() == 262_144
+
+    for rg in 0u64..4u64 {
+        let want = decode_rg_fresh(slice, meta, footer, rg, cols.view_of(), limits)?
+        let (got, next_scratch) = decode_rg_reused(slice, meta, footer, rg, cols.view_of(), limits, move scratch)?
+        scratch = move next_scratch
+        assert got.num_rows() == want.num_rows() && got.num_columns() == want.num_columns()
+        for c in 0u64..4u64 {
+            let w = want.column(c)
+            let g = got.column(c)
+            assert w.null_count() == g.null_count()
+            match (w, g) {
+                (.Primitive(wp), .Primitive(gp)) => {
+                    assert wp.raw_values().eq(gp.raw_values())
+                    for r in 0u64..want.num_rows() { assert wp.is_valid(r) == gp.is_valid(r) }
+                },
+                (.Boolean(wb), .Boolean(gb)) => {
+                    for r in 0u64..want.num_rows() { assert wb.get(r) == gb.get(r) }
+                },
+                (.Binary(ws), .Binary(gs)) => {
+                    for r in 0u64..want.num_rows() { assert ws.get_str(r)? == gs.get_str(r)? }
+                },
+                _ => assert false,
+            }
+        }
+        scratch.recycle_batch(move got)
+        assert scratch.retained_bytes() > 0
+        // Pooled column buffers + bookkeeping + decompression scratch stay tightly bounded.
+        assert scratch.retained_bytes() <= 262_144 + 65_536
+    }
+
+    // Oversized buffer exceeding max_retained_bytes must be dropped, not retained.
+    let before = scratch.retained_bytes()
+    scratch.recycle_buffer(std.bytes.Bytes.with_capacity(512_000))
+    assert scratch.retained_bytes() == before
+
+    // Recovery after a failed push_range via into_scratch still leaves a clean reusable workspace,
+    // and the next decode produces exact values and validity across all columns.
+    let plan0 = plan_row_group(meta, footer, 0, cols.view_of())?
+    let bad_reader = RowGroupReader.new_with_scratch(move plan0, limits, move scratch)?
+    let .Some(req0) = bad_reader.next_range() else { assert false; return }
+    let bogus = std.bytes.Bytes.zeroed(req0.length)
+    let bad_res = try bad_reader.push_range(req0, bogus.view_of())
+    assert bad_res is .Err(_)
+    let recovered = bad_reader.into_scratch()
+    let (after_err, final_scratch) = decode_rg_reused(slice, meta, footer, 0, cols.view_of(), limits, move recovered)?
+    let want0 = decode_rg_fresh(slice, meta, footer, 0, cols.view_of(), limits)?
+    assert after_err.num_rows() == want0.num_rows() && after_err.num_columns() == want0.num_columns()
+    for c in 0u64..4u64 {
+        let w = want0.column(c)
+        let g = after_err.column(c)
+        assert w.null_count() == g.null_count()
+        match (w, g) {
+            (.Primitive(wp), .Primitive(gp)) => {
+                assert wp.raw_values().eq(gp.raw_values())
+                for r in 0u64..want0.num_rows() { assert wp.is_valid(r) == gp.is_valid(r) }
+            },
+            (.Boolean(wb), .Boolean(gb)) => {
+                for r in 0u64..want0.num_rows() { assert wb.get(r) == gb.get(r) }
+            },
+            (.Binary(ws), .Binary(gs)) => {
+                for r in 0u64..want0.num_rows() { assert ws.get_str(r)? == gs.get_str(r)? }
+            },
+            _ => assert false,
+        }
+    }
+    final_scratch.clear()
+    assert final_scratch.retained_bytes() == 0
+
+    // Zero ceiling disables ALL cross-row-group retention (column pool AND decompression scratch).
+    let zero_sc = RowGroupScratch.new(0)
+    let (zbatch, zero_after) = decode_rg_reused(slice, meta, footer, 0, cols.view_of(), limits, move zero_sc)?
+    assert zero_after.retained_bytes() == 0
+    zero_after.recycle_batch(move zbatch)
+    assert zero_after.retained_bytes() == 0
+}
+
+test "RowGroupScratch resets Zstd codec state and enforces zero retention when max_retained_bytes is zero" {
+    // Build a genuine Zstd-compressed INT64 page with enough varied payload to exercise
+    // Zstd literal and sequence tables, then verify finish_with_scratch and into_scratch
+    // reset Zstd internal state and respect retained_bytes() accounting.
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..512u64 {
+        let v: i64 = (i * 1_000_003 % 997).to_i64() - 500
+        raw.push_u64_le(v.to_u64())
+    }
+    let zcomp = std.compress.zstd.compress(raw.view_of())
+    let file = build_minimal_parquet("v", 2, 0, codec_code(.Zstd), 0, 512,
+        zcomp.view_of(), raw.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let footer = footer_range(file.len(), file.view_of()[file.len() - 8..])?
+    let meta = read_footer(file.view_of()[0..4], file.view_of()[footer.offset..footer.offset + footer.length], footer)?
+    let cols: Vec<u64> = [0]
+    let limits = ScanLimits {}
+
+    // Non-zero ceiling: Zstd single-page decode hands page_buf directly to the
+    // returned Array (zero-copy, so retained_bytes == 0 before recycle) and
+    // returns it cleanly to the scratch pool on recycle_batch.
+    let sc = RowGroupScratch.new(65_536)
+    let want = decode_rg_fresh(file.view_of(), meta, footer, 0, cols.view_of(), limits)?
+    let (got, sc2) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move sc)?
+    assert got.num_rows() == 512 && want.num_rows() == 512
+    match (want.column(0), got.column(0)) {
+        (.Primitive(wp), .Primitive(gp)) => assert wp.raw_values().eq(gp.raw_values()),
+        _ => assert false,
+    }
+    assert sc2.retained_bytes() == 0
+    sc2.recycle_batch(move got)
+    assert sc2.retained_bytes() >= 4096 && sc2.retained_bytes() <= 65_536
+    let (got2, sc3) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move sc2)?
+    match (want.column(0), got2.column(0)) {
+        (.Primitive(wp), .Primitive(gp)) => assert wp.raw_values().eq(gp.raw_values()),
+        _ => assert false,
+    }
+    sc3.recycle_batch(move got2)
+    assert sc3.retained_bytes() >= 4096 && sc3.retained_bytes() <= 65_536
+    sc3.clear()
+    assert sc3.retained_bytes() == 0
+
+    // Zero ceiling: decoding Zstd leaves retained_bytes == 0 even after recycle.
+    let zero = RowGroupScratch.new(0)
+    let (got_z, zero_after) = decode_rg_reused(file.view_of(), meta, footer, 0, cols.view_of(), limits, move zero)?
+    assert got_z.num_rows() == 512
+    assert zero_after.retained_bytes() == 0
+    zero_after.recycle_batch(move got_z)
+    assert zero_after.retained_bytes() == 0
+}
+
+test "zero-copy single-page Snappy PLAIN decode preserves exact values across nullable def-level offsets and reuses buffers" {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("k", arrow.DataType.Int64, true),
+        arrow.Field.new("x", arrow.DataType.Float64, true),
+        arrow.Field.new("d", arrow.DataType.Date32, false),
+    ])
+    let bytes = std.bytes.Bytes.new()
+    let writer = ArrowWriter.new(schema.clone(), ArrowWriter.Options { codec: .Snappy }, mut bytes)?
+    for rg in 0u64..3u64 {
+        let bk = arrow.PrimitiveBuilder.new<i64>()
+        let bx = arrow.PrimitiveBuilder.new<f64>()
+        let bd = std.bytes.Bytes.with_capacity(1024 * 4)
+        for r in 0u64..1024u64 {
+            let n = (rg * 10_000 + r).to_i64()
+            bk.append(n)
+            bx.append(n.to_f64() * 0.125 - 10.0)
+            bd.push_u32_le((n % 1000).to_i32().to_u32())
+        }
+        let d_arr = arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+            arrow.DataType.Date32, arrow.Buffer.from_bytes(move bd), arrow.NullBuffer.none(1024), 0, 1024)?)
+        let batch = arrow.RecordBatch.new(schema.clone(), [bk.finish(), bx.finish(), move d_arr])?
+        writer.write_row_group(batch, mut bytes)?
+    }
+    ArrowWriter.finish(move writer, mut bytes)?
+
+    let slice = bytes.view_of()
+    let footer = footer_range(slice.len(), slice[slice.len() - 8..])?
+    let meta = read_footer(slice[0..4], slice[footer.offset..footer.offset + footer.length], footer)?
+    let cols: Vec<u64> = [0, 1, 2]
+    let limits = ScanLimits {}
+
+    let scratch = RowGroupScratch.new(262_144)
+    let steady_bytes: u64 = 0
+    for rg in 0u64..3u64 {
+        let want = decode_rg_fresh(slice, meta, footer, rg, cols.view_of(), limits)?
+        let (got, next) = decode_rg_reused(slice, meta, footer, rg, cols.view_of(), limits, move scratch)?
+        scratch = move next
+        // All 3 columns used zero-copy handoff so no idle 4K/8K page_buf sits in scratch
+        // (only tiny def_bits + free-list metadata remain).
+        assert scratch.retained_bytes() <= 512
+        for c in 0u64..3u64 {
+            match (want.column(c), got.column(c)) {
+                (.Primitive(wp), .Primitive(gp)) => {
+                    assert wp.len() == 1024 && gp.len() == 1024
+                    assert wp.null_count() == 0 && gp.null_count() == 0
+                    assert wp.raw_values().eq(gp.raw_values())
+                },
+                _ => assert false,
+            }
+        }
+        scratch.recycle_batch(move got)
+        if rg == 0 {
+            steady_bytes = scratch.retained_bytes()
+            assert steady_bytes >= 1024 * (8 + 8 + 4)
+        } else {
+            // Steady-state buffer count and capacity do not grow across row groups.
+            assert scratch.retained_bytes() == steady_bytes
+        }
+    }
+}
+
+test "zero-copy single-page PLAIN decode owns decompressed storage isolated from input I/O and recycled pages" {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("k", .Int64, false),
+        arrow.Field.new("v", .Float64, true),
+    ])
+    for codec in [ArrowWriter.Codec.Snappy, ArrowWriter.Codec.Zstd] {
+        let bytes = std.bytes.Bytes.new()
+        let writer = ArrowWriter.new(schema.clone(), ArrowWriter.Options { codec }, mut bytes)?
+        for rg in 0u64..2u64 {
+            let bk = arrow.PrimitiveBuilder.new<i64>()
+            let bv = arrow.PrimitiveBuilder.new<f64>()
+            for i in 0u64..512u64 {
+                bk.append((rg * 10_000 + i).to_i64())
+                bv.append((rg * 1000 + i).to_f64() * 0.5)
+            }
+            let batch = arrow.RecordBatch.new(schema.clone(), [bk.finish(), bv.finish()])?
+            writer.write_row_group(batch, mut bytes)?
+        }
+        ArrowWriter.finish(move writer, mut bytes)?
+
+        let file = bytes.view_of()
+        let footer = footer_range(file.len(), file[file.len() - 8..])?
+        let meta = read_footer(file[0..4], file[footer.offset..footer.offset + footer.length], footer)?
+        let scratch = RowGroupScratch.new(262_144)
+
+        // Decode RG 0 from a mutable staging copy of the I/O chunk, then immediately poison
+        // the staging I/O buffer after every push_range. Zero-copy handoff must NEVER alias
+        // the input I/O buffer.
+        let plan0 = plan_row_group(meta, footer, 0, [0, 1])?
+        let reader0 = RowGroupReader.new_with_scratch(move plan0, ScanLimits {}, move scratch)?
+        let io_buf: Vec<u8> = []
+        while reader0.next_range() is .Some(range) {
+            io_buf.clear()
+            io_buf.push_bytes(file[range.offset..range.offset + range.length])
+            reader0.push_range(range, io_buf.view_of())?
+            // Overwrite the input I/O slice with 0xCC to prove the reader never aliased it.
+            let poison = io_buf.slice_mut(0, io_buf.len())
+            for j in 0..poison.len() { poison[j] = 0xCCu8 }
+        }
+        let (batch0, scratch_after0) = reader0.finish_with_scratch()?
+        scratch = move scratch_after0
+
+        // Take an independent compact slice of batch0 before recycling batch0 into scratch.
+        let saved0 = batch0.slice(0, 512)?
+        let .Primitive(k0) = batch0.column(0) else { assert false; return }
+        let .Primitive(v0) = batch0.column(1) else { assert false; return }
+        for i in 0u64..512u64 {
+            assert k0.i64_at(i) == i.to_i64()
+            assert v0.f64_at(i) == i.to_f64() * 0.5
+        }
+
+        // Recycle batch0 into scratch and verify retained backing capacity is accounted.
+        scratch.recycle_batch(move batch0)
+        let retained = scratch.retained_bytes()
+        assert retained >= 512 * (8 + 8)
+
+        // Decode RG 1 reusing the recycled buffers from batch0.
+        let (batch1, scratch_after1) = decode_rg_reused(file, meta, footer, 1, [0, 1], ScanLimits {}, move scratch)?
+        scratch = move scratch_after1
+        let .Primitive(k1) = batch1.column(0) else { assert false; return }
+        let .Primitive(sk0) = saved0.column(0) else { assert false; return }
+        let .Primitive(sv0) = saved0.column(1) else { assert false; return }
+        for i in 0u64..512u64 {
+            assert k1.i64_at(i) == (10_000 + i).to_i64()
+            assert sk0.i64_at(i) == i.to_i64()
+            assert sv0.f64_at(i) == i.to_f64() * 0.5
+        }
+        scratch.recycle_batch(move batch1)
+        assert scratch.retained_bytes() <= 262_144
+    }
+}

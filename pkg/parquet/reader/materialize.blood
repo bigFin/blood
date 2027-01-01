@@ -1,0 +1,590 @@
+/// Decode Parquet pages directly into owned flat Arrow buffers.
+namespace parquet
+
+priv struct ColumnOutput {
+    priv rows: u64 = 0,
+    priv total_rows: u64 = 0,
+    priv nulls: u64 = 0,
+    priv saw_data: bool = false,
+    priv dictionary_count: Option<u64> = .None,
+    priv single_byte_dictionary: bool = false,
+    priv values_sliced: bool = false,
+    priv values_offset: u64 = 0,
+    priv values_len: u64 = 0,
+    priv validity: std.bytes.Bytes,
+    priv values: std.bytes.Bytes,
+    priv offsets: std.bytes.Bytes,
+}
+
+priv fn charge_scan(mut left: u64, bytes: u64) fails { Error } {
+    if bytes > left { fail .SizeLimit }
+    left -= bytes
+}
+
+priv fn scan_bitmap_bytes(rows: u64) -> u64 { (rows + 7) / 8 }
+
+priv fn scan_value_width(field: arrow.Field) -> u64 {
+    match field.data_type {
+        .Int32 | .Float32 | .Date32 => 4,
+        .Int64 | .Float64 | .Timestamp { .. } => 8,
+        _ => 0,
+    }
+}
+
+priv fn fixed_output_bytes(field: arrow.Field, rows: u64) -> u64 {
+    let bits = scan_bitmap_bytes(rows)
+    let validity = if field.nullable { bits } else { 0 }
+    let width = scan_value_width(field)
+    if width != 0 { return validity + rows * width }
+    validity + (match field.data_type {
+        .Boolean => bits,
+        _ => (rows + 1) * 4,
+    })
+}
+
+priv fn empty_column() -> ColumnOutput {
+    ColumnOutput { validity: std.bytes.Bytes.new(), values: std.bytes.Bytes.new(), offsets: std.bytes.Bytes.new() }
+}
+
+priv const MAX_POOLED_BUFFERS: u64 = 64
+
+priv struct PooledBuf {
+    priv bytes: std.bytes.Bytes,
+    priv alloc_bytes: u64,
+}
+
+priv struct BufferPool {
+    priv free: Vec<PooledBuf> = [],
+    priv max_bytes: u64 = 0,
+    priv retained_bytes: u64 = 0,
+}
+
+priv fn pool_recycle(mut pool: BufferPool, move buf: std.bytes.Bytes) {
+    let alloc_bytes = buf.cap()
+    if alloc_bytes == 0 || pool.free.len() >= MAX_POOLED_BUFFERS ||
+        alloc_bytes > pool.max_bytes - pool.retained_bytes {
+        return
+    }
+    pool.retained_bytes += alloc_bytes
+    pool.free.push(PooledBuf { bytes: move buf, alloc_bytes })
+}
+
+priv fn pool_recycle_page(mut pool: BufferPool, move page: Vec<u8>) {
+    if page.is_empty() { return }
+    // Bytes retains both the initialized length and the vector's full capacity.
+    pool_recycle(mut pool, std.bytes.Bytes.from_vec(move page))
+}
+
+@derive(Copy)
+priv enum BufferFit {
+    Capacity,
+    PreferInitialized,
+    InitializedOnly,
+}
+
+// Rank by smallest eligible capacity within each initialization class.
+priv fn pool_pop_raw_best_fit(
+    mut pool: BufferPool, need: u64, fit: BufferFit = .PreferInitialized,
+) -> Option<std.bytes.Bytes> {
+    if need == 0 || pool.free.is_empty() { return .None }
+    let max_fit = std.num.max(std.u64.saturating_mul(need, 2), std.u64.saturating_add(need, 65536))
+    let best_idx: Option<u64> = .None
+    let best_cap = std.u64.MAX
+    let best_initialized = false
+    for i in 0..pool.free.len() {
+        let entry = pool.free[i]
+        let cap = entry.alloc_bytes
+        if cap < need || cap > max_fit { continue }
+        let initialized = !(fit is .Capacity) && entry.bytes.len() >= need
+        if !initialized && (best_initialized || fit is .InitializedOnly) { continue }
+        if best_idx.is_none() || (initialized && !best_initialized) || cap < best_cap {
+            best_cap = cap
+            best_idx = .Some(i)
+            best_initialized = initialized
+        }
+    }
+    let .Some(idx) = best_idx else { return .None }
+    let last = pool.free.len() - 1
+    let chosen = if idx == last {
+        pool.free.pop() ?? return .None
+    } else {
+        let tail = pool.free.pop() ?? return .None
+        std.mem.replace(mut pool.free[idx], move tail)
+    }
+    pool.retained_bytes -= chosen.alloc_bytes
+    .Some(move chosen.bytes)
+}
+
+priv fn pool_pop_best_fit(mut pool: BufferPool, need: u64) -> Option<std.bytes.Bytes> {
+    let .Some(chosen) = pool_pop_raw_best_fit(mut pool, need, .Capacity) else { return .None }
+    chosen.clear()
+    .Some(move chosen)
+}
+
+priv fn pool_take(mut pool: BufferPool, need: u64) -> std.bytes.Bytes {
+    if need == 0 { return std.bytes.Bytes.new() }
+    if pool_pop_best_fit(mut pool, need) is .Some(buf) { return move buf }
+    std.bytes.Bytes.with_capacity(need)
+}
+
+priv fn pool_take_zeroed(mut pool: BufferPool, need: u64) -> std.bytes.Bytes {
+    if need == 0 { return std.bytes.Bytes.new() }
+    if pool_pop_best_fit(mut pool, need) is .Some(buf) {
+        buf.resize(need, 0)
+        return move buf
+    }
+    std.bytes.Bytes.zeroed(need)
+}
+
+priv fn new_column(field: arrow.Field, rows: u64, mut pool: BufferPool) -> ColumnOutput {
+    let out = empty_column()
+    out.total_rows = rows
+    let width = scan_value_width(field)
+    if width != 0 {
+        return out
+    }
+    match field.data_type {
+        .Boolean => out.values = pool_take_zeroed(mut pool, scan_bitmap_bytes(rows)),
+        _ => {
+            out.offsets = pool_take(mut pool, (rows + 1) * 4)
+            out.offsets.push_u32_le(0)
+        },
+    }
+    out
+}
+
+priv fn check_dictionary_limits(hdr: PageHeader, dict: DictionaryPageHeader, field: arrow.Field, limits: ScanLimits) fails { Error } {
+    let count = dict.num_values.to_u64()
+    if count > limits.max_page_values || count > MAX_PAGE_VALUES { fail .SizeLimit }
+    let bytes = hdr.uncompressed_page_size.to_u64()
+    let width = scan_value_width(field)
+    if width != 0 {
+        if bytes != count * width { fail .InvalidDictionary }
+        if bytes > limits.max_dictionary_bytes { fail .SizeLimit }
+        return
+    }
+    match field.data_type {
+        .Boolean => fail .InvalidDictionary,
+        _ => {
+            if bytes < count * 4 { fail .InvalidDictionary }
+            if bytes - count * 4 + (count + 1) * 8 > limits.max_dictionary_bytes { fail .SizeLimit }
+        },
+    }
+}
+
+// The positioned reader writes Arrow's little-endian buffers directly. Keep its
+// fixed-width dictionary in wire order rather than decoding it to typed vectors.
+priv fn load_scan_dictionary(hdr: PageHeader, body: [u8], col: PlannedColumn, mut sc: QueryScratch) -> u64 fails { Error } {
+    let .Some(dh) = hdr.dictionary else { fail .InvalidDictionary }
+    if scan_value_width(col.path.field) != 0 {
+        if dh.encoding != .Plain && dh.encoding != .PlainDictionary {
+            fail .UnsupportedEncoding { code: encoding_code(dh.encoding) }
+        }
+        let size = hdr.uncompressed_page_size.to_u64()
+        if col.codec == .Uncompressed {
+            if body.len() != size { fail .InvalidDictionary }
+            sc.dict_buf.clear()
+            sc.dict_buf.push_bytes(body)
+        } else {
+            decompress_page_into(col.codec, body, size, mut sc.zstd, mut sc.dict_buf)?
+        }
+        return dh.num_values.to_u64()
+    }
+    let n = load_dictionary_page(hdr, body, col.codec, col.path.physical, mut sc)?
+    validate_scan_dictionary(hdr, col.path.field, n, sc)?
+    n
+}
+
+priv fn validate_scan_dictionary(hdr: PageHeader, field: arrow.Field, count: u64, sc: QueryScratch) fails { Error } {
+    if field.data_type is .Utf8 | .Binary {
+        if sc.dict_str_data.len() + count * 4 != hdr.uncompressed_page_size.to_u64() {
+            fail .InvalidDictionary
+        }
+        if field.data_type is .Utf8 {
+            for i in 0..count {
+                validate_scan_text(sc.dict_str_data[sc.dict_str_off[i]..sc.dict_str_off[i + 1]])?
+            }
+        }
+    }
+}
+
+priv fn validate_scan_text(bytes: [u8]) fails { Error } {
+    std.bytes.validate_utf8(bytes) catch { _ => fail .InvalidPage }
+}
+
+priv fn set_scan_bit(mut bits: std.bytes.Bytes, i: u64) {
+    let byte = bits.slice_mut(i / 8, i / 8 + 1)
+    byte[0] |= 1u8 << (i % 8).to_u8()
+}
+
+priv fn set_scan_bits_range(mut bits: std.bytes.Bytes, start: u64, count: u64) {
+    if count == 0 { return }
+    let end = start + count
+    let first_byte = start / 8
+    let last_byte = (end - 1) / 8
+    let low_mask = (0xFFu16 << (start % 8).to_u16()).to_u8()
+    let end_rem = end % 8
+    let high_mask: u8 = if end_rem == 0 { 0xFF } else { ((1u16 << end_rem.to_u16()) - 1).to_u8() }
+    let slice = bits.slice_mut(first_byte, last_byte + 1)
+    if first_byte == last_byte {
+        slice[0] |= low_mask & high_mask
+        return
+    }
+    slice[0] |= low_mask
+    for idx in 1..slice.len() - 1 { slice[idx] = 0xFF }
+    slice[slice.len() - 1] |= high_mask
+}
+
+priv fn ensure_scan_validity(mut out: ColumnOutput, valid_prefix: u64, mut pool: BufferPool) {
+    if !out.validity.is_empty() { return }
+    out.validity = pool_take_zeroed(mut pool, scan_bitmap_bytes(out.total_rows))
+    set_scan_bits_range(mut out.validity, 0, valid_prefix)
+}
+
+// Packed dictionary data can be gathered one byte at a time only when every
+// original entry was exactly one byte (total size alone does not prove that).
+priv fn has_single_byte_entries(sc: QueryScratch, count: u64) -> bool {
+    if sc.dict_str_data.len() != count { return false }
+    for i in 0..count { if sc.dict_str_off[i + 1] != i + 1 { return false } }
+    true
+}
+
+priv fn append_single_byte_dictionary(codes: [u32], data: [u8], mut out: ColumnOutput, mut pool: BufferPool, mut left: u64) fails { Error } {
+    let start = out.values.len()
+    if codes.len() > std.i32.MAX.to_u64() - start { fail .SizeLimit }
+    charge_scan(mut left, codes.len())?
+    if start == 0 && out.values.cap() == 0 && codes.len() > 0 {
+        out.values = pool_take(mut pool, codes.len())
+    }
+    let off = out.offsets.len()
+    out.values.resize(start + codes.len(), 0)
+    out.offsets.resize(off + 4 * codes.len(), 0)
+    let dst = out.values.slice_mut(start, start + codes.len())
+    let offsets = out.offsets.slice_mut(off, off + 4 * codes.len())
+    for i in 0..codes.len() {
+        let index = codes[i].to_u64()
+        if index >= data.len() { fail .InvalidDictionary }
+        dst[i] = data[index]
+        std.bytes.store_u32_le_slice(mut offsets, i * 4, (start + i + 1).to_u32())
+    }
+}
+
+priv fn copy_scan_bytes(mut out: ColumnOutput, mut left: u64, bytes: [u8]) fails { Error } {
+    if bytes.len() > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
+    charge_scan(mut left, bytes.len())?
+    out.values.push_bytes(bytes)
+}
+
+priv fn append_page(
+    hdr: PageHeader, body: [u8], col: PlannedColumn, row_mask: Option<[u64]>, mut sc: QueryScratch,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    if col.codec != .Uncompressed {
+        let uncomp = hdr.uncompressed_page_size.to_u64()
+        if uncomp > 0 && (sc.page_buf.cap() < uncomp || sc.page_buf.len() < uncomp) {
+            let needs_capacity = sc.page_buf.cap() < uncomp
+            // With enough capacity already, trade only for a fully initialized buffer.
+            let fit: BufferFit = if needs_capacity { .PreferInitialized } else { .InitializedOnly }
+            if pool_pop_raw_best_fit(mut pool, uncomp, fit) is .Some(reused) {
+                let old = std.mem.replace(mut sc.page_buf, reused.into_vec())
+                pool_recycle_page(mut pool, move old)
+            } else if needs_capacity && uncomp >= 4096 {
+                // Round slightly to a 256-byte bucket so sibling pages whose
+                // RLE definition-level headers differ by a few bytes can reuse
+                // the same scratch allocation.
+                let aligned = std.u64.saturating_add(uncomp, 255) & (std.u64.MAX - 255)
+                let old = std.mem.replace(mut sc.page_buf, Vec.with_capacity<u8>(aligned))
+                pool_recycle_page(mut pool, move old)
+            }
+        }
+    }
+    let page = prepare_data_page(hdr, body, col.codec, col.path.field.nullable, mut sc)?
+    let width = scan_value_width(col.path.field)
+    if width != 0 && !out.values_sliced && out.rows == 0 && page.all_valid &&
+        page.encoding == .Plain && page.in_page_buf &&
+        page.num_values == out.total_rows && page.num_values > 0 &&
+        page.val_start <= 4096 {
+        let need = page.non_null * width
+        if page.val_len < need { fail .Truncated }
+        if page.val_len != need { fail .InvalidPage }
+        let alloc_cap = sc.page_buf.cap()
+        if page.val_start + page.val_len <= sc.page_buf.len() &&
+            alloc_cap <= std.u64.saturating_add(page.val_len, 4096) {
+            // Expose the entire backing allocation so an Arrow drain can account for it.
+            // Resize only initializes the bounded spare tail; the Arrow slice stays unchanged.
+            if sc.page_buf.len() < alloc_cap { sc.page_buf.resize_u8(alloc_cap, 0) }
+            out.values = std.bytes.Bytes.from_vec(std.mem.replace(mut sc.page_buf, Vec.new<u8>()))
+            out.values_sliced = true
+            out.values_offset = page.val_start
+            out.values_len = page.val_len
+            out.rows = page.num_values
+            out.saw_data = true
+            return
+        }
+    }
+    let payload = if page.in_page_buf {
+        sc.page_buf.view_of()[page.val_start..page.val_start + page.val_len]
+    } else {
+        body[page.val_start..page.val_start + page.val_len]
+    }
+    let dict = page.encoding is .PlainDictionary | .RleDictionary
+    let bool_rle = col.path.field.data_type is .Boolean && page.encoding == .Rle
+    if dict && page.non_null > 0 {
+        if out.dictionary_count.is_none() { fail .InvalidDictionary }
+        decode_dict_codes(payload, page.non_null, mut sc.codes)?
+    } else if bool_rle && (page.non_null > 0 || payload.len() > 0) {
+        if payload.len() < 4 { fail .Truncated }
+        if std.bytes.load_u32_le(payload, 0).to_u64() != payload.len() - 4 { fail .InvalidRle }
+        let used = decode_rle_u32(payload[4..], 1, page.non_null, mut sc.codes)?
+        if used != payload.len() - 4 { fail .InvalidRle }
+    } else if !dict && !bool_rle && page.encoding != .Plain {
+        fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+    }
+    if out.values_sliced {
+        if page.num_values > 0 { fail .InvalidPage }
+        if page.encoding == .Plain && !payload.is_empty() { fail .InvalidPage }
+        out.saw_data = true
+        return
+    }
+    append_page_values(payload, page, col.path.field, sc, row_mask, mut pool, mut out, mut left)?
+    out.saw_data = true
+}
+
+priv fn append_page_values(
+    payload: [u8], page: PreparedPage, field: arrow.Field, sc: QueryScratch, row_mask: Option<[u64]>,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let dict = page.encoding is .PlainDictionary | .RleDictionary
+    let boolean = field.data_type is .Boolean
+    let binary = field.data_type is .Binary | .Utf8
+    let plain = page.encoding == .Plain
+    let width = scan_value_width(field)
+    if plain && !binary {
+        let n = if boolean { scan_bitmap_bytes(page.non_null) } else { page.non_null * width }
+        if payload.len() < n { fail .Truncated }
+        if payload.len() != n { fail .InvalidPage }
+    }
+    if width != 0 && out.values.cap() == 0 && out.total_rows > 0 && page.num_values > 0 {
+        out.values = pool_take(mut pool, out.total_rows * width)
+    }
+    if page.all_valid {
+        if !out.validity.is_empty() { set_scan_bits_range(mut out.validity, out.rows, page.num_values) }
+        if !boolean && !binary {
+            if plain {
+                out.values.push_bytes(payload)
+                out.rows += page.num_values
+                return
+            }
+            append_fixed_dictionary(width, sc.codes.view_of()[..page.num_values], sc.dict_buf.view_of(), mut out.values)?
+            out.rows += page.num_values
+            return
+        }
+        if binary {
+            if dict && out.single_byte_dictionary {
+                append_single_byte_dictionary(sc.codes.view_of()[..page.num_values], sc.dict_str_data.view_of(), mut out, mut pool, mut left)?
+            } else if dict {
+                let dict_count = out.dictionary_count ?? 0
+                for i in 0..page.num_values {
+                    let index = sc.codes[i].to_u64()
+                    if index >= dict_count { fail .InvalidDictionary }
+                    copy_scan_bytes(mut out, mut left, sc.dict_str_data[sc.dict_str_off[index]..sc.dict_str_off[index + 1]])?
+                    out.offsets.push_u32_le(out.values.len().to_u32())
+                }
+            } else {
+                append_plain_binary(payload, page.num_values, row_mask, mut pool, mut out, mut left)?
+            }
+            out.rows += page.num_values
+            return
+        }
+    }
+    let value_index: u64 = 0
+    let position: u64 = 0
+    for i in 0..page.num_values {
+        let row = out.rows + i
+        if page.all_valid || bitset_test(sc.def_bits, i) {
+            if !out.validity.is_empty() { set_scan_bit(mut out.validity, row) }
+            let index = value_index
+            if dict {
+                index = sc.codes[value_index].to_u64()
+                if index >= (out.dictionary_count ?? 0) { fail .InvalidDictionary }
+            }
+            append_value(payload, field, sc, page.encoding, index, row, mut position, mut out, mut left)?
+            value_index += 1
+        } else {
+            ensure_scan_validity(mut out, row, mut pool)
+            out.nulls += 1
+            if width == 4 { out.values.push_u32_le(0) }
+            if width == 8 { out.values.push_u64_le(0) }
+        }
+        if binary { out.offsets.push_u32_le(out.values.len().to_u32()) }
+    }
+    if plain && binary && position != payload.len() { fail .InvalidPage }
+    out.rows += page.num_values
+}
+
+// Check both the immediate payload bound and the space left after accounting
+// for every prefix. A corrupt length may otherwise consume a later prefix.
+@inline
+priv fn plain_binary_length(payload: [u8], mut position: u64, data_left: u64) -> u64 fails { Error } {
+    if payload.len() - position < 4 { fail .Truncated }
+    let len = std.bytes.load_u32_le(payload, position).to_u64()
+    position += 4
+    if len > payload.len() - position || len > data_left { fail .Truncated }
+    len
+}
+
+priv fn append_plain_binary(
+    payload: [u8], count: u64, row_mask: Option<[u64]>,
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let headers = count * 4
+    if payload.len() < headers { fail .Truncated }
+    let data_bytes = payload.len() - headers
+    let v_start = out.values.len()
+    let o_start = out.offsets.len()
+    let budget_start = left
+    errdefer {
+        out.values.truncate(v_start)
+        out.offsets.truncate(o_start)
+        left = budget_start
+    }
+    if row_mask is .Some(mask) {
+        append_plain_binary_selected(payload, count, data_bytes, mask, mut pool, mut out, mut left)?
+        return
+    }
+
+    // Preserve the unmasked limit checks before inspecting individual lengths.
+    if data_bytes > std.i32.MAX.to_u64() - v_start { fail .SizeLimit }
+    charge_scan(mut left, data_bytes)?
+    if out.values.cap() == 0 && data_bytes > 0 { out.values = pool_take(mut pool, data_bytes) }
+    out.values.resize(v_start + data_bytes, 0)
+    out.offsets.resize(o_start + headers, 0)
+    let values_dst = out.values.slice_mut(v_start, v_start + data_bytes)
+    let offsets_dst = out.offsets.slice_mut(o_start, o_start + headers)
+    let position: u64 = 0
+    let copied: u64 = 0
+    for idx in 0..count {
+        let len = plain_binary_length(payload, mut position, data_bytes - copied)?
+        let end = position + len
+        if len == 1 {
+            values_dst[copied] = payload[position]
+        } else if len > 0 {
+            let _ = std.slice.copy_bytes(mut values_dst[copied..copied + len], payload[position..end])
+        }
+        copied += len
+        std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, (v_start + copied).to_u32())
+        position = end
+    }
+    if position != payload.len() { fail .InvalidPage }
+}
+
+priv fn append_plain_binary_selected(
+    payload: [u8], count: u64, data_bytes: u64, mask: [u64],
+    mut pool: BufferPool, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    let o_start = out.offsets.len()
+    let o_end = o_start + count * 4
+    out.offsets.resize(o_end, 0)
+    let offsets_dst = out.offsets.slice_mut(o_start, o_end)
+    let position: u64 = 0
+    let data_left = data_bytes
+    for idx in 0..count {
+        let len = plain_binary_length(payload, mut position, data_left)?
+        let end = position + len
+        let row = out.rows + idx
+        if len > 0 && (row >> 6) < mask.len() && bitset_test(mask, row) {
+            if len > std.i32.MAX.to_u64() - out.values.len() { fail .SizeLimit }
+            charge_scan(mut left, len)?
+            if out.values.cap() == 0 { out.values = pool_take(mut pool, len) }
+            out.values.push_bytes(payload[position..end])
+        }
+        std.bytes.store_u32_le_slice(mut offsets_dst, idx * 4, out.values.len().to_u32())
+        position = end
+        data_left -= len
+    }
+    if position != payload.len() { fail .InvalidPage }
+}
+
+priv fn append_fixed_dictionary(width: u64, codes: [u32], dict: [u8], mut values: std.bytes.Bytes) fails { Error } {
+    let count = dict.len() / width
+    let start = values.len()
+    let end = start + codes.len() * width
+    values.resize(end, 0)
+    let dst = values.slice_mut(start, end)
+    if width == 4 {
+        for i in 0..codes.len() {
+            let index = codes[i].to_u64()
+            if index >= count { fail .InvalidDictionary }
+            std.bytes.store_u32_le_slice(mut dst, 4 * i, std.bytes.load_u32_le(dict, 4 * index))
+        }
+    } else {
+        for i in 0..codes.len() {
+            let index = codes[i].to_u64()
+            if index >= count { fail .InvalidDictionary }
+            std.bytes.store_u64_le_slice(mut dst, 8 * i, std.bytes.load_u64_le(dict, 8 * index))
+        }
+    }
+}
+
+priv fn append_value(
+    payload: [u8], field: arrow.Field, sc: QueryScratch, encoding: Encoding,
+    index: u64, row: u64, mut position: u64, mut out: ColumnOutput, mut left: u64,
+) fails { Error } {
+    match field.data_type {
+        .Boolean => {
+            let on = if encoding == .Plain { ((payload[index / 8] >> (index % 8).to_u8()) & 1) != 0 } else {
+                let value = sc.codes[index]
+                if value > 1 { fail .InvalidRle }
+                value == 1
+            }
+            if on { set_scan_bit(mut out.values, row) }
+        },
+        .Int32 | .Float32 | .Date32 | .Int64 | .Float64 | .Timestamp { .. } => {
+            let width = scan_value_width(field)
+            let bytes = if encoding is .PlainDictionary | .RleDictionary { sc.dict_buf.view_of() } else { payload }
+            out.values.push_bytes(bytes[index * width..(index + 1) * width])
+        },
+        _ => {
+            if encoding is .PlainDictionary | .RleDictionary {
+                copy_scan_bytes(mut out, mut left, sc.dict_str_data[sc.dict_str_off[index]..sc.dict_str_off[index + 1]])?
+            } else {
+                if payload.len() - position < 4 { fail .Truncated }
+                let len = std.bytes.load_u32_le(payload, position).to_u64()
+                position += 4
+                if len > payload.len() - position { fail .Truncated }
+                let bytes = payload[position..position + len]
+                copy_scan_bytes(mut out, mut left, bytes)?
+                position += len
+            }
+        },
+    }
+}
+
+priv fn finish_column(move out: ColumnOutput, field: arrow.Field, rows: u64) -> arrow.Array fails { Error } {
+    if out.rows != rows { fail .InvalidPage }
+    let nulls = if out.nulls == 0 { arrow.NullBuffer.none(rows) } else {
+        let bits = arrow.Buffer.from_bytes(move out.validity)
+        arrow.NullBuffer.from_parts(move bits, 0, rows, .Some(out.nulls)) catch { _ => fail .InvalidPage }
+    }
+    // Arrow validates the concatenated UTF-8 and checks that offsets never split a codepoint.
+    let raw_values = arrow.Buffer.from_bytes(move out.values)
+    let values = if out.values_sliced {
+        raw_values.into_slice(out.values_offset, out.values_len) catch { _ => fail .InvalidPage }
+    } else { move raw_values }
+    match field.data_type {
+        .Int32 | .Float32 | .Date32 | .Int64 | .Float64 | .Timestamp { .. } => {
+            let array = arrow.PrimitiveArray.from_parts(field.data_type.clone(), move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Primitive(move array)
+        },
+        .Boolean => {
+            let array = arrow.BooleanArray.from_parts(move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Boolean(move array)
+        },
+        _ => {
+            let kind: arrow.BinaryKind = if field.data_type is .Utf8 { .Utf8 } else { .Binary }
+            let offsets = arrow.Buffer.from_bytes(move out.offsets)
+            let array = arrow.BinaryArray.from_parts(kind, move offsets, move values, move nulls, 0, rows) catch { _ => fail .InvalidPage }
+            .Binary(move array)
+        },
+    }
+}

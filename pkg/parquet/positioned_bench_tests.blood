@@ -1,0 +1,169 @@
+/// Run with blood bench pkg/parquet/positioned_bench_tests.blood -k bench_positioned_.
+/// Each iteration decodes one Snappy block or scans one 16K-row Parquet fixture.
+namespace parquet
+
+priv fn bench_make_dict_i64(rows: u64, bw: u64, codec_code_i: i32) -> std.bytes.Bytes fails { snappy.Error } {
+    let dict_n: u64 = 1u64 << bw
+    let dict_raw = std.bytes.Bytes.with_capacity(dict_n * 8)
+    for i in 0..dict_n { dict_raw.push_u64_le(i * 100 + 7) }
+    let page_raw = std.bytes.Bytes.new()
+    let def = std.bytes.Bytes.new()
+    push_uvarint(mut def, rows << 1)
+    def.push_byte(1)
+    page_raw.push_u32_le(def.len().to_u32())
+    page_raw.push_bytes(def.view_of())
+    page_raw.push_byte(bw.to_u8())
+    let groups: u64 = (rows + 7) / 8
+    push_uvarint(mut page_raw, (groups << 1) | 1)
+    let mask: u64 = (1u64 << bw) - 1
+    for g in 0..groups {
+        let w: u64 = 0
+        for k in 0..8u64 {
+            let v: u64 = ((g * 8 + k) * 37 + 13) & mask
+            w |= v << (k * bw)
+        }
+        for b in 0..bw {
+            page_raw.push_byte(((w >> (b * 8)) & 0xff).to_u8())
+        }
+    }
+    let dict_body = if codec_code_i == 1 { snappy.compress(dict_raw.view_of())? } else { dict_raw.view_of().to_vec() }
+    let page_body = if codec_code_i == 1 { snappy.compress(page_raw.view_of())? } else { page_raw.view_of().to_vec() }
+    build_minimal_parquet("x", 2, 1, codec_code_i, 8, rows.to_i64(), page_body.view_of(), page_raw.len().to_i32(),
+        false, 0, 0, false, dict_body.view_of(), dict_n.to_i32(), dict_raw.len().to_i32(), false, 0, 0)
+}
+
+priv fn bench_make_dict_utf8(rows: u64, entries: [str], bw: u64, codec_code_i: i32) -> std.bytes.Bytes fails { Error } {
+    let dict_raw = std.bytes.Bytes.new()
+    for s in entries {
+        dict_raw.push_u32_le(s.len().to_u32())
+        dict_raw.push_str(s)
+    }
+    let page_raw = std.bytes.Bytes.new()
+    let def = std.bytes.Bytes.new()
+    push_uvarint(mut def, rows << 1)
+    def.push_byte(1)
+    page_raw.push_u32_le(def.len().to_u32())
+    page_raw.push_bytes(def.view_of())
+    page_raw.push_byte(bw.to_u8())
+    let groups: u64 = (rows + 7) / 8
+    push_uvarint(mut page_raw, (groups << 1) | 1)
+    let n: u64 = entries.len()
+    for g in 0..groups {
+        let w: u64 = 0
+        for k in 0..8u64 {
+            let v: u64 = ((g * 8 + k) * 5 + 3) % n
+            w |= v << (k * bw)
+        }
+        for b in 0..bw {
+            page_raw.push_byte(((w >> (b * 8)) & 0xff).to_u8())
+        }
+    }
+    let dict_body = if codec_code_i == 1 { snappy.compress(dict_raw.view_of()) catch { _ => fail .InvalidSnappy } } else { dict_raw.view_of().to_vec() }
+    let page_body = if codec_code_i == 1 { snappy.compress(page_raw.view_of()) catch { _ => fail .InvalidSnappy } } else { page_raw.view_of().to_vec() }
+    let base = build_minimal_parquet("x", 6, 1, codec_code_i, 8, rows.to_i64(), page_body.view_of(), page_raw.len().to_i32(),
+        false, 0, 0, false, dict_body.view_of(), n.to_i32(), dict_raw.len().to_i32(), false, 0, 0)
+    attach_annotation(base, [0x25, 0])?
+}
+
+priv fn bench_make_plain_utf8(rows: u64, codec_code_i: i32) -> std.bytes.Bytes fails { Error } {
+    let samples: [str; 8] = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW", "Brand#12", "TRUCK", "DELIVER IN PERSON"]
+    let page_raw = std.bytes.Bytes.new()
+    let def = std.bytes.Bytes.new()
+    push_uvarint(mut def, rows << 1)
+    def.push_byte(1)
+    page_raw.push_u32_le(def.len().to_u32())
+    page_raw.push_bytes(def.view_of())
+    for i in 0..rows {
+        let s = samples[(i * 5 + 1) & 7]
+        page_raw.push_u32_le(s.len().to_u32())
+        page_raw.push_str(s)
+    }
+    let page_body = if codec_code_i == 1 { snappy.compress(page_raw.view_of()) catch { _ => fail .InvalidSnappy } } else { page_raw.view_of().to_vec() }
+    let base = build_minimal_parquet("x", 6, 1, codec_code_i, 0, rows.to_i64(), page_body.view_of(), page_raw.len().to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+    attach_annotation(base, [0x25, 0])?
+}
+
+priv fn bench_make_plain_i64(rows: u64, codec_code_i: i32) -> std.bytes.Bytes fails { Error } {
+    let page_raw = std.bytes.Bytes.new()
+    let def = std.bytes.Bytes.new()
+    push_uvarint(mut def, rows << 1)
+    def.push_byte(1)
+    page_raw.push_u32_le(def.len().to_u32())
+    page_raw.push_bytes(def.view_of())
+    for i in 0..rows {
+        let d: u64 = 8000 + i % 2500
+        page_raw.push_u64_le(d)
+    }
+    let page_body = if codec_code_i == 1 { snappy.compress(page_raw.view_of()) catch { _ => fail .InvalidSnappy } } else { page_raw.view_of().to_vec() }
+    build_minimal_parquet("d", 2, 1, codec_code_i, 0, rows.to_i64(), page_body.view_of(), page_raw.len().to_i32(),
+        false, 0, 0, false, [], 0, 0, false, 0, 0)
+}
+
+priv fn bench_make_snappy_short_backref(n: u64) -> Vec<u8> fails { snappy.Error } {
+    let raw = std.bytes.Bytes.with_capacity(n)
+    for i in 0..(n / 4) {
+        let block = (i / 32) & 7
+        let v: u32 = if block == 0 { 0x1122_3344u32 }
+            else if block == 1 { 0x0101_0101u32 }
+            else if block == 2 { (i & 3).to_u32() * 0x0102_0304u32 }
+            else { (i & 1).to_u32() * 0x55aa_55aau32 }
+        raw.push_u32_le(v)
+    }
+    snappy.compress(raw.view_of())?
+}
+
+priv const POSITIONED_ROWS: u64 = 16_384
+
+priv fn bench_positioned_scan(mut b: std.perf.Bencher, file: [u8]) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let batch = scan_fixture(file, ScanLimits {}) catch { _ => { assert false; return 0 } }
+        assert batch.num_rows() == POSITIONED_ROWS
+        acc = acc.wrapping_add(batch.num_rows())
+    }
+    acc
+}
+
+pub fn bench_positioned_snappy_short_backrefs(mut b: std.perf.Bencher) -> u64 {
+    let size: u64 = 262_144
+    let src = bench_make_snappy_short_backref(size) catch { _ => { assert false; return 0 } }
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    while b.step() {
+        let n = snappy_decompress_into(src, MAX_PAGE_BYTES, size, true, mut out) catch { _ => { assert false; return 0 } }
+        assert n == size
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+pub fn bench_positioned_plain_utf8_snappy(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_plain_utf8(POSITIONED_ROWS, 1) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}
+
+pub fn bench_positioned_plain_i64_snappy(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_plain_i64(POSITIONED_ROWS, 1) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}
+
+pub fn bench_positioned_dict_utf8_1b_bw2_snappy(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_dict_utf8(POSITIONED_ROWS, ["A", "N", "R"], 2, 1) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}
+
+pub fn bench_positioned_dict_utf8_var_bw3_snappy(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_dict_utf8(POSITIONED_ROWS, ["AIR", "FOB", "MAIL", "RAIL", "REG AIR", "SHIP", "TRUCK"], 3, 1) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}
+
+pub fn bench_positioned_dict_i64_bw6_snappy(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_dict_i64(POSITIONED_ROWS, 6, 1) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}
+
+pub fn bench_positioned_dict_i64_bw6_uncompressed(mut b: std.perf.Bencher) -> u64 {
+    let file = bench_make_dict_i64(POSITIONED_ROWS, 6, 0) catch { _ => { assert false; return 0 } }
+    bench_positioned_scan(mut b, file)
+}

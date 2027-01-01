@@ -1839,3 +1839,73 @@ pub fn Array.new_empty(dt: DataType) -> Array fails { Error } {
         }
     }
 }
+
+priv fn push_reusable_buffer(move buf: Buffer, mut out: Vec<std.bytes.Bytes>) {
+    let bytes: std.bytes.Bytes = buf.into_bytes()
+    if bytes.cap() > 0u64 {
+        out.push(move bytes)
+    }
+}
+
+priv fn drain_null_buffer(move nb: NullBuffer, mut out: Vec<std.bytes.Bytes>) {
+    if nb.into_bitmap() is .Some(buf) {
+        push_reusable_buffer(move buf, mut out)
+    }
+}
+
+/// Drains all allocated backing byte buffers with zero copies, preserving each
+/// allocation's initialized length and capacity, including outside any Arrow slice.
+pub fn Array.drain_raw_buffers(move a: Array, mut out: Vec<std.bytes.Bytes>) {
+    match move a {
+        .Null(_) => {}
+        .Boolean(arr) => {
+            let BooleanArray { values, nulls, .. } = move arr
+            push_reusable_buffer(move values, mut out)
+            drain_null_buffer(move nulls, mut out)
+        }
+        .Primitive(arr) => {
+            let PrimitiveArray { values, nulls, .. } = move arr
+            push_reusable_buffer(move values, mut out)
+            drain_null_buffer(move nulls, mut out)
+        }
+        .Binary(arr) => {
+            let BinaryArray { offsets, data, nulls, .. } = move arr
+            push_reusable_buffer(move offsets, mut out)
+            push_reusable_buffer(move data, mut out)
+            drain_null_buffer(move nulls, mut out)
+        }
+        .FixedSizeBinary(arr) => {
+            let FixedSizeBinaryArray { data, nulls, .. } = move arr
+            push_reusable_buffer(move data, mut out)
+            drain_null_buffer(move nulls, mut out)
+        }
+        .List(arr) => {
+            let ListArray { offsets, values, nulls, .. } = move arr
+            push_reusable_buffer(move offsets, mut out)
+            drain_null_buffer(move nulls, mut out)
+            let inner: Array = values.take()
+            inner.drain_raw_buffers(mut out)
+        }
+        .FixedSizeList(arr) => {
+            let FixedSizeListArray { values, nulls, .. } = move arr
+            drain_null_buffer(move nulls, mut out)
+            let inner: Array = values.take()
+            inner.drain_raw_buffers(mut out)
+        }
+        .Struct(arr) => {
+            let StructArray { columns, nulls, .. } = move arr
+            drain_null_buffer(move nulls, mut out)
+            for col in move columns {
+                col.drain_raw_buffers(mut out)
+            }
+        }
+        .Dictionary(arr) => {
+            let DictionaryArray { keys, values, .. } = move arr
+            let PrimitiveArray { values: kvals, nulls: knulls, .. } = move keys
+            push_reusable_buffer(move kvals, mut out)
+            drain_null_buffer(move knulls, mut out)
+            let inner: Array = values.take()
+            inner.drain_raw_buffers(mut out)
+        }
+    }
+}

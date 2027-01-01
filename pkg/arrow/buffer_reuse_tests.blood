@@ -1,0 +1,162 @@
+namespace arrow
+
+test "Buffer.into_bytes, NullBuffer.into_bitmap, and RecordBatch.drain_raw_buffers return capacity-preserving storage" {
+    let raw = std.bytes.Bytes.with_capacity(256)
+    raw.push_u64_le(42)
+    let buf = Buffer.from_bytes(move raw)
+    assert buf.len() == 8 && buf.cap() >= 256
+    let sliced = buf.into_slice(0, 4)?
+    let unwrapped = sliced.into_bytes()
+    assert unwrapped.cap() >= 256
+
+    let nb_none = NullBuffer.none(4)
+    assert nb_none.into_bitmap().is_none()
+
+    let nb_all = NullBuffer.from_parts(Buffer.zeroed(2), 0, 10, .Some(10))?
+    let .Some(bm) = nb_all.into_bitmap() else { assert false; return }
+    assert bm.cap() >= 2
+
+    let b_int = PrimitiveBuilder.new<i64>()
+    b_int.append(1); b_int.append_null(); b_int.append(3)
+    let b_str = StringBuilder.new()
+    b_str.append("hello")?; b_str.append("world")?; b_str.append("!")?
+    let b_bool = BooleanBuilder.new()
+    b_bool.append(true); b_bool.append(false); b_bool.append(true)
+
+    let schema = Schema.new([
+        Field.new("i", DataType.Int64, true),
+        Field.new("s", DataType.Utf8, false),
+        Field.new("b", DataType.Boolean, false),
+    ])
+    let batch = RecordBatch.new(move schema, [b_int.finish(), b_str.finish(), b_bool.finish()])?
+    let cols = batch.into_columns()
+    assert cols.len() == 3
+
+    let drained: Vec<std.bytes.Bytes> = []
+    for c in move cols { c.drain_raw_buffers(mut drained) }
+    // Int64 (values + validity) + Utf8 (offsets + data) + Boolean (values) = 5 buffers.
+    assert drained.len() == 5
+    for d in drained {
+        assert d.len() > 0 && d.cap() >= d.len()
+    }
+
+    // Also verify RecordBatch.drain_raw_buffers on sliced batch preserves full backing storage.
+    let s2 = Schema.new([Field.new("x", DataType.Int64, false)])
+    let b2 = RecordBatch.new(move s2, [Array.from_slice<i64>([10, 20, 30, 40])])?
+    let sub = b2.into_slice(1, 2)?
+    let out2: Vec<std.bytes.Bytes> = []
+    sub.drain_raw_buffers(mut out2)
+    assert out2.len() == 1 && out2[0].len() == 32 && out2[0].cap() >= 32
+}
+
+priv fn sliced_reuse_batch() -> (RecordBatch, u64) fails { Error } {
+    let raw = std.bytes.Bytes.with_capacity(256)
+    for x in [10u64, 20, 30, 40] { raw.push_u64_le(x) }
+    let cap = raw.cap()
+    let arr = Array.Primitive(PrimitiveArray.from_parts(
+        .Int64, Buffer.from_bytes(move raw), NullBuffer.none(4), 0, 4,
+    )?)
+    let schema = Schema.new([Field.new("x", .Int64, false)])
+    let batch = RecordBatch.new(move schema, [move arr])?
+    (batch.into_slice(1, 2)?, cap)
+}
+
+test "raw drains preserve the full backing length and capacity of sliced arrays" {
+    let (batch, cap) = sliced_reuse_batch()?
+    let out: Vec<std.bytes.Bytes> = []
+    batch.drain_raw_buffers(mut out)
+    assert out.len() == 1
+    assert out[0].len() == 32 && out[0].cap() == cap
+    for i in 0..4u64 { assert std.bytes.load_u64_le(out[0], i * 8) == (i + 1) * 10 }
+
+    let b = PrimitiveBuilder.new<i64>()
+    b.append(42)
+    b.append_null()
+    let a = b.finish()
+    out.clear()
+    a.drain_raw_buffers(mut out)
+    assert out.len() == 2
+    assert out[0].len() == 16 && out[0].cap() >= 16
+    assert out[1].len() == 1 && out[1].cap() >= 1
+    assert out[1].view_of()[0] == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn roundtrip_sliced_buffer_zero_alloc(move raw: std.bytes.Bytes) -> (u64, u64, u64) fails { Error } {
+    let buf = Buffer.from_bytes(move raw)
+    let buf_cap = buf.cap()
+    let sliced = buf.into_slice(8, 8)?
+    let out = sliced.into_bytes()
+    (out.len(), out.cap(), buf_cap)
+}
+
+test "Buffer.from_bytes -> into_slice -> into_bytes preserves non-power-of-two capacity with zero allocations" {
+    let raw = std.bytes.Bytes.with_capacity(300)
+    raw.push_u64_le(11)
+    raw.push_u64_le(22)
+    raw.push_u64_le(33)
+    let reserved = raw.cap()
+    assert reserved >= 300
+    let (len, out_cap, buf_cap) = roundtrip_sliced_buffer_zero_alloc(move raw)?
+    assert len == 24 && buf_cap >= reserved && out_cap == buf_cap
+}
+
+test "draining nested and dictionary arrays accounts backing capacities and isolates compact copies" {
+    // Oversized backing storage sliced down to 2 rows.
+    let vals_raw = std.bytes.Bytes.with_capacity(512)
+    for i in 0..8u64 { vals_raw.push_u64_le(100 + i) }
+    let vals_cap = vals_raw.cap()
+    let child = Array.Primitive(PrimitiveArray.from_parts(
+        .Int64, Buffer.from_bytes(move vals_raw), NullBuffer.none(8), 0, 8,
+    )?)
+    let list_offs = std.bytes.Bytes.with_capacity(128)
+    list_offs.push_u32_le(0)
+    list_offs.push_u32_le(3)
+    list_offs.push_u32_le(5)
+    list_offs.push_u32_le(8)
+    let offs_cap = list_offs.cap()
+    let item_field = Field.new("item", .Int64, false)
+    let list_arr = Array.List(ListArray.from_parts(
+        item_field.clone(), false, Buffer.from_bytes(move list_offs), move child, NullBuffer.none(3), 0, 3,
+    )?).into_slice(1, 2)?
+
+    // Compact copy taken before draining must remain isolated when recycled buffers are overwritten.
+    let compact_copy = list_arr.slice(0, 2)?
+
+    let dict_vals = Array.from_strs(["alpha", "beta", "gamma"])?
+    let .Primitive(dict_keys) = Array.from_slice<u8>([0, 2]) else { assert false; return }
+    let dict_arr = Array.Dictionary(DictionaryArray.from_parts(.UInt8, false, move dict_keys, move dict_vals)?)
+
+    let struct_fields: Vec<Field> = [
+        Field.new("l", list_arr.data_type(), false),
+        Field.new("d", dict_arr.data_type(), false),
+    ]
+    let struct_arr = Array.Struct(StructArray.from_parts(
+        move struct_fields, [move list_arr, move dict_arr], NullBuffer.none(2), 2,
+    )?)
+
+    let drained: Vec<std.bytes.Bytes> = []
+    struct_arr.drain_raw_buffers(mut drained)
+    // List offsets + List child values + Dict keys + Dict string offsets + Dict string data = 5 buffers.
+    assert drained.len() == 5
+    let saw_vals_cap = false
+    let saw_offs_cap = false
+    for i in 0..drained.len() {
+        assert drained[i].len() > 0
+        if drained[i].cap() == vals_cap { saw_vals_cap = true }
+        if drained[i].cap() == offs_cap { saw_offs_cap = true }
+        // Poison the recycled storage to verify complete isolation from compact_copy.
+        drained[i].clear()
+        drained[i].resize(drained[i].cap(), 0xAAu8)
+    }
+    assert saw_vals_cap && saw_offs_cap
+
+    // Verify compact_copy is completely untouched after overwriting every recycled buffer.
+    let .List(cl) = compact_copy else { assert false; return }
+    let (r0_start, r0_end) = cl.value_range(0)
+    let (r1_start, r1_end) = cl.value_range(1)
+    assert cl.len() == 2 && r0_end - r0_start == 2 && r1_end - r1_start == 3
+    let .Primitive(cp) = cl.values() else { assert false; return }
+    assert cp.i64_at(r0_start) == 103 && cp.i64_at(r0_start + 1) == 104
+    assert cp.i64_at(r1_start) == 105 && cp.i64_at(r1_end - 1) == 107
+}
